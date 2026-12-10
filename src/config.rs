@@ -61,7 +61,8 @@ impl Default for Config {
             discover: vec![
                 Discover { query: "is:pr is:open author:@me".to_string(), group: String::new(), kind: default_kind() },
                 Discover {
-                    query: "is:pr is:open review-requested:@me".to_string(),
+                    // Requests to the user in person; requests to a whole team are left out.
+                    query: "is:pr is:open user-review-requested:@me".to_string(),
                     group: "To review".to_string(),
                     kind: "review".to_string(),
                 },

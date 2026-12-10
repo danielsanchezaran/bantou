@@ -17,7 +17,7 @@ left`.
 | R7 | See quickly whether Claude needs the user's input; nothing gets missed | M3 | done (M3): "Needs you" pane, orange mark on the pull request and its group, answered by key; an answer stays listed until its item is closed |
 | R8 | PR chains and merge order | M1, M2 | partly (M2): members shown in merge order, open predecessors block "ready"; pin checks in M6 |
 | R9 | A space for meta questions across PRs (merge order, cross-PR decisions) | M3 | done (M3): inbox items of kind `meta` and `decide`, attached to a group or to several pull requests |
-| R10 | Embedded Claude conversation; the real Claude Code, no other harness | M7 | open |
+| R10 | Embedded Claude conversation; the real Claude Code, no other harness | M4, M7 | partly (M4): `bantou up` opens the desk and the unmodified `claude` side by side in tmux, with the poller in a second window; one window without tmux in M7 |
 | R11 | Get in context for one PR, or the whole picture | M3 | done (M3): `get_pr`, `get_group`, `get_overview`, and `get_focus` for the board's selection; checked with a real Claude Code session |
 | R12 | Accept merge, review, schedule and reply policies, or interview the user to create them | M6 | open |
 | R13 | The tool is for one monitor Claude; code and large reviews go to developer sessions or subagents | M4 | done (M4): `send_task` to the owning session; the monitor's edit tools are denied by hook; review storage per head in M6 |

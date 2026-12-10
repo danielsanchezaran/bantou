@@ -52,6 +52,15 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Open the desk, the monitor's Claude Code and the poller side by side in tmux
+    Up {
+        /// Create the tmux session without attaching to it
+        #[arg(long)]
+        detached: bool,
+        /// Arguments for the monitor's `claude`
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Return when something waits for the calling session: run it in the background
     Wait {
         /// Give up after this many seconds; zero waits without limit
@@ -265,6 +274,10 @@ fn main() -> Result<()> {
                 .exec();
             return Err(error).context("could not start `claude`");
         }
+        Command::Up { detached, args } => {
+            drop(store);
+            up(detached, &args)?;
+        }
         Command::Wait { timeout } => cli::wait(&store, &cli::caller(&store, named)?, timeout)?,
         Command::Task { command: TaskCommand::List { all } } => {
             let caller = cli::caller(&store, named)?;
@@ -304,6 +317,39 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The tmux session `bantou up` creates.
+const TMUX_SESSION: &str = "bantou";
+
+fn tmux(args: &[&str]) -> Result<()> {
+    let status = std::process::Command::new("tmux").args(args).status().context("could not run `tmux`; is it installed?")?;
+    anyhow::ensure!(status.success(), "`tmux {}` failed", args.join(" "));
+    Ok(())
+}
+
+/// Wraps an argument in single quotes for the shell tmux runs a pane's command with.
+fn quoted(argument: &str) -> String {
+    format!("'{}'", argument.replace('\'', "'\\''"))
+}
+
+/// Builds the tmux session: the desk on the left, the monitor's Claude Code on the right, the poller in a second window.
+fn up(detached: bool, monitor_args: &[String]) -> Result<()> {
+    let exe = quoted(&std::env::current_exe()?.to_string_lossy());
+    let exists = std::process::Command::new("tmux").args(["has-session", "-t", TMUX_SESSION]).output()?.status.success();
+    if !exists {
+        let monitor = std::iter::once(format!("{exe} monitor")).chain(monitor_args.iter().map(|arg| quoted(arg))).collect::<Vec<_>>().join(" ");
+        tmux(&["new-session", "-d", "-s", TMUX_SESSION, "-n", "desk", &exe])?;
+        tmux(&["split-window", "-h", "-l", "45%", "-t", &format!("{TMUX_SESSION}:desk"), &monitor])?;
+        tmux(&["new-window", "-d", "-t", TMUX_SESSION, "-n", "poller", &format!("{exe} poll")])?;
+    }
+    if detached {
+        println!("tmux attach -t {TMUX_SESSION}");
+        return Ok(());
+    }
+    // Inside tmux a client switches to the session; outside, it attaches.
+    let verb = if std::env::var_os("TMUX").is_some() { "switch-client" } else { "attach-session" };
+    tmux(&[verb, "-t", TMUX_SESSION])
 }
 
 /// Claude Code settings whose hooks call this program.
