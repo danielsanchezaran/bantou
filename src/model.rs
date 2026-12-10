@@ -111,8 +111,6 @@ pub struct PrSnapshot {
     pub review_comments: Vec<Comment>,
     /// Review threads not yet resolved.
     pub unresolved_threads: i64,
-    /// Of those, the threads whose last comment is not the author's: they wait for the author's answer.
-    pub unanswered_threads: i64,
     /// People and teams asked for a review who have not given one yet.
     pub requested_reviewers: Vec<String>,
 }

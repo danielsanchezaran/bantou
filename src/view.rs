@@ -106,7 +106,12 @@ pub struct Board {
     order: HashMap<i64, usize>,
     /// Open inbox items per reference (`owner/name#number` or `group:<name>`).
     needs: HashMap<String, usize>,
+    /// Minutes since GitHub was last read, when that is too long ago to trust what is shown.
+    pub old_minutes: Option<i64>,
 }
+
+/// Minutes without a poll after which the desk says its picture of GitHub is old.
+pub const OLD_AFTER_MINUTES: i64 = 10;
 
 impl Board {
     pub fn load(store: &Store, now: DateTime<Utc>) -> Result<Self> {
@@ -117,12 +122,17 @@ impl Board {
         let activity = store.activity()?;
         let open: HashSet<&PrRef> = rows.iter().filter(|row| row.state != "MERGED").map(|row| &row.pr).collect();
         let no_activity = Activity::default();
+        let old_minutes = store
+            .meta("last_poll")?
+            .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+            .map(|at| (now - at.with_timezone(&Utc)).num_minutes())
+            .filter(|minutes| *minutes >= OLD_AFTER_MINUTES);
+        let old = old_minutes.map(|minutes| format!("GitHub not read for {minutes} min"));
         let tasks = store.task_marks()?;
         let approved_by_comment = store.flags(FLAG_APPROVED_BY_COMMENT)?;
         let merging = store.flags(FLAG_MERGING)?;
         let points = store.open_point_counts()?;
         let all_marks = store.marks()?;
-        let unanswered = store.flags(crate::store::FLAG_THREADS_UNANSWERED)?;
         let mut needs: HashMap<String, usize> = HashMap::new();
         for item in store.items(Some("open"))? {
             for reference in item.refs {
@@ -164,6 +174,8 @@ impl Board {
                 _ if merging_now => Light::Merging,
                 // A hold keeps an otherwise ready pull request from being merged.
                 Light::Ready if hold.is_some() => Light::Healthy,
+                // An old picture of GitHub proves nothing about readiness.
+                Light::Ready if old.is_some() => Light::Healthy,
                 light => light,
             };
             let mut waiting = status::waiting(row, activity.get(&row.id).unwrap_or(&no_activity), &me, now);
@@ -195,15 +207,11 @@ impl Board {
                     waiting,
                     blockers: match light {
                         Light::Merged | Light::Closed | Light::Unknown | Light::Ready | Light::Merging => Vec::new(),
-                        _ => hold
-                            .map(|mark| format!("{}: {}", mark.name, mark.text))
+                        _ => old
+                            .clone()
                             .into_iter()
+                            .chain(hold.map(|mark| format!("{}: {}", mark.name, mark.text)))
                             .chain(status::blockers(row, &names, by_comment))
-                            // Open threads the author has answered wait for the reviewer, not for a fix.
-                            .map(|reason| match unanswered.get(&row.id) {
-                                Some(count) if reason.ends_with(" open threads") => format!("{reason} ({count} unanswered)"),
-                                _ => reason,
-                            })
                             .collect(),
                     },
                     head_sha: row.head_sha.clone(),
@@ -213,7 +221,7 @@ impl Board {
                 },
             );
         }
-        Ok(Self { items, order: chain_depths(&rows, &edges), needs })
+        Ok(Self { items, order: chain_depths(&rows, &edges), needs, old_minutes })
     }
 
     #[cfg(test)]

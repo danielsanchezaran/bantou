@@ -34,6 +34,8 @@ pub struct Mark {
     /// The commit the mark was made for; empty when it is about no commit in particular.
     pub head: String,
     pub at: String,
+    /// The session that set it.
+    pub by: String,
 }
 
 impl Mark {
@@ -54,9 +56,9 @@ impl Store {
             return Ok(());
         }
         self.conn.execute(
-            "INSERT OR REPLACE INTO mark (target, name, text, colour, holds_merge, turn, excuses_check, head, at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![target, mark.name, mark.text, mark.colour, mark.holds_merge, mark.turn, mark.excuses_check, mark.head, mark.at],
+            "INSERT OR REPLACE INTO mark (target, name, text, colour, holds_merge, turn, excuses_check, head, at, by) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![target, mark.name, mark.text, mark.colour, mark.holds_merge, mark.turn, mark.excuses_check, mark.head, mark.at, mark.by],
         )?;
         Ok(())
     }
@@ -64,7 +66,7 @@ impl Store {
     /// Every mark, by target, oldest first.
     pub fn marks(&self) -> Result<HashMap<String, Vec<Mark>>> {
         let mut statement =
-            self.conn.prepare("SELECT target, name, text, colour, holds_merge, turn, excuses_check, head, at FROM mark ORDER BY at, name")?;
+            self.conn.prepare("SELECT target, name, text, colour, holds_merge, turn, excuses_check, head, at, by FROM mark ORDER BY at, name")?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
@@ -78,6 +80,7 @@ impl Store {
                         excuses_check: row.get(6)?,
                         head: row.get(7)?,
                         at: row.get(8)?,
+                        by: row.get(9)?,
                     },
                 ))
             })?

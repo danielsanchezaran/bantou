@@ -8,7 +8,7 @@ use chrono::{Local, SecondsFormat, Utc};
 use crate::config::Config;
 use crate::diff::diff;
 use crate::github;
-use crate::model::PrSnapshot;
+use crate::model::{PrRef, PrSnapshot};
 use crate::store::Store;
 
 /// Rounds between two searches for new pull requests.
@@ -66,6 +66,13 @@ pub fn login(store: &Store, gh: &str) -> Result<String> {
     let login = github::current_login(gh)?;
     store.set_meta("login", &login)?;
     Ok(login)
+}
+
+/// Reads `prs` from GitHub now, outside the poll rounds; returns the number of new events.
+pub fn read_now(store: &mut Store, config: &Config, prs: &[PrRef]) -> Result<usize> {
+    let me = login(store, &config.gh)?;
+    let snapshots: Vec<_> = github::fetch(&config.gh, prs)?.into_iter().collect::<Result<_, String>>().map_err(anyhow::Error::msg)?;
+    apply(store, &snapshots, &me, &now())
 }
 
 /// Reads every watched pull request once.

@@ -273,6 +273,10 @@ fn main() -> Result<()> {
                 }
                 println!("watching {pr}");
             }
+            // Read them at once, so they do not stand blank until the next poll.
+            if let Err(error) = poller::read_now(&mut store, &config, &prs) {
+                eprintln!("could not read them from GitHub yet: {error:#}");
+            }
         }
         Command::Pr { command: PrCommand::Rm { prs } } => {
             for pr in &prs {

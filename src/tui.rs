@@ -539,8 +539,12 @@ pub fn draw(frame: &mut Frame, app: &App) {
         (None, Pane::Board) => {
             let poll = if app.last_poll.is_empty() { "never".to_string() } else { local_time(&app.last_poll) };
             let chat = if app.chat.is_some() { "F2 claude  " } else { "" };
-            let help = format!(" ↑↓ move  ←→ tab  ⏎ open/seen  m merge mode  i inbox  {chat}q quit    last poll {poll}");
-            Line::from(Span::styled(help, Style::new().fg(Color::DarkGray)))
+            let help = format!(" ↑↓ move  ←→ tab  ⏎ open/seen  m merge mode  i inbox  {chat}q quit    ");
+            let old = chrono::DateTime::parse_from_rfc3339(&app.last_poll)
+                .is_ok_and(|at| (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).num_minutes() >= crate::view::OLD_AFTER_MINUTES);
+            let poll_style = if old { Style::new().fg(Color::Red).add_modifier(Modifier::BOLD) } else { Style::new().fg(Color::DarkGray) };
+            let poll_text = if old { format!("GitHub last read {poll}: the board is old") } else { format!("last poll {poll}") };
+            Line::from(vec![Span::styled(help, Style::new().fg(Color::DarkGray)), Span::styled(poll_text, poll_style)])
         }
     };
     frame.render_widget(Paragraph::new(footer_line), footer);

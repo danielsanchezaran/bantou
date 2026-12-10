@@ -356,12 +356,13 @@ fn overview(store: &Store, config: &Config) -> Result<Value> {
         "merge_method": config.merge.method,
     });
     let all_marks = store.marks()?;
-    let shown = |marks: Option<&Vec<crate::marks::Mark>>| marks.into_iter().flatten().map(|mark| json!({ "name": mark.name, "text": mark.text })).collect::<Vec<_>>();
+    let shown = |marks: Option<&Vec<crate::marks::Mark>>| marks.into_iter().flatten().map(|mark| json!({ "name": mark.name, "text": mark.text, "by": mark.by })).collect::<Vec<_>>();
     for group in &mut groups {
         let marks = shown(all_marks.get(&format!("group:{}", group["group"].as_str().unwrap_or_default())));
         group["marks"] = json!(marks);
     }
-    Ok(json!({ "desk_marks": shown(all_marks.get(crate::marks::DESK)), "groups": groups, "open_items": items, "policy": policy, "last_poll": store.meta("last_poll")? }))
+    let old = board.old_minutes.map(|minutes| format!("GitHub was last read {minutes} minutes ago: states here may be wrong; is `bantou poll` running?"));
+    Ok(json!({ "warning": old, "desk_marks": shown(all_marks.get(crate::marks::DESK)), "groups": groups, "open_items": items, "policy": policy, "last_poll": store.meta("last_poll")? }))
 }
 
 /// Events returned with a pull request unless the caller asks for more.
@@ -550,6 +551,7 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
                 excuses_check: optional_text(args, "excuses_check").to_string(),
                 head: if flag("at_head") { head } else { String::new() },
                 at: now(),
+                by: session.to_string(),
             };
             store.set_mark(target, &mark)?;
             Ok(json!({ "target": target, "mark": mark.name, "shown": !mark.text.trim().is_empty() }))
@@ -783,7 +785,9 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             if !group.is_empty() {
                 store.add_to_group(store.ensure_group(group, "mine")?, id)?;
             }
-            Ok(json!({ "watching": pr.to_string() }))
+            // Read it at once, so it does not stand blank until the next poll.
+            let read = if cfg!(test) { Ok(0) } else { crate::poller::read_now(store, config, std::slice::from_ref(&pr)) };
+            Ok(json!({ "watching": pr.to_string(), "read_failed": read.err().map(|error| format!("{error:#}")) }))
         }
         "set_groups" => {
             let now = now();

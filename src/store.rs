@@ -245,6 +245,9 @@ INSERT INTO mark (target, name, text, colour, turn, at)
 INSERT INTO mark (target, name, text, colour, excuses_check, at)
   SELECT p.repo || '#' || p.number, 'check excused', f.value, 'grey', f.value, COALESCE(p.polled_at, '') FROM pr_flag f JOIN pr p ON p.id = f.pr_id WHERE f.flag = 'excused_checks';
 DELETE FROM pr_flag WHERE flag IN ('hold', 'waiting_on', 'excused_checks');
+"#, r#"
+ALTER TABLE mark ADD COLUMN by TEXT NOT NULL DEFAULT '';
+DELETE FROM pr_flag WHERE flag = 'threads_unanswered';
 "#];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.
@@ -253,8 +256,6 @@ pub const FLAG_APPROVED_BY_COMMENT: &str = "approved_by_comment";
 pub const FLAG_MERGING: &str = "merging";
 /// Flag: the head at which the pull request was first seen ready; the value is `head time`.
 pub const FLAG_READY: &str = "ready";
-/// Flag: how many open review threads still wait for the author's answer.
-pub const FLAG_THREADS_UNANSWERED: &str = "threads_unanswered";
 /// Flag: who is asked for a review and has not given one; the value is the names, comma-separated.
 pub const FLAG_REVIEW_REQUESTED: &str = "review_requested";
 
@@ -606,10 +607,6 @@ impl Store {
         tx.execute(
             "INSERT INTO pr_flag (pr_id, flag, value) VALUES (?1, ?2, ?3) ON CONFLICT (pr_id, flag) DO UPDATE SET value = ?3",
             params![id, FLAG_REVIEW_REQUESTED, snapshot.requested_reviewers.join(", ")],
-        )?;
-        tx.execute(
-            "INSERT INTO pr_flag (pr_id, flag, value) VALUES (?1, ?2, ?3) ON CONFLICT (pr_id, flag) DO UPDATE SET value = ?3",
-            params![id, FLAG_THREADS_UNANSWERED, snapshot.unanswered_threads.to_string()],
         )?;
         tx.execute("DELETE FROM check_run WHERE pr_id = ?1", params![id])?;
         for check in &snapshot.checks {
