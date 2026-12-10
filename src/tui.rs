@@ -375,7 +375,8 @@ fn details(store: &Store, item: &PrItem) -> Result<Vec<Line<'static>>> {
             Turn::Ours => "our turn",
             Turn::Theirs => "their turn",
         };
-        lines.push(Line::from(vec![Span::styled("waiting: ", dim), Span::raw(format!("{whose} for {}", waiting.age()))]));
+        let on = item.waiting_on.as_ref().map(|who| format!(": {who}")).unwrap_or_default();
+        lines.push(Line::from(vec![Span::styled("waiting: ", dim), Span::raw(format!("{whose} for {}{on}", waiting.age()))]));
     }
     let failed: Vec<String> = store.checks(item.id)?.into_iter().filter(|check| check.failed()).map(|check| check.name).collect();
     if !failed.is_empty() {

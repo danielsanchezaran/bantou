@@ -372,7 +372,7 @@ impl Store {
 
     /// Decisions, newest first; with a target, only those about it.
     pub fn decisions(&self, target: Option<&str>) -> Result<Vec<Decision>> {
-        let mut statement = self.conn.prepare("SELECT id, text, by, source, refs, at FROM decision ORDER BY at DESC, id DESC")?;
+        let mut statement = self.conn.prepare("SELECT id, text, by, source, refs, at FROM decision WHERE done = 0 ORDER BY at DESC, id DESC")?;
         let rows = statement
             .query_map([], |row| {
                 Ok(Decision {
@@ -396,6 +396,13 @@ impl Store {
              github = CASE WHEN ?2 = '' THEN github ELSE ?2 END, slack = CASE WHEN ?3 = '' THEN slack ELSE ?3 END",
             params![name, github, slack],
         )?;
+        Ok(())
+    }
+
+    /// Marks a decision as used up or no longer valid, so it is not shown as standing.
+    pub fn close_decision(&self, id: i64) -> Result<()> {
+        let changed = self.conn.execute("UPDATE decision SET done = 1 WHERE id = ?1", params![id])?;
+        anyhow::ensure!(changed == 1, "there is no decision {id}");
         Ok(())
     }
 

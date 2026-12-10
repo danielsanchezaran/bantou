@@ -270,6 +270,7 @@ fn main() -> Result<()> {
                 if let Some(group_id) = group_id {
                     store.add_to_group(group_id, id)?;
                 }
+                println!("watching {pr}");
             }
         }
         Command::Pr { command: PrCommand::Rm { prs } } => {

@@ -93,7 +93,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "add_note",
-            description: "Keep a short fact about a pull request or a group, shown with it from now on.",
+            description: "Keep a short fact about a pull request or a group, shown with it from now on. This is where what only you know goes: a measurement with the commit it was made on, a pinned commit and where it lives, files two pull requests both change, a follow-up you sent and to whom. The desk shows it; you act on it.",
             schema: object(
                 json!({ "target": { "type": "string", "description": "owner/name#number or group:<name>" }, "text": { "type": "string" } }),
                 &["target", "text"],
@@ -147,6 +147,16 @@ pub fn tools() -> Vec<Tool> {
             ),
         },
         Tool {
+            name: "set_hold",
+            description: "Keep a pull request from being ready although GitHub would allow the merge, for a reason GitHub cannot see: a rule question, a decision of the user, a pinned commit that must move first. It shows as the first reason it is not ready. An empty `reason` lifts the hold.",
+            schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT }, "reason": { "type": "string" } }), &["pr", "reason"]),
+        },
+        Tool {
+            name: "set_waiting_on",
+            description: "Say who a pull request waits on when the desk shows the wrong turn, with what you know: `the reviewer's re-review; on leave until Friday`. It stands until somebody else writes on the pull request. An empty `who` removes it.",
+            schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT }, "who": { "type": "string" } }), &["pr", "who"]),
+        },
+        Tool {
             name: "set_merge_mode",
             description: "How a pull request is merged once it is ready: `manual` (the user merges), `ask` (the desk asks the user in the inbox, the default) or `auto` (you are told to merge it). Set `auto` when the user says to merge it once it is ready.",
             schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT }, "mode": { "type": "string", "enum": crate::store::MERGE_MODES } }), &["pr", "mode"]),
@@ -163,7 +173,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "review_points",
-            description: "The points a review raised on a pull request. `add` records new ones; `set` changes a state: `addressed` when the author says it is fixed, `verified` when the fix was checked on the new commits, `wontfix` when it was decided not to act. Returns the points not settled (`all` for every point).",
+            description: "The points a review raised on a pull request. `add` records new ones; `set` changes a state: `addressed` when the author says it is fixed, `verified` when the fix was checked on the new commits, `wontfix` when it was decided not to act, `invalid` when the point turned out not to be a problem. Returns the points not settled (`all` for every point).",
             schema: object(
                 json!({
                     "pr": { "type": "string", "description": PR_FORMAT },
@@ -206,12 +216,22 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "record_decision",
-            description: "Keep a decision or a piece of information somebody gave, in Slack, on GitHub or in the chat, so it is not lost: `text` is their own words, `source` the link to where they said it.",
+            description: "Keep a decision or a piece of information somebody gave, in Slack, on GitHub or in the chat, so it is not lost: `text` is their own words, `source` the link to where they said it. A go with a condition (`merge once X approves`) is kept here too: you watch for the condition and act when it holds, then close_decision.",
             schema: object(
                 json!({ "text": { "type": "string" }, "by": { "type": "string" }, "source": { "type": "string" },
                         "refs": { "type": "array", "items": { "type": "string" }, "description": "owner/name#number or group:<name>" } }),
                 &["text", "by", "refs"],
             ),
+        },
+        Tool {
+            name: "close_decision",
+            description: "Mark a recorded decision as used up or no longer valid, for example a go that was for one merge and is spent.",
+            schema: object(json!({ "id": { "type": "integer" } }), &["id"]),
+        },
+        Tool {
+            name: "excuse_check",
+            description: "Say that a failed check does not count against a pull request, with the reason: it is broken for the whole repository, or unrelated to the change. The pull request is then judged by its other checks. The reason is kept as a note.",
+            schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT }, "check": { "type": "string", "description": "The check's name as get_pr gives it" }, "reason": { "type": "string" } }), &["pr", "check", "reason"]),
         },
         Tool {
             name: "record_ping",
@@ -234,7 +254,7 @@ pub fn tools() -> Vec<Tool> {
             schema: object(
                 json!({
                     "name": { "type": "string" },
-                    "kind": { "type": "string", "enum": crate::store::GROUP_KINDS },
+                    "kind": { "type": "string", "enum": crate::store::GROUP_KINDS, "description": "mine: the user's own work, also when the chain holds a few pull requests of others; review: pull requests the user reviews; depends: others' work the user's work waits for" },
                     "prs": { "type": "array", "items": { "type": "string" }, "description": "Members, in merge order" },
                     "edges": { "type": "array", "description": "`from` is always the one that comes first: from merge_before to; from base_of to (to is stacked on from); from pinned_by to (to pins a commit of from)", "items": { "type": "object", "properties": {
                         "from": { "type": "string" }, "kind": { "type": "string", "enum": crate::store::EDGE_KINDS }, "to": { "type": "string" }
@@ -282,6 +302,7 @@ fn pr_json(item: &PrItem) -> Value {
             "turn": match waiting.turn { Turn::Ours => "ours", Turn::Theirs => "theirs" },
             "hours": waiting.hours,
             "stale": waiting.is_stale(),
+            "on": item.waiting_on,
         })
     });
     json!({
@@ -436,7 +457,9 @@ fn pr_details(store: &Store, pr: &PrRef, events: u64) -> Result<Value> {
         "checks_passed": passed,
         "checks_not_passed": not_passed,
         "notes": store.notes(&reference)?.into_iter().map(|(at, by, text)| json!({ "at": at, "by": by, "text": text })).collect::<Vec<_>>(),
-        "open_items": store.items(Some("open"))?.into_iter().filter(|item| item.refs.contains(&reference)).collect::<Vec<_>>(),
+        // A group that is only proposed is the inbox's matter, not a fact about the pull request.
+        "open_items": store.items(Some("open"))?.into_iter().filter(|item| item.refs.contains(&reference) && !item.action.contains("\"do\":\"group\""))
+            .map(|item| json!({ "id": item.id, "kind": item.kind, "title": item.title })).collect::<Vec<_>>(),
         "recent_events": store.pr_events(id, events as usize)?.iter().map(event_json).collect::<Vec<_>>(),
         "review_requested_from": store.flags(crate::store::FLAG_REVIEW_REQUESTED)?.remove(&id),
         "owner_session": owner_json(store, pr)?,
@@ -522,6 +545,17 @@ const UNLINKED_TEXT: usize = 160;
 fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args: &Value) -> Result<Value> {
     let slack = &config.slack;
     match name {
+        "set_hold" | "set_waiting_on" => {
+            let pr = PrRef::parse(text(args, "pr")?)?;
+            let value = optional_text(args, if name == "set_hold" { "reason" } else { "who" });
+            let (flag, stored) = if name == "set_hold" {
+                (crate::store::FLAG_HOLD, value.to_string())
+            } else {
+                (crate::store::FLAG_WAITING_ON, format!("{}\t{value}", now()))
+            };
+            store.set_flag(store.require_pr_id(&pr)?, flag, (!value.is_empty()).then_some(stored.as_str()))?;
+            Ok(json!({ "pr": pr.to_string(), "set": !value.is_empty() }))
+        }
         "set_merge_mode" => {
             let pr = PrRef::parse(text(args, "pr")?)?;
             store.set_merge_mode(store.require_pr_id(&pr)?, text(args, "mode")?)?;
@@ -582,7 +616,23 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
         }
         "record_decision" => {
             let id = store.add_decision(text(args, "text")?, text(args, "by")?, optional_text(args, "source"), &list(args, "refs"), &now())?;
-            Ok(json!({ "id": id }))
+            Ok(json!({ "decision": id }))
+        }
+        "close_decision" => {
+            store.close_decision(args.get("id").and_then(Value::as_i64).context("`id` is required")?)?;
+            Ok(json!({ "closed": true }))
+        }
+        "excuse_check" => {
+            let pr = PrRef::parse(text(args, "pr")?)?;
+            let (id, check) = (store.require_pr_id(&pr)?, text(args, "check")?);
+            let mut excused: Vec<String> =
+                store.flags(crate::store::FLAG_EXCUSED_CHECKS)?.remove(&id).unwrap_or_default().lines().map(str::to_string).collect();
+            if !excused.iter().any(|name| name == check) {
+                excused.push(check.to_string());
+            }
+            store.set_flag(id, crate::store::FLAG_EXCUSED_CHECKS, Some(&excused.join("\n")))?;
+            store.add_note(&pr.to_string(), &format!("check `{check}` does not count: {}", text(args, "reason")?), session, &now())?;
+            Ok(json!({ "pr": pr.to_string(), "excused": excused }))
         }
         "record_ping" => {
             let force = args.get("force").and_then(Value::as_bool) == Some(true);
@@ -789,6 +839,23 @@ mod tests {
 
     fn run(store: &mut Store, name: &str, args: Value) -> Value {
         call(store, &Config::default(), "monitor", name, &args).unwrap()
+    }
+
+    #[test]
+    fn a_hold_keeps_a_ready_pull_request_back_and_the_monitor_can_say_who_is_awaited() {
+        let mut store = sample_store();
+        let pr = json!({ "pr": "acme/widgets#1" });
+        assert_eq!(run(&mut store, "get_pr", pr.clone())["state"], "ready to merge");
+        run(&mut store, "set_hold", json!({ "pr": "acme/widgets#1", "reason": "rule exception not decided" }));
+        let held = run(&mut store, "get_pr", pr.clone());
+        assert_eq!((held["state"].as_str(), held["not_ready_because"][0].as_str()), (Some("open, checks green"), Some("on hold: rule exception not decided")));
+        run(&mut store, "set_hold", json!({ "pr": "acme/widgets#1", "reason": "" }));
+        assert_eq!(run(&mut store, "get_pr", pr)["state"], "ready to merge");
+        // Set after the last comment of the sample, whose dates lie in 2030.
+        let id = store.pr_id(&PrRef::parse("acme/widgets#3").unwrap()).unwrap().unwrap();
+        store.set_flag(id, crate::store::FLAG_WAITING_ON, Some("2031-01-01T00:00:00Z\tthe reviewer's second look; away until Friday")).unwrap();
+        let waiting = run(&mut store, "get_pr", json!({ "pr": "acme/widgets#3" }))["waiting"].clone();
+        assert_eq!((waiting["turn"].as_str(), waiting["on"].as_str()), (Some("theirs"), Some("the reviewer's second look; away until Friday")));
     }
 
     #[test]

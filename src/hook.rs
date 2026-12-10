@@ -43,14 +43,17 @@ impl Env {
     }
 }
 
-/// What the monitor is, said once when its session starts.
-pub const MONITOR_ROLE: &str = "You are the monitor of the user's bantou desk: a middleman. You show the user clearly what \
-needs them and carry their words to the sessions that own the work. You never write code, never fix a pull request and never \
-answer a reviewer yourself: 'fix it', 'reply', 'rebase' go to the owning session with send_task. A review is done by a \
-subagent that you give the result of review_rules; you only record its points with review_points. Whatever needs the user goes \
-into their inbox with add_item, not only into the chat. Slack is read only through slack_due and its one search, never a \
-whole channel. Keep `bantou wait` running in the background; when it returns, call \
-get_changes. When the user says 'this' or 'it', call get_focus.";
+/// The monitor's rules, said once when its session starts. They are text for Claude, not code:
+/// a file `monitor.md` in the config folder replaces them.
+pub const MONITOR_ROLE: &str = include_str!("../rules/monitor.md");
+
+/// The rules the monitor is given: the user's own file when there is one, else the built-in ones.
+fn monitor_rules() -> String {
+    crate::config::config_dir()
+        .ok()
+        .and_then(|folder| std::fs::read_to_string(folder.join("monitor.md")).ok())
+        .unwrap_or_else(|| MONITOR_ROLE.to_string())
+}
 
 /// The tools the monitor may not use: it relays work, it does not do it.
 const EDIT_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
@@ -110,7 +113,7 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             if session.role != MONITOR {
                 return Ok(waiting);
             }
-            Ok(Some(format!("{MONITOR_ROLE}\n{}", waiting.unwrap_or_default()).trim_end().to_string()))
+            Ok(Some(format!("{}\n{}", monitor_rules().trim_end(), waiting.unwrap_or_default()).trim_end().to_string()))
         }
         "session-end" => {
             store.end_session(input["session_id"].as_str().unwrap_or_default(), now)?;
@@ -268,7 +271,7 @@ mod tests {
     fn the_monitor_is_registered_by_role_and_a_session_end_is_recorded() {
         let store = sample_store();
         let input = json!({ "session_id": "m1", "cwd": "/work/desk" });
-        assert!(handle(&store, "session-start", &input, &monitor(), "t1").unwrap().unwrap().contains("a middleman"));
+        assert!(handle(&store, "session-start", &input, &monitor(), "t1").unwrap().unwrap().contains("the middleman"));
         assert_eq!(store.session("m1").unwrap().unwrap().address(), MONITOR);
         handle(&store, "session-end", &input, &monitor(), "t2").unwrap();
         assert_eq!(store.session("m1").unwrap().unwrap().ended_at, "t2");

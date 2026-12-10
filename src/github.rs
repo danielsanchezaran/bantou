@@ -1,5 +1,6 @@
 //! Reads pull requests from GitHub through the user's `gh`, one GraphQL request for all of them.
 
+use std::collections::HashSet;
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
@@ -19,6 +20,11 @@ fragment F on PullRequest {
     ... on CheckRun { name status conclusion detailsUrl }
     ... on StatusContext { context state targetUrl }
   } } } } } }
+  baseRef { target { ... on Commit { statusCheckRollup { state contexts(first: 100) { nodes {
+    __typename
+    ... on CheckRun { name status conclusion }
+    ... on StatusContext { context state }
+  } } } } } }
   reviews(last: 60) { nodes { id state submittedAt url body author { __typename login } commit { oid } } }
   comments(last: 60) { nodes { id createdAt updatedAt url body author { __typename login } } }
   reviewThreads(last: 100) { nodes { isResolved comments(last: 30) { nodes {
@@ -34,7 +40,11 @@ pub fn build_query(prs: &[PrRef]) -> String {
     let mut query = String::from("query {\n");
     for (index, pr) in prs.iter().enumerate() {
         query.push_str(&format!(
-            "  p{index}: repository(owner: {owner}, name: {name}) {{ pullRequest(number: {number}) {{ ...F }} }}\n",
+            // Whether a check is required depends on the pull request, so this part cannot sit in the shared fragment.
+            "  p{index}: repository(owner: {owner}, name: {name}) {{ pullRequest(number: {number}) {{ ...F \
+             required: commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ contexts(first: 100) {{ nodes {{ \
+             ... on CheckRun {{ name isRequired(pullRequestNumber: {number}) }} \
+             ... on StatusContext {{ context isRequired(pullRequestNumber: {number}) }} }} }} }} }} }} }} }} }}\n",
             owner = Value::from(pr.owner()),
             name = Value::from(pr.name()),
             number = pr.number,
@@ -111,7 +121,15 @@ pub fn parse_response(prs: &[PrRef], response: &Value) -> Vec<Result<PrSnapshot,
                 return Err(format!("{pr}: not returned by GitHub (missing, or no access)"));
             }
             let raw: RawPr = serde_json::from_value(node.clone()).map_err(|error| format!("{pr}: {error}"))?;
-            Ok(raw.into_snapshot(pr.clone()))
+            let contexts = &node["required"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"];
+            let required = contexts
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|context| context["isRequired"] == true)
+                .filter_map(|context| context["name"].as_str().or(context["context"].as_str()).map(str::to_string))
+                .collect();
+            Ok(raw.into_snapshot(pr.clone(), &required))
         })
         .collect()
 }
@@ -168,6 +186,9 @@ struct RawPr {
     changed_files: i64,
     author: Option<Actor>,
     review_requests: Nodes<RawRequest>,
+    /// Missing in a response once the base branch was deleted.
+    #[serde(default)]
+    base_ref: Option<RawBase>,
     commits: Nodes<RawCommitNode>,
     reviews: Nodes<RawReview>,
     comments: Nodes<RawComment>,
@@ -177,6 +198,40 @@ struct RawPr {
 #[derive(Deserialize)]
 struct RawCommitNode {
     commit: RawCommit,
+}
+
+#[derive(Deserialize)]
+struct RawBase {
+    target: Option<RawCommit>,
+}
+
+/// The conclusion given to a failed check that fails on the base branch too: not this pull request's doing.
+pub const FAILS_ON_BASE: &str = "FAILS_ON_BASE";
+
+/// The conclusion given to a failed check that the repository does not require for a merge, when it requires others.
+pub const FAILED_NOT_REQUIRED: &str = "FAILED_NOT_REQUIRED";
+
+/// Marks the failed checks that do not count against the pull request, and gives the state of what is left.
+///
+/// A failure does not count when the check fails on the base too, or when the repository requires
+/// some checks for a merge and this one is not among them.
+fn excuse_failures(ci_state: String, checks: &mut [Check], base: Vec<Check>, required: &HashSet<String>) -> String {
+    let failing_on_base: HashSet<String> = base.into_iter().filter(Check::failed).map(|check| check.name).collect();
+    let mut excused = false;
+    for check in checks.iter_mut().filter(|check| check.failed()) {
+        if failing_on_base.contains(&check.name) {
+            check.conclusion = FAILS_ON_BASE.to_string();
+        } else if !required.is_empty() && !required.contains(&check.name) {
+            check.conclusion = FAILED_NOT_REQUIRED.to_string();
+        } else {
+            continue;
+        }
+        excused = true;
+    }
+    if !excused || ci_state != "FAILURE" || checks.iter().any(Check::failed) {
+        return ci_state;
+    }
+    if checks.iter().any(|check| check.conclusion == "PENDING") { "PENDING" } else { "SUCCESS" }.to_string()
 }
 
 #[derive(Deserialize)]
@@ -286,9 +341,9 @@ impl RawComment {
 }
 
 impl RawPr {
-    fn into_snapshot(self, pr: PrRef) -> PrSnapshot {
+    fn into_snapshot(self, pr: PrRef, required: &HashSet<String>) -> PrSnapshot {
         let rollup = self.commits.nodes.into_iter().next().and_then(|node| node.commit.status_check_rollup);
-        let (ci_state, checks) = match rollup {
+        let (ci_state, mut checks): (String, Vec<Check>) = match rollup {
             Some(rollup) => (
                 match rollup.state.as_str() {
                     "EXPECTED" => "PENDING".to_string(),
@@ -299,6 +354,9 @@ impl RawPr {
             ),
             None => (String::new(), Vec::new()),
         };
+        let base_rollup = self.base_ref.and_then(|base| base.target).and_then(|commit| commit.status_check_rollup);
+        let base_checks = base_rollup.map(|rollup| rollup.contexts.nodes.into_iter().map(RawContext::into_check).collect()).unwrap_or_default();
+        let ci_state = excuse_failures(ci_state, &mut checks, base_checks, required);
         let unresolved_threads = self.review_threads.nodes.iter().filter(|thread| !thread.is_resolved).count() as i64;
         PrSnapshot {
             pr,
@@ -418,6 +476,28 @@ pub mod tests {
         // A bot is marked as one; people and teams still asked for a review are listed.
         assert_eq!(snapshot.review_comments[0].author, "linter[bot]");
         assert_eq!(snapshot.requested_reviewers, ["rev2", "core"]);
+    }
+
+    #[test]
+    fn a_check_that_fails_on_the_base_too_does_not_fail_the_pull_request() {
+        let check = |name: &str, conclusion: &str| Check { name: name.to_string(), conclusion: conclusion.to_string(), url: String::new() };
+        let none = HashSet::new();
+        let mut checks = vec![check("config", "FAILURE"), check("tests", "SUCCESS")];
+        let state = excuse_failures("FAILURE".to_string(), &mut checks, vec![check("config", "FAILURE"), check("tests", "SUCCESS")], &none);
+        assert_eq!((state.as_str(), checks[0].conclusion.as_str()), ("SUCCESS", FAILS_ON_BASE));
+        // A failure of its own still fails it, and a green base excuses nothing.
+        let mut own = vec![check("config", "FAILURE"), check("tests", "FAILURE")];
+        assert_eq!(excuse_failures("FAILURE".to_string(), &mut own, vec![check("config", "FAILURE")], &none), "FAILURE");
+        let mut green_base = vec![check("config", "FAILURE")];
+        assert_eq!(excuse_failures("FAILURE".to_string(), &mut green_base, vec![check("config", "SUCCESS")], &none), "FAILURE");
+        assert_eq!(green_base[0].conclusion, "FAILURE");
+        // Where the repository requires some checks, a failed check outside them does not count; a required one does.
+        let required = HashSet::from(["tests".to_string()]);
+        let mut optional = vec![check("config", "FAILURE"), check("tests", "SUCCESS")];
+        assert_eq!(excuse_failures("FAILURE".to_string(), &mut optional, Vec::new(), &required), "SUCCESS");
+        assert_eq!(optional[0].conclusion, FAILED_NOT_REQUIRED);
+        let mut needed = vec![check("tests", "FAILURE")];
+        assert_eq!(excuse_failures("FAILURE".to_string(), &mut needed, Vec::new(), &required), "FAILURE");
     }
 
     #[test]

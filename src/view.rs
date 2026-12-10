@@ -8,7 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::model::PrRef;
 use crate::sessions::TaskMark;
 use crate::status::{self, Light, Waiting};
-use crate::store::{Activity, EdgeRow, PrRow, Store, FLAG_APPROVED_BY_COMMENT, FLAG_MERGING};
+use crate::store::{Activity, EdgeRow, PrRow, Store, FLAG_APPROVED_BY_COMMENT, FLAG_HOLD, FLAG_MERGING, FLAG_WAITING_ON};
 
 /// Days a merged or closed pull request stays on the board.
 const KEEP_FINISHED_DAYS: i64 = 3;
@@ -56,6 +56,8 @@ pub struct PrItem {
     /// Whether a task about it is with a session, and whether that session has read it.
     pub task: Option<TaskMark>,
     pub waiting: Option<Waiting>,
+    /// Who it waits on and why, as the monitor recorded it, while nobody else has written since.
+    pub waiting_on: Option<String>,
     pub blockers: Vec<String>,
     pub head_sha: String,
     /// Review points not yet addressed, or addressed but not checked again on the current head.
@@ -116,6 +118,8 @@ impl Board {
         let approved_by_comment = store.flags(FLAG_APPROVED_BY_COMMENT)?;
         let merging = store.flags(FLAG_MERGING)?;
         let points = store.open_point_counts()?;
+        let (holds, waiting_ons) = (store.flags(FLAG_HOLD)?, store.flags(FLAG_WAITING_ON)?);
+        let excused = store.flags(crate::store::FLAG_EXCUSED_CHECKS)?;
         let mut needs: HashMap<String, usize> = HashMap::new();
         for item in store.items(Some("open"))? {
             for reference in item.refs {
@@ -133,7 +137,44 @@ impl Board {
             let by_comment = approved_by_comment.contains_key(&row.id);
             // The monitor's merge counts only for the head it started on.
             let merging_now = row.state == "OPEN" && merging.get(&row.id).is_some_and(|head| *head == row.head_sha);
-            let light = if merging_now { Light::Merging } else { status::light(row, &names, by_comment) };
+            let hold = holds.get(&row.id);
+            // Failed checks the monitor excused leave the pull request judged by its other checks.
+            let judged;
+            let row = match excused.get(&row.id) {
+                Some(names) if row.ci_state == "FAILURE" => {
+                    let checks = store.checks(row.id)?;
+                    let counts = |check: &&crate::model::Check| !names.lines().any(|name| name == check.name);
+                    let state = if checks.iter().filter(counts).any(|check| check.failed()) {
+                        "FAILURE"
+                    } else if checks.iter().filter(counts).any(|check| check.conclusion == "PENDING") {
+                        "PENDING"
+                    } else {
+                        "SUCCESS"
+                    };
+                    judged = PrRow { ci_state: state.to_string(), ..row.clone() };
+                    &judged
+                }
+                _ => row,
+            };
+            let light = match status::light(row, &names, by_comment) {
+                _ if merging_now => Light::Merging,
+                // A hold keeps an otherwise ready pull request from being merged.
+                Light::Ready if hold.is_some() => Light::Healthy,
+                light => light,
+            };
+            let mut waiting = status::waiting(row, activity.get(&row.id).unwrap_or(&no_activity), &me, now);
+            // "Waiting on a person" stands until somebody else writes on the pull request.
+            let waiting_on = waiting_ons.get(&row.id).and_then(|value| value.split_once('\t')).and_then(|(set_at, who)| {
+                let set_at = DateTime::parse_from_rfc3339(set_at).ok()?.with_timezone(&Utc);
+                let answered = activity.get(&row.id).and_then(|activity| activity.others.as_deref()).is_some_and(|others| {
+                    DateTime::parse_from_rfc3339(others).is_ok_and(|others| others.with_timezone(&Utc) > set_at)
+                });
+                (!answered && waiting.is_some()).then(|| (set_at, who.to_string()))
+            });
+            if let (Some((set_at, _)), Some(waiting)) = (&waiting_on, waiting.as_mut()) {
+                waiting.turn = status::Turn::Theirs;
+                waiting.hours = (now - *set_at).num_hours().max(0);
+            }
             items.insert(
                 row.id,
                 PrItem {
@@ -147,10 +188,11 @@ impl Board {
                     news: unseen.get(&row.id).copied().unwrap_or(0),
                     needs_you: needs.get(&row.pr.to_string()).copied().unwrap_or(0),
                     task: tasks.get(&row.pr.to_string()).copied(),
-                    waiting: status::waiting(row, activity.get(&row.id).unwrap_or(&no_activity), &me, now),
+                    waiting,
+                    waiting_on: waiting_on.map(|(_, who)| who),
                     blockers: match light {
                         Light::Merged | Light::Closed | Light::Unknown | Light::Ready | Light::Merging => Vec::new(),
-                        _ => status::blockers(row, &names, by_comment),
+                        _ => hold.map(|reason| format!("on hold: {reason}")).into_iter().chain(status::blockers(row, &names, by_comment)).collect(),
                     },
                     head_sha: row.head_sha.clone(),
                     open_points: points.get(&row.id).copied().unwrap_or(0),

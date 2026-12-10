@@ -19,7 +19,7 @@ use crate::store::Store;
 pub const DEFAULT_RULES: &str = include_str!("../rules/default.md");
 
 /// The states of a review point.
-pub const POINT_STATES: &[&str] = &["open", "addressed", "verified", "wontfix"];
+pub const POINT_STATES: &[&str] = &["open", "addressed", "verified", "wontfix", "invalid"];
 
 /// One point a review raised.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

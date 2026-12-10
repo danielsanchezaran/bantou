@@ -41,6 +41,44 @@ rules or policies of any company are committed here. Everything specific to an o
 in the user's config folder or in a separate private "overlay" repository that the config points
 to (section 10). The repository ships only generic defaults.
 
+## 2a. What is code, what is rules, what is config
+
+Three kinds of thing make the desk work. Each new need is put into exactly one of them.
+
+| | Code (the desk, Rust) | Rules (text for Claude) | Config (the user's values) |
+|---|---|---|---|
+| What it is | Facts and bookkeeping. Runs without a model, gives the same result every time. | Judgment and procedure. Read by the monitor's Claude, which decides. | Choices of one user or team. |
+| Where | `src/` | `rules/monitor.md` (the monitor's rules), `rules/default.md` (how to review); a repository's own rule files for its reviews | `config.toml` in the config folder; `monitor.md` there replaces the built-in rules |
+| Changes by | a code change and a release | editing a text file; no build | `bantou init` or editing the file |
+
+**Code does** what is a fact or must never be forgotten:
+
+- read GitHub and keep the state: checks, approvals, requested reviewers, threads, commits;
+- turn changes into events and deliver each once;
+- keep what it is told: groups, order, owners, tasks, notes, decisions, review points, Slack messages;
+- draw the board and the inbox;
+- pass messages between sessions, and tell dependents when a pull request merges or moves;
+- ask the merge question once per head, and keep a ping from being repeated too soon;
+- guard the few hard limits: the monitor edits no files, a dry run changes nothing outside, no whole Slack channel is read.
+
+**Rules say** what needs understanding, and so is done by Claude, not by code:
+
+- what matters to the user and how to say it shortly;
+- whose move it really is, whether a failed check counts, whether a pull request is blocked for a reason GitHub cannot see;
+- whether a commit answers a review point, and whether a point was valid;
+- when a go with a condition has come true;
+- what a measurement proves and for which commit, whether a pinned commit is still right, which files two pull requests share (the monitor checks these with read-only commands and writes the result down as a note);
+- how to review, by the repository's own rule files;
+- who to ask, when, and with which words.
+
+For these the code offers only a place to write the answer down and show it (`add_note`,
+`record_decision`, `set_hold`, `set_waiting_on`, `excuse_check`, `review_points`). It never works
+the answer out. When a wish sounds like "the desk should understand X", it is a rule; when it
+sounds like "the desk should remember or show X", it is code.
+
+**Config holds** what differs between users: watch hours, merge method and window, whether an LGTM
+comment counts, which posts need approval, Slack intervals, which files are review rules.
+
 ## 3. Roles
 
 | Role | What it is | What it does |

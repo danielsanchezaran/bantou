@@ -222,6 +222,8 @@ CREATE TABLE review_point (
 ALTER TABLE person ADD COLUMN note TEXT NOT NULL DEFAULT '';
 UPDATE edge SET kind = 'base_of' WHERE kind = 'stacked_on';
 UPDATE edge SET kind = 'pinned_by' WHERE kind = 'pins';
+"#, r#"
+ALTER TABLE decision ADD COLUMN done INTEGER NOT NULL DEFAULT 0;
 "#];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.
@@ -230,6 +232,12 @@ pub const FLAG_APPROVED_BY_COMMENT: &str = "approved_by_comment";
 pub const FLAG_MERGING: &str = "merging";
 /// Flag: the head at which the pull request was first seen ready; the value is `head time`.
 pub const FLAG_READY: &str = "ready";
+/// Flag: the pull request must not merge although GitHub would allow it; the value is the reason.
+pub const FLAG_HOLD: &str = "hold";
+/// Flag: failed checks the monitor says do not count against the pull request; the value is their names, one per line.
+pub const FLAG_EXCUSED_CHECKS: &str = "excused_checks";
+/// Flag: who the pull request waits on, as the monitor knows it; the value is `time<TAB>who and why`.
+pub const FLAG_WAITING_ON: &str = "waiting_on";
 /// Flag: who is asked for a review and has not given one; the value is the names, comma-separated.
 pub const FLAG_REVIEW_REQUESTED: &str = "review_requested";
 
