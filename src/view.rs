@@ -176,7 +176,7 @@ impl Board {
                 (!answered).then_some((set_at, mark))
             });
             if let (Some((set_at, mark)), Some(waiting)) = (&turn_mark, waiting.as_mut()) {
-                waiting.turn = if mark.turn == "ours" { status::Turn::Ours } else { status::Turn::Theirs };
+                waiting.turn = Some(if mark.turn == "ours" { status::Turn::Ours } else { status::Turn::Theirs });
                 waiting.hours = (now - *set_at).num_hours().max(0);
             }
             items.insert(
@@ -418,14 +418,16 @@ pub mod tests {
     }
 
     #[test]
-    fn stale_tab_lists_what_waits_too_long() {
+    fn stale_tab_lists_what_the_agent_said_waits_too_long() {
         let store = sample_store();
-        let board = Board::load(&store, now()).unwrap();
-        let rows = board.rows(&store, Tab::Stale, &HashSet::new()).unwrap();
-        // Every sample pull request has a review from 2030-01-02 that nobody answered.
-        assert_eq!(rows.len(), 5);
+        let stale = |store: &Store| Board::load(store, now()).unwrap().rows(store, Tab::Stale, &HashSet::new()).unwrap();
+        // The sample reviews of 2030-01-02 are unanswered, but nobody said whose move it is.
+        assert!(stale(&store).is_empty());
+        let mark = Mark { name: "waiting".into(), text: "our answer".into(), turn: "ours".into(), at: "2030-01-02T12:00:00Z".into(), ..Default::default() };
+        store.set_mark("acme/widgets#1", &mark).unwrap();
+        let rows = stale(&store);
         let Row::Pr(item) = &rows[0] else { panic!("expected a pull request") };
-        assert_eq!(item.waiting.unwrap().turn, status::Turn::Ours);
+        assert_eq!((rows.len(), item.waiting.unwrap().turn), (1, Some(status::Turn::Ours)));
     }
 
     #[test]

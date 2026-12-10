@@ -45,13 +45,14 @@ pub fn light_span(light: Light) -> Span<'static> {
 
 fn waiting_span(waiting: Waiting) -> Span<'static> {
     let arrow = match waiting.turn {
-        Turn::Ours => "←",
-        Turn::Theirs => "→",
+        Some(Turn::Ours) => "←",
+        Some(Turn::Theirs) => "→",
+        None => "",
     };
     let style = match (waiting.is_stale(), waiting.turn) {
-        (true, Turn::Ours) => Style::new().fg(Color::Red),
-        (true, Turn::Theirs) => Style::new().fg(Color::Yellow),
-        (false, _) => Style::new().fg(Color::DarkGray),
+        (true, Some(Turn::Ours)) => Style::new().fg(Color::Red),
+        (true, Some(Turn::Theirs)) => Style::new().fg(Color::Yellow),
+        _ => Style::new().fg(Color::DarkGray),
     };
     Span::styled(format!(" ◷{arrow}{}", waiting.age()), style)
 }
@@ -387,11 +388,13 @@ fn details(store: &Store, item: &PrItem) -> Result<Vec<Line<'static>>> {
         lines.push(Line::from(vec![Span::styled("not ready: ", dim), Span::styled(item.blockers.join(", "), Style::new().fg(Color::Yellow))]));
     }
     if let Some(waiting) = item.waiting {
-        let whose = match waiting.turn {
-            Turn::Ours => "our turn",
-            Turn::Theirs => "their turn",
+        let (label, text) = match (waiting.turn, waiting.last_by_us) {
+            (Some(Turn::Ours), _) => ("waiting: ", format!("our turn for {}", waiting.age())),
+            (Some(Turn::Theirs), _) => ("waiting: ", format!("their turn for {}", waiting.age())),
+            (None, true) => ("last word: ", format!("ours, {} ago", waiting.age())),
+            (None, false) => ("last word: ", format!("theirs, {} ago", waiting.age())),
         };
-        lines.push(Line::from(vec![Span::styled("waiting: ", dim), Span::raw(format!("{whose} for {}", waiting.age()))]));
+        lines.push(Line::from(vec![Span::styled(label, dim), Span::raw(text)]));
     }
     for mark in &item.marks {
         let old = if mark.outdated(&item.head_sha) { "  (older than the head)" } else { "" };

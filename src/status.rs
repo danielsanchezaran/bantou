@@ -98,10 +98,13 @@ pub enum Turn {
     Theirs,
 }
 
-/// Whose turn it is and for how long.
+/// Who wrote last on a pull request and how long ago; whose turn it is only when the agent said so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Waiting {
-    pub turn: Turn,
+    /// Whose move it is, as a mark of the agent says; the desk does not work it out.
+    pub turn: Option<Turn>,
+    /// Whether the user's side wrote or pushed last.
+    pub last_by_us: bool,
     pub hours: i64,
 }
 
@@ -113,8 +116,9 @@ pub const STALE_THEIRS_HOURS: i64 = 48;
 impl Waiting {
     pub fn is_stale(&self) -> bool {
         match self.turn {
-            Turn::Ours => self.hours >= STALE_OURS_HOURS,
-            Turn::Theirs => self.hours >= STALE_THEIRS_HOURS,
+            Some(Turn::Ours) => self.hours >= STALE_OURS_HOURS,
+            Some(Turn::Theirs) => self.hours >= STALE_THEIRS_HOURS,
+            None => false,
         }
     }
 
@@ -132,7 +136,7 @@ fn parse(time: &Option<String>) -> Option<DateTime<Utc>> {
     time.as_deref().and_then(|text| DateTime::parse_from_rfc3339(text).ok()).map(|time| time.with_timezone(&Utc))
 }
 
-/// Whose turn it is on `row`, from the last activity of each side.
+/// Which side wrote last on `row` and when, from the last activity of each side.
 ///
 /// A push counts for the author's side: ours on the user's own pull request, theirs on one the
 /// user reviews. Closed, merged and draft pull requests wait for nobody.
@@ -142,14 +146,14 @@ pub fn waiting(row: &PrRow, activity: &Activity, me: &str, now: DateTime<Utc>) -
     }
     let (own, others, head) = (parse(&activity.own), parse(&activity.others), parse(&activity.head));
     let (ours, theirs) = if row.author == me { (own.max(head), others) } else { (own, others.max(head)) };
-    let (turn, since) = match (ours, theirs) {
-        // Nobody has written yet: the author moved last, by opening or pushing, so the other side is awaited.
-        (None, None) => (if row.author == me { Turn::Theirs } else { Turn::Ours }, parse(&Some(row.updated_at.clone()))?),
-        (ours, Some(theirs)) if ours.map_or(true, |ours| theirs > ours) => (Turn::Ours, theirs),
-        (Some(ours), _) => (Turn::Theirs, ours),
-        (None, Some(theirs)) => (Turn::Ours, theirs),
+    let (last_by_us, since) = match (ours, theirs) {
+        // Nobody has written yet: the author moved last, by opening or pushing.
+        (None, None) => (row.author == me, parse(&Some(row.updated_at.clone()))?),
+        (ours, Some(theirs)) if ours.map_or(true, |ours| theirs > ours) => (false, theirs),
+        (Some(ours), _) => (true, ours),
+        (None, Some(theirs)) => (false, theirs),
     };
-    Some(Waiting { turn, hours: (now - since).num_hours().max(0) })
+    Some(Waiting { turn: None, last_by_us, hours: (now - since).num_hours().max(0) })
 }
 
 #[cfg(test)]
@@ -206,29 +210,29 @@ mod tests {
     }
 
     #[test]
-    fn a_review_after_our_push_makes_it_our_turn() {
+    fn a_review_after_our_push_is_their_last_word_and_no_turn_is_guessed() {
         let mine = row(|row| row.author = "dev".into());
         let activity = Activity { own: None, others: at(10), head: at(8) };
         let waiting = waiting(&mine, &activity, "dev", noon_next_day()).unwrap();
-        assert_eq!((waiting.turn, waiting.hours), (Turn::Ours, 26));
-        assert!(waiting.is_stale());
+        assert_eq!((waiting.turn, waiting.last_by_us, waiting.hours), (None, false, 26));
+        assert!(!waiting.is_stale());
+        assert!(Waiting { turn: Some(Turn::Ours), ..waiting }.is_stale());
         assert_eq!(waiting.age(), "26h");
     }
 
     #[test]
-    fn our_push_after_a_review_hands_the_turn_back() {
+    fn our_push_after_a_review_is_our_last_word() {
         let mine = row(|row| row.author = "dev".into());
         let activity = Activity { own: None, others: at(10), head: at(11) };
         let waiting = waiting(&mine, &activity, "dev", noon_next_day()).unwrap();
-        assert_eq!(waiting.turn, Turn::Theirs);
-        assert!(!waiting.is_stale());
+        assert!(waiting.last_by_us);
     }
 
     #[test]
-    fn on_a_reviewed_pull_request_their_push_is_our_turn() {
+    fn on_a_reviewed_pull_request_their_push_is_their_last_word() {
         let theirs = row(|row| row.author = "colleague".into());
         let activity = Activity { own: at(9), others: None, head: at(11) };
-        assert_eq!(waiting(&theirs, &activity, "dev", noon_next_day()).unwrap().turn, Turn::Ours);
+        assert!(!waiting(&theirs, &activity, "dev", noon_next_day()).unwrap().last_by_us);
         let merged = row(|row| row.state = "MERGED".into());
         assert_eq!(waiting(&merged, &activity, "dev", noon_next_day()), None);
     }

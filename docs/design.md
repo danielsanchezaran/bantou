@@ -73,7 +73,7 @@ Three kinds of thing make the desk work. Each new need is put into exactly one o
 
 For these the code offers only a place to write the answer down and show it: `set_mark` (a named,
 coloured mark of the agent's own choosing on a pull request or group, with three mechanical
-switches: holds the merge, whose turn, excuses a check), `add_note`, `record_decision`,
+switches: holds the merge, whose turn, excuses a check), `record_decision`,
 `review_points`. It never works the answer out, and it has no tool per meaning: the desk is a
 display and a message channel between the agent and the user. Hooks, not the agent's memory, put
 the rules in front of the agent: at session start and after every compaction, and a line on each
@@ -568,7 +568,7 @@ Read: `get_focus`, `list_groups`, `get_group`, `get_pr` (state, events since las
 threads, owner, tasks, checks), `get_overview` (everything changed since a time), `list_items`,
 `list_sessions`, `get_policy`, `wait_for_changes` (returns when events, answers or tasks arrive).
 
-Write: `add_item`, `close_item`, `add_note`, `set_groups`, `set_edge`, `link_thread`,
+Write: `add_item`, `close_item`, `set_mark`, `set_groups`, `set_edge`, `link_thread`,
 `record_thread_replies`, `mark_seen`, `register_session`, `assign_owner`, `send_task`,
 `handoff_pr`, `ack_task`, `finish_task`, `set_merge_mode`, `record_review` (findings against a head), `propose_policy_change`.
 

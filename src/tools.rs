@@ -35,7 +35,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "get_overview",
-            description: "The whole picture: every group with its pull requests (state, what blocks each, whose turn it is, unseen events), the open inbox items and the time of the last poll.",
+            description: "The whole picture: every group with its pull requests (state, what blocks each, who wrote last, your marks, unseen events), the open inbox items and the time of the last poll.",
             schema: object(json!({}), &[]),
         },
         Tool {
@@ -45,7 +45,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "get_pr",
-            description: "Everything the desk knows about one pull request: state, checks, what blocks it, merge order, whose turn, notes, open inbox items and recent events.",
+            description: "Everything the desk knows about one pull request: state, checks, what blocks it, merge order, who wrote last, your marks, notes from developer sessions, open inbox items and recent events.",
             schema: object(
                 json!({ "pr": { "type": "string", "description": PR_FORMAT },
                         "events": { "type": "integer", "description": "How many recent events to return; 10 unless more are needed, at most 50" } }),
@@ -90,14 +90,6 @@ pub fn tools() -> Vec<Tool> {
             name: "close_item",
             description: "Close an inbox item: `done` after you acted on the user's answer, `dropped` when it is no longer needed.",
             schema: object(json!({ "id": { "type": "integer" }, "status": { "type": "string", "enum": ["done", "dropped"] } }), &["id", "status"]),
-        },
-        Tool {
-            name: "add_note",
-            description: "Keep a short fact about a pull request or a group, shown with it from now on. A note is a line in a log; for something the user should see at a glance on the board, or that should change with the commits, use set_mark.",
-            schema: object(
-                json!({ "target": { "type": "string", "description": "owner/name#number or group:<name>" }, "text": { "type": "string" } }),
-                &["target", "text"],
-            ),
         },
         Tool {
             name: "watch_pr",
@@ -302,11 +294,10 @@ fn light_name(light: Light) -> &'static str {
 
 fn pr_json(item: &PrItem) -> Value {
     let waiting = item.waiting.map(|waiting| {
-        json!({
-            "turn": match waiting.turn { Turn::Ours => "ours", Turn::Theirs => "theirs" },
-            "hours": waiting.hours,
-            "stale": waiting.is_stale(),
-        })
+        match waiting.turn {
+            Some(turn) => json!({ "turn_by_your_mark": if turn == Turn::Ours { "ours" } else { "theirs" }, "hours": waiting.hours, "stale": waiting.is_stale() }),
+            None => json!({ "last_word": if waiting.last_by_us { "the user's side" } else { "the other side" }, "hours_ago": waiting.hours }),
+        }
     });
     let marks: Vec<Value> = item
         .marks
@@ -720,16 +711,6 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             store.close_item(id, text(args, "status")?)?;
             Ok(json!({ "id": id, "status": text(args, "status")? }))
         }
-        "add_note" => {
-            let target = text(args, "target")?;
-            if let Some(group) = target.strip_prefix("group:") {
-                store.group_by_name(group)?.with_context(|| format!("there is no group `{group}`"))?;
-            } else {
-                store.require_pr_id(&PrRef::parse(target)?)?;
-            }
-            store.add_note(target, text(args, "text")?, session, &now())?;
-            Ok(json!({ "saved": true }))
-        }
         "send_task" => {
             let pr = match optional_text(args, "pr") {
                 "" => None,
@@ -864,7 +845,7 @@ mod tests {
         let turn = crate::marks::Mark { name: "waiting".into(), text: "the reviewer's second look".into(), turn: "theirs".into(), at: "2031-01-01T00:00:00Z".into(), ..Default::default() };
         store.set_mark("acme/widgets#3", &turn).unwrap();
         let waiting = run(&mut store, "get_pr", json!({ "pr": "acme/widgets#3" }))["waiting"].clone();
-        assert_eq!(waiting["turn"], "theirs");
+        assert_eq!(waiting["turn_by_your_mark"], "theirs");
         let pink = json!({ "target": "acme/widgets#3", "name": "x", "text": "y", "colour": "pink" });
         assert!(call(&mut store, &Config::default(), "monitor", "set_mark", &pink).is_err());
     }
@@ -1032,9 +1013,9 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
     #[test]
     fn notes_need_an_existing_target_and_focus_follows_the_board() {
         let mut store = sample_store();
-        run(&mut store, "add_note", json!({ "target": "group:chain", "text": "lands this week" }));
+        store.add_note("group:chain", "lands this week", "dev", "2030-01-02T00:00:00Z").unwrap();
         assert_eq!(run(&mut store, "get_group", json!({ "name": "chain" }))["notes"][0]["text"], "lands this week");
-        assert!(call(&mut store, &Config::default(), "monitor","add_note", &json!({ "target": "group:none", "text": "x" })).is_err());
+        assert!(call(&mut store, &Config::default(), "monitor", "set_mark", &json!({ "target": "group:none", "name": "n", "text": "x" })).is_err());
         assert_eq!(run(&mut store, "get_focus", json!({}))["focus"], "nothing selected");
         store.set_meta("focus", "acme/widgets#3").unwrap();
         assert_eq!(run(&mut store, "get_focus", json!({}))["pr"]["state"], "failing or blocked");
