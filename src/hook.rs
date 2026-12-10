@@ -43,16 +43,20 @@ impl Env {
     }
 }
 
-/// The monitor's rules, said once when its session starts. They are text for Claude, not code:
-/// a file `monitor.md` in the config folder replaces them.
+/// How a monitor uses the desk, said once when its session starts. Text for Claude, not code, and
+/// the same for every user.
 pub const MONITOR_ROLE: &str = include_str!("../rules/monitor.md");
 
-/// The rules the monitor is given: the user's own file when there is one, else the built-in ones.
+/// The rules the monitor is given: how to use the desk, then the user's own rules from
+/// `monitor.md` in the config folder (when to merge, whom to ask, what to check), which win.
 fn monitor_rules() -> String {
-    crate::config::config_dir()
-        .ok()
-        .and_then(|folder| std::fs::read_to_string(folder.join("monitor.md")).ok())
-        .unwrap_or_else(|| MONITOR_ROLE.to_string())
+    let own = crate::config::config_dir().ok().and_then(|folder| std::fs::read_to_string(folder.join("monitor.md")).ok());
+    match own {
+        Some(own) if !own.trim().is_empty() => {
+            format!("{}\n\n**Your user's own rules** (they win over the ones above)\n\n{}", MONITOR_ROLE.trim_end(), own.trim())
+        }
+        _ => MONITOR_ROLE.to_string(),
+    }
 }
 
 /// The tools the monitor may not use: it relays work, it does not do it.

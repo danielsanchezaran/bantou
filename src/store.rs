@@ -234,6 +234,8 @@ pub const FLAG_MERGING: &str = "merging";
 pub const FLAG_READY: &str = "ready";
 /// Flag: the pull request must not merge although GitHub would allow it; the value is the reason.
 pub const FLAG_HOLD: &str = "hold";
+/// Flag: how many open review threads still wait for the author's answer.
+pub const FLAG_THREADS_UNANSWERED: &str = "threads_unanswered";
 /// Flag: failed checks the monitor says do not count against the pull request; the value is their names, one per line.
 pub const FLAG_EXCUSED_CHECKS: &str = "excused_checks";
 /// Flag: who the pull request waits on, as the monitor knows it; the value is `time<TAB>who and why`.
@@ -589,6 +591,10 @@ impl Store {
         tx.execute(
             "INSERT INTO pr_flag (pr_id, flag, value) VALUES (?1, ?2, ?3) ON CONFLICT (pr_id, flag) DO UPDATE SET value = ?3",
             params![id, FLAG_REVIEW_REQUESTED, snapshot.requested_reviewers.join(", ")],
+        )?;
+        tx.execute(
+            "INSERT INTO pr_flag (pr_id, flag, value) VALUES (?1, ?2, ?3) ON CONFLICT (pr_id, flag) DO UPDATE SET value = ?3",
+            params![id, FLAG_THREADS_UNANSWERED, snapshot.unanswered_threads.to_string()],
         )?;
         tx.execute("DELETE FROM check_run WHERE pr_id = ?1", params![id])?;
         for check in &snapshot.checks {

@@ -120,6 +120,7 @@ impl Board {
         let points = store.open_point_counts()?;
         let (holds, waiting_ons) = (store.flags(FLAG_HOLD)?, store.flags(FLAG_WAITING_ON)?);
         let excused = store.flags(crate::store::FLAG_EXCUSED_CHECKS)?;
+        let unanswered = store.flags(crate::store::FLAG_THREADS_UNANSWERED)?;
         let mut needs: HashMap<String, usize> = HashMap::new();
         for item in store.items(Some("open"))? {
             for reference in item.refs {
@@ -192,7 +193,16 @@ impl Board {
                     waiting_on: waiting_on.map(|(_, who)| who),
                     blockers: match light {
                         Light::Merged | Light::Closed | Light::Unknown | Light::Ready | Light::Merging => Vec::new(),
-                        _ => hold.map(|reason| format!("on hold: {reason}")).into_iter().chain(status::blockers(row, &names, by_comment)).collect(),
+                        _ => hold
+                            .map(|reason| format!("on hold: {reason}"))
+                            .into_iter()
+                            .chain(status::blockers(row, &names, by_comment))
+                            // Open threads the author has answered wait for the reviewer, not for a fix.
+                            .map(|reason| match unanswered.get(&row.id) {
+                                Some(count) if reason.ends_with(" open threads") => format!("{reason} ({count} unanswered)"),
+                                _ => reason,
+                            })
+                            .collect(),
                     },
                     head_sha: row.head_sha.clone(),
                     open_points: points.get(&row.id).copied().unwrap_or(0),

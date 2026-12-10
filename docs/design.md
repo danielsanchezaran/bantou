@@ -48,7 +48,7 @@ Three kinds of thing make the desk work. Each new need is put into exactly one o
 | | Code (the desk, Rust) | Rules (text for Claude) | Config (the user's values) |
 |---|---|---|---|
 | What it is | Facts and bookkeeping. Runs without a model, gives the same result every time. | Judgment and procedure. Read by the monitor's Claude, which decides. | Choices of one user or team. |
-| Where | `src/` | `rules/monitor.md` (the monitor's rules), `rules/default.md` (how to review); a repository's own rule files for its reviews | `config.toml` in the config folder; `monitor.md` there replaces the built-in rules |
+| Where | `src/` | In this repository, the same for every user: `rules/monitor.md` (how a monitor uses the desk), `rules/default.md` (how to review). Per user, in the config folder: `monitor.md`, the user's own rules (when to merge, whom to ask, what to check, how to write), given to the monitor after the built-in ones and winning over them. Per repository: its own rule files, for reviews | `config.toml` in the config folder |
 | Changes by | a code change and a release | editing a text file; no build | `bantou init` or editing the file |
 
 **Code does** what is a fact or must never be forgotten:

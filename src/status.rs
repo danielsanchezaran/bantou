@@ -149,6 +149,13 @@ pub fn waiting(row: &PrRow, activity: &Activity, me: &str, now: DateTime<Utc>) -
         (Some(ours), _) => (Turn::Theirs, ours),
         (None, Some(theirs)) => (Turn::Ours, theirs),
     };
+    // A pull request whose checks fail or that conflicts is its author's to repair, whoever wrote last.
+    let broken = row.ci_state == "FAILURE" || row.mergeable == "CONFLICTING";
+    let turn = match broken {
+        true if row.author == me => Turn::Ours,
+        true => Turn::Theirs,
+        false => turn,
+    };
     Some(Waiting { turn, hours: (now - since).num_hours().max(0) })
 }
 

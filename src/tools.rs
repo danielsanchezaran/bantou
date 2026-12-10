@@ -95,7 +95,8 @@ pub fn tools() -> Vec<Tool> {
             name: "add_note",
             description: "Keep a short fact about a pull request or a group, shown with it from now on. This is where what only you know goes: a measurement with the commit it was made on, a pinned commit and where it lives, files two pull requests both change, a follow-up you sent and to whom. The desk shows it; you act on it.",
             schema: object(
-                json!({ "target": { "type": "string", "description": "owner/name#number or group:<name>" }, "text": { "type": "string" } }),
+                json!({ "target": { "type": "string", "description": "owner/name#number or group:<name>" }, "text": { "type": "string" },
+                        "at_head": { "type": "boolean", "description": "The fact holds for the pull request's current commit (a measurement, a trial merge): it is marked once newer commits exist" } }),
                 &["target", "text"],
             ),
         },
@@ -440,12 +441,23 @@ fn pr_details(store: &Store, pr: &PrRef, events: u64) -> Result<Value> {
     let reference = pr.to_string();
     // Passed checks are only counted; the ones that need attention are named with their link.
     let checks = store.checks(id)?;
+    let excused = store.flags(crate::store::FLAG_EXCUSED_CHECKS)?.remove(&id).unwrap_or_default();
     let passed = checks.iter().filter(|check| matches!(check.conclusion.as_str(), "SUCCESS" | "SKIPPED" | "NEUTRAL")).count();
     let not_passed: Vec<Value> = checks
         .iter()
         .filter(|check| !matches!(check.conclusion.as_str(), "SUCCESS" | "SKIPPED" | "NEUTRAL"))
-        .map(|check| json!({ "name": check.name, "result": check.conclusion, "url": check.url }))
+        .map(|check| {
+            let result = if excused.lines().any(|name| name == check.name) { "EXCUSED_BY_MONITOR" } else { check.conclusion.as_str() };
+            json!({ "name": check.name, "result": result, "url": check.url })
+        })
         .collect();
+    let points = store.points(pr)?;
+    let count = |state: &str| points.iter().filter(|point| point.status == state).count();
+    // A note taken at a commit says so when the pull request has moved on since.
+    let note_text = |text: String| match text.rsplit_once("[at ").and_then(|(_, rest)| rest.strip_suffix(']')) {
+        Some(commit) if !row.head_sha.starts_with(commit) => format!("{text} (older than the head)"),
+        _ => text,
+    };
     let extra = json!({
         "url": row.url,
         "head": row.head_sha,
@@ -456,14 +468,14 @@ fn pr_details(store: &Store, pr: &PrRef, events: u64) -> Result<Value> {
         "unresolved_threads": row.unresolved_threads,
         "checks_passed": passed,
         "checks_not_passed": not_passed,
-        "notes": store.notes(&reference)?.into_iter().map(|(at, by, text)| json!({ "at": at, "by": by, "text": text })).collect::<Vec<_>>(),
+        "notes": store.notes(&reference)?.into_iter().map(|(at, by, text)| json!({ "at": at, "by": by, "text": note_text(text) })).collect::<Vec<_>>(),
         // A group that is only proposed is the inbox's matter, not a fact about the pull request.
         "open_items": store.items(Some("open"))?.into_iter().filter(|item| item.refs.contains(&reference) && !item.action.contains("\"do\":\"group\""))
             .map(|item| json!({ "id": item.id, "kind": item.kind, "title": item.title })).collect::<Vec<_>>(),
         "recent_events": store.pr_events(id, events as usize)?.iter().map(event_json).collect::<Vec<_>>(),
         "review_requested_from": store.flags(crate::store::FLAG_REVIEW_REQUESTED)?.remove(&id),
         "owner_session": owner_json(store, pr)?,
-        "review_points_not_settled": item.open_points,
+        "review_points": json!({ "open": count("open"), "addressed_not_yet_verified": count("addressed") }),
         "slack_threads": store.threads_of(&reference)?.into_iter()
             .map(|(url, title, channel, thread_ts)| json!({ "url": url, "title": title, "channel": channel, "thread_ts": thread_ts })).collect::<Vec<_>>(),
         "decisions": store.decisions(Some(&reference))?,
@@ -732,7 +744,12 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             } else {
                 store.require_pr_id(&PrRef::parse(target)?)?;
             }
-            store.add_note(target, text(args, "text")?, session, &now())?;
+            // A note about the current commit carries it, so it can be told apart once the pull request moves on.
+            let head = match (args.get("at_head").and_then(Value::as_bool), PrRef::parse(target)) {
+                (Some(true), Ok(pr)) => store.get_pr(&pr)?.map(|row| format!(" [at {}]", &row.head_sha[..row.head_sha.len().min(7)])),
+                _ => None,
+            };
+            store.add_note(target, &format!("{}{}", text(args, "text")?, head.unwrap_or_default()), session, &now())?;
             Ok(json!({ "saved": true }))
         }
         "send_task" => {

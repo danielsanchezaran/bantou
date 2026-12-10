@@ -358,6 +358,15 @@ impl RawPr {
         let base_checks = base_rollup.map(|rollup| rollup.contexts.nodes.into_iter().map(RawContext::into_check).collect()).unwrap_or_default();
         let ci_state = excuse_failures(ci_state, &mut checks, base_checks, required);
         let unresolved_threads = self.review_threads.nodes.iter().filter(|thread| !thread.is_resolved).count() as i64;
+        // An open thread whose last word is not the author's still waits for the author's answer.
+        let author_login = self.author.as_ref().map(|author| author.login.as_str());
+        let unanswered_threads = self
+            .review_threads
+            .nodes
+            .iter()
+            .filter(|thread| !thread.is_resolved)
+            .filter(|thread| thread.comments.nodes.last().and_then(|comment| comment.author.as_ref()).map(|author| author.login.as_str()) != author_login)
+            .count() as i64;
         PrSnapshot {
             pr,
             title: self.title,
@@ -403,6 +412,7 @@ impl RawPr {
                 .map(RawComment::into_comment)
                 .collect(),
             unresolved_threads,
+            unanswered_threads,
             requested_reviewers: self.review_requests.nodes.into_iter().filter_map(|request| request.requested_reviewer).map(|who| login(Some(who))).collect(),
         }
     }
