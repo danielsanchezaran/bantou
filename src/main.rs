@@ -89,6 +89,9 @@ enum Command {
     Note { target: String, text: String },
     /// List the Claude sessions the desk knows
     Sessions,
+    /// Join the desk as a named agent session without Claude Code hooks (Codex or any other agent); afterwards run
+    /// commands with `--as <name>` or with BANTOU_SESSION=<name> in the environment
+    Join { name: String },
     /// Handle a Claude Code hook event read from standard input
     Hook {
         /// session-start, session-end, stop, pre-tool-use or post-tool-use
@@ -252,7 +255,9 @@ fn main() -> Result<()> {
     }
     let config = Config::load()?;
     let mut store = Store::open(&config::store_path()?)?;
-    let named = cli.as_session.as_deref();
+    // An agent without hooks says once who it is, in the environment, instead of on every command.
+    let from_env = std::env::var("BANTOU_SESSION").ok().filter(|name| !name.is_empty());
+    let named = cli.as_session.as_deref().or(from_env.as_deref());
     match cli.command.unwrap_or(Command::Desk { chat: false, args: Vec::new() }) {
         Command::Poll { once: true } => {
             let report = poller::poll_once(&mut store, &config)?;
@@ -346,6 +351,11 @@ fn main() -> Result<()> {
             store.add_note(&target, &text, &by, &poller::now())?;
         }
         Command::Sessions => print!("{}", cli::sessions(&store)?),
+        Command::Join { name } => {
+            let cwd = std::env::current_dir()?.to_string_lossy().to_string();
+            let session = store.join_session(&name, &cwd, &poller::now())?;
+            println!("joined as {}: run bantou with --as {} or BANTOU_SESSION={}", session.name, session.name, session.name);
+        }
         Command::Hook { event } => {
             let input: serde_json::Value = serde_json::from_reader(std::io::stdin().lock()).context("the hook input is not JSON")?;
             if let Some(output) = hook::handle(&store, &event, &input, &hook::Env::read(), &poller::now())? {

@@ -121,6 +121,17 @@ impl Store {
         self.session(id)?.context("the session was just stored")
     }
 
+    /// Stores a session for an agent without hooks under the name it chose; joining again only refreshes it.
+    pub fn join_session(&self, name: &str, cwd: &str, now: &str) -> Result<SessionRow> {
+        anyhow::ensure!(!name.trim().is_empty() && name != crate::sessions::MONITOR, "choose a name other than `{name}`");
+        self.conn.execute(
+            "INSERT INTO session (id, name, role, cwd, socket, started_at, last_seen) VALUES (?1, ?1, 'developer', ?2, '', ?3, ?3) \
+             ON CONFLICT (id) DO UPDATE SET cwd = ?2, last_seen = ?3, ended_at = ''",
+            params![name, cwd, now],
+        )?;
+        self.session(name)?.context("the session was just stored")
+    }
+
     pub fn end_session(&self, id: &str, now: &str) -> Result<()> {
         self.conn.execute("UPDATE session SET ended_at = ?2 WHERE id = ?1", params![id, now])?;
         Ok(())

@@ -60,7 +60,15 @@ reasons, is in [docs/design.md](docs/design.md); what was asked for and where it
 
 ## Start
 
-Needs: Rust, the GitHub CLI `gh` (logged in) and Claude Code.
+Needs:
+
+- Rust, to build it.
+- The GitHub CLI `gh`, logged in (`gh auth login`). The poller reads GitHub through it, and the
+  monitor merges and comments through it, with your account's rights.
+- Claude Code, logged in. The monitor is an unmodified `claude`.
+- For Slack: Claude's Slack connector, connected to your workspace (claude.ai, Settings,
+  Connectors). bantou has no Slack token of its own: the monitor reads and posts through the
+  connector. Without it, the desk works without Slack.
 
 ```sh
 cargo install --path .
@@ -99,6 +107,21 @@ bantou edge owner/name#12 merge_before owner/name#13
 | `F2` | go to Claude Code and back (`c` also goes there); there, Shift+PageUp / PageDown scroll |
 | `1`–`9`, `t`, `x` | in the inbox: choose an answer, type one, drop the item |
 | `q` | quit |
+
+## Codex and other agents
+
+An agent without Claude Code's hooks joins under a name it chooses and then uses the same commands
+as a developer session. It is not told when a task arrives, so it keeps `bantou wait` running in
+the background, or runs `bantou task list` before and after each piece of work. A few lines for its
+AGENTS.md:
+
+```text
+You work with a bantou desk. Once per session: `bantou join <your name>`, then
+`export BANTOU_SESSION=<your name>`. Take your pull request with `bantou pr own owner/name#12`.
+Keep `bantou wait` running in the background; when it returns, run `bantou task list`.
+Answer with `bantou task reply <id> "<text>"` (--done closes the task). Never post on GitHub
+or Slack yourself: replies go back as task replies, and the monitor posts them.
+```
 
 ## In a developer session
 

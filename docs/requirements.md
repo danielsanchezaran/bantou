@@ -4,6 +4,13 @@ The user's requests, in the order given, each with the milestone that delivers i
 ends with a check of this list and a commit. Status: `open`, `done (Mn)`, or `partly (Mn): what is
 left`.
 
+## Assumptions
+
+- The user's GitHub CLI `gh` is logged in; the poller and the monitor act with the user's GitHub rights.
+- The monitor is an unmodified Claude Code with Claude's Slack connector; bantou holds no Slack token.
+- Developer sessions are Claude Code sessions with bantou's hooks, or other agents (Codex) that join
+  by name with `bantou join` and check for tasks themselves.
+
 ## Requests
 
 | Id | Request | Milestone | Status |
