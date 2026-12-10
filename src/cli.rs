@@ -47,12 +47,19 @@ pub fn wait(store: &Store, config: &Config, caller: &Caller, timeout: u64) -> Re
     let started = Instant::now();
     loop {
         if caller.address == MONITOR {
+            // Slack is read by the monitor itself, so it is woken when a channel is due, inside the schedule only.
+            let slack_due = |ahead: i64| -> Result<bool> {
+                let at = chrono::Utc::now() + chrono::Duration::minutes(ahead);
+                Ok(config.schedule.is_open(chrono::Local::now()) && store.slack_due(at, &config.slack, false)?.is_some())
+            };
+            // Each wake-up is one turn of the model: a Slack read that is nearly due rides along with
+            // changes, so the two do not cost two turns.
             if store.monitor_has_news()? {
-                println!("bantou: changes wait: call get_changes");
+                let slack = if slack_due(config.slack.active_minutes / 2)? { ", then slack_due" } else { "" };
+                println!("bantou: changes wait: call get_changes{slack}");
                 return Ok(());
             }
-            // Slack is read by the monitor itself, so it is woken when a channel is due, inside the schedule only.
-            if config.schedule.is_open(chrono::Local::now()) && store.slack_due(chrono::Utc::now(), &config.slack, false)?.is_some() {
+            if slack_due(0)? {
                 println!("bantou: Slack is due: call slack_due");
                 return Ok(());
             }
