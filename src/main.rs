@@ -7,6 +7,7 @@ mod config;
 mod diff;
 mod github;
 mod hook;
+mod marks;
 mod mcp;
 mod merge;
 mod model;

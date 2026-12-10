@@ -93,10 +93,9 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "add_note",
-            description: "Keep a short fact about a pull request or a group, shown with it from now on. This is where what only you know goes: a measurement with the commit it was made on, a pinned commit and where it lives, files two pull requests both change, a follow-up you sent and to whom. The desk shows it; you act on it.",
+            description: "Keep a short fact about a pull request or a group, shown with it from now on. A note is a line in a log; for something the user should see at a glance on the board, or that should change with the commits, use set_mark.",
             schema: object(
-                json!({ "target": { "type": "string", "description": "owner/name#number or group:<name>" }, "text": { "type": "string" },
-                        "at_head": { "type": "boolean", "description": "The fact holds for the pull request's current commit (a measurement, a trial merge): it is marked once newer commits exist" } }),
+                json!({ "target": { "type": "string", "description": "owner/name#number or group:<name>" }, "text": { "type": "string" } }),
                 &["target", "text"],
             ),
         },
@@ -148,14 +147,21 @@ pub fn tools() -> Vec<Tool> {
             ),
         },
         Tool {
-            name: "set_hold",
-            description: "Keep a pull request from being ready although GitHub would allow the merge, for a reason GitHub cannot see: a rule question, a decision of the user, a pinned commit that must move first. It shows as the first reason it is not ready. An empty `reason` lifts the hold.",
-            schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT }, "reason": { "type": "string" } }), &["pr", "reason"]),
-        },
-        Tool {
-            name: "set_waiting_on",
-            description: "Say who a pull request waits on when the desk shows the wrong turn, with what you know: `the reviewer's re-review; on leave until Friday`. It stands until somebody else writes on the pull request. An empty `who` removes it.",
-            schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT }, "who": { "type": "string" } }), &["pr", "who"]),
+            name: "set_mark",
+            description: "Show something of your own on a pull request or a group: a named, coloured mark on the board with a text in the details. You choose the name and what it means (hold, waiting, evidence, pin, overlap, risk, anything); the desk only shows it. A mark of the same name is replaced; an empty `text` takes it off. Three switches make the desk act on a mark, all off unless you set them: `holds_merge` (not ready to merge while it stands), `turn` (whose move it is, until somebody else writes on the pull request), `excuses_check` (that failed check does not count). `at_head` ties the mark to the current commit, and it shows as outdated once newer commits exist.",
+            schema: object(
+                json!({
+                    "target": { "type": "string", "description": "owner/name#number or group:<name>" },
+                    "name": { "type": "string", "description": "Short; it is the tag on the board" },
+                    "text": { "type": "string" },
+                    "colour": { "type": "string", "enum": crate::marks::COLOURS },
+                    "holds_merge": { "type": "boolean" },
+                    "turn": { "type": "string", "enum": crate::marks::TURNS },
+                    "excuses_check": { "type": "string", "description": "The check's name as get_pr gives it" },
+                    "at_head": { "type": "boolean" }
+                }),
+                &["target", "name", "text"],
+            ),
         },
         Tool {
             name: "set_merge_mode",
@@ -230,11 +236,6 @@ pub fn tools() -> Vec<Tool> {
             schema: object(json!({ "id": { "type": "integer" } }), &["id"]),
         },
         Tool {
-            name: "excuse_check",
-            description: "Say that a failed check does not count against a pull request, with the reason: it is broken for the whole repository, or unrelated to the change. The pull request is then judged by its other checks. The reason is kept as a note.",
-            schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT }, "check": { "type": "string", "description": "The check's name as get_pr gives it" }, "reason": { "type": "string" } }), &["pr", "check", "reason"]),
-        },
-        Tool {
             name: "record_ping",
             description: "Call it before you ask a person again about a pull request: it records the ping, or refuses when that person was pinged too recently.",
             schema: object(
@@ -303,9 +304,13 @@ fn pr_json(item: &PrItem) -> Value {
             "turn": match waiting.turn { Turn::Ours => "ours", Turn::Theirs => "theirs" },
             "hours": waiting.hours,
             "stale": waiting.is_stale(),
-            "on": item.waiting_on,
         })
     });
+    let marks: Vec<Value> = item
+        .marks
+        .iter()
+        .map(|mark| json!({ "name": mark.name, "text": mark.text, "outdated_since_new_commits": mark.outdated(&item.head_sha).then_some(true) }))
+        .collect();
     json!({
         "pr": item.pr.to_string(),
         "title": item.title,
@@ -316,6 +321,7 @@ fn pr_json(item: &PrItem) -> Value {
         "merge_mode": item.merge_mode,
         "unseen_events": item.news,
         "waiting": waiting,
+        "marks": marks,
     })
 }
 
@@ -441,23 +447,17 @@ fn pr_details(store: &Store, pr: &PrRef, events: u64) -> Result<Value> {
     let reference = pr.to_string();
     // Passed checks are only counted; the ones that need attention are named with their link.
     let checks = store.checks(id)?;
-    let excused = store.flags(crate::store::FLAG_EXCUSED_CHECKS)?.remove(&id).unwrap_or_default();
     let passed = checks.iter().filter(|check| matches!(check.conclusion.as_str(), "SUCCESS" | "SKIPPED" | "NEUTRAL")).count();
     let not_passed: Vec<Value> = checks
         .iter()
         .filter(|check| !matches!(check.conclusion.as_str(), "SUCCESS" | "SKIPPED" | "NEUTRAL"))
         .map(|check| {
-            let result = if excused.lines().any(|name| name == check.name) { "EXCUSED_BY_MONITOR" } else { check.conclusion.as_str() };
+            let result = if item.marks.iter().any(|mark| mark.excuses_check == check.name) { "EXCUSED_BY_A_MARK" } else { check.conclusion.as_str() };
             json!({ "name": check.name, "result": result, "url": check.url })
         })
         .collect();
     let points = store.points(pr)?;
     let count = |state: &str| points.iter().filter(|point| point.status == state).count();
-    // A note taken at a commit says so when the pull request has moved on since.
-    let note_text = |text: String| match text.rsplit_once("[at ").and_then(|(_, rest)| rest.strip_suffix(']')) {
-        Some(commit) if !row.head_sha.starts_with(commit) => format!("{text} (older than the head)"),
-        _ => text,
-    };
     let extra = json!({
         "url": row.url,
         "head": row.head_sha,
@@ -468,7 +468,7 @@ fn pr_details(store: &Store, pr: &PrRef, events: u64) -> Result<Value> {
         "unresolved_threads": row.unresolved_threads,
         "checks_passed": passed,
         "checks_not_passed": not_passed,
-        "notes": store.notes(&reference)?.into_iter().map(|(at, by, text)| json!({ "at": at, "by": by, "text": note_text(text) })).collect::<Vec<_>>(),
+        "notes": store.notes(&reference)?.into_iter().map(|(at, by, text)| json!({ "at": at, "by": by, "text": text })).collect::<Vec<_>>(),
         // A group that is only proposed is the inbox's matter, not a fact about the pull request.
         "open_items": store.items(Some("open"))?.into_iter().filter(|item| item.refs.contains(&reference) && !item.action.contains("\"do\":\"group\""))
             .map(|item| json!({ "id": item.id, "kind": item.kind, "title": item.title })).collect::<Vec<_>>(),
@@ -557,16 +557,28 @@ const UNLINKED_TEXT: usize = 160;
 fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args: &Value) -> Result<Value> {
     let slack = &config.slack;
     match name {
-        "set_hold" | "set_waiting_on" => {
-            let pr = PrRef::parse(text(args, "pr")?)?;
-            let value = optional_text(args, if name == "set_hold" { "reason" } else { "who" });
-            let (flag, stored) = if name == "set_hold" {
-                (crate::store::FLAG_HOLD, value.to_string())
-            } else {
-                (crate::store::FLAG_WAITING_ON, format!("{}\t{value}", now()))
+        "set_mark" => {
+            let target = text(args, "target")?;
+            let head = match target.strip_prefix("group:") {
+                Some(group) => {
+                    store.group_by_name(group)?.with_context(|| format!("there is no group `{group}`"))?;
+                    String::new()
+                }
+                None => store.get_pr(&PrRef::parse(target)?)?.with_context(|| format!("{target} is not watched"))?.head_sha,
             };
-            store.set_flag(store.require_pr_id(&pr)?, flag, (!value.is_empty()).then_some(stored.as_str()))?;
-            Ok(json!({ "pr": pr.to_string(), "set": !value.is_empty() }))
+            let flag = |name: &str| args.get(name).and_then(Value::as_bool) == Some(true);
+            let mark = crate::marks::Mark {
+                name: text(args, "name")?.to_string(),
+                text: optional_text(args, "text").to_string(),
+                colour: optional_text(args, "colour").to_string(),
+                holds_merge: flag("holds_merge"),
+                turn: optional_text(args, "turn").to_string(),
+                excuses_check: optional_text(args, "excuses_check").to_string(),
+                head: if flag("at_head") { head } else { String::new() },
+                at: now(),
+            };
+            store.set_mark(target, &mark)?;
+            Ok(json!({ "target": target, "mark": mark.name, "shown": !mark.text.trim().is_empty() }))
         }
         "set_merge_mode" => {
             let pr = PrRef::parse(text(args, "pr")?)?;
@@ -633,18 +645,6 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
         "close_decision" => {
             store.close_decision(args.get("id").and_then(Value::as_i64).context("`id` is required")?)?;
             Ok(json!({ "closed": true }))
-        }
-        "excuse_check" => {
-            let pr = PrRef::parse(text(args, "pr")?)?;
-            let (id, check) = (store.require_pr_id(&pr)?, text(args, "check")?);
-            let mut excused: Vec<String> =
-                store.flags(crate::store::FLAG_EXCUSED_CHECKS)?.remove(&id).unwrap_or_default().lines().map(str::to_string).collect();
-            if !excused.iter().any(|name| name == check) {
-                excused.push(check.to_string());
-            }
-            store.set_flag(id, crate::store::FLAG_EXCUSED_CHECKS, Some(&excused.join("\n")))?;
-            store.add_note(&pr.to_string(), &format!("check `{check}` does not count: {}", text(args, "reason")?), session, &now())?;
-            Ok(json!({ "pr": pr.to_string(), "excused": excused }))
         }
         "record_ping" => {
             let force = args.get("force").and_then(Value::as_bool) == Some(true);
@@ -744,12 +744,7 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             } else {
                 store.require_pr_id(&PrRef::parse(target)?)?;
             }
-            // A note about the current commit carries it, so it can be told apart once the pull request moves on.
-            let head = match (args.get("at_head").and_then(Value::as_bool), PrRef::parse(target)) {
-                (Some(true), Ok(pr)) => store.get_pr(&pr)?.map(|row| format!(" [at {}]", &row.head_sha[..row.head_sha.len().min(7)])),
-                _ => None,
-            };
-            store.add_note(target, &format!("{}{}", text(args, "text")?, head.unwrap_or_default()), session, &now())?;
+            store.add_note(target, text(args, "text")?, session, &now())?;
             Ok(json!({ "saved": true }))
         }
         "send_task" => {
@@ -863,16 +858,22 @@ mod tests {
         let mut store = sample_store();
         let pr = json!({ "pr": "acme/widgets#1" });
         assert_eq!(run(&mut store, "get_pr", pr.clone())["state"], "ready to merge");
-        run(&mut store, "set_hold", json!({ "pr": "acme/widgets#1", "reason": "rule exception not decided" }));
+        let hold = json!({ "target": "acme/widgets#1", "name": "rules", "text": "exception not decided", "colour": "red", "holds_merge": true, "at_head": true });
+        run(&mut store, "set_mark", hold);
         let held = run(&mut store, "get_pr", pr.clone());
-        assert_eq!((held["state"].as_str(), held["not_ready_because"][0].as_str()), (Some("open, checks green"), Some("on hold: rule exception not decided")));
-        run(&mut store, "set_hold", json!({ "pr": "acme/widgets#1", "reason": "" }));
+        assert_eq!((held["state"].as_str(), held["not_ready_because"][0].as_str()), (Some("open, checks green"), Some("rules: exception not decided")));
+        assert_eq!(held["marks"][0], json!({ "name": "rules", "text": "exception not decided" }));
+        // A mark that only shows something changes nothing else; an empty text takes a mark off.
+        run(&mut store, "set_mark", json!({ "target": "acme/widgets#1", "name": "rules", "text": "" }));
+        run(&mut store, "set_mark", json!({ "target": "acme/widgets#1", "name": "evidence", "text": "same results as before, 40 % faster" }));
         assert_eq!(run(&mut store, "get_pr", pr)["state"], "ready to merge");
         // Set after the last comment of the sample, whose dates lie in 2030.
-        let id = store.pr_id(&PrRef::parse("acme/widgets#3").unwrap()).unwrap().unwrap();
-        store.set_flag(id, crate::store::FLAG_WAITING_ON, Some("2031-01-01T00:00:00Z\tthe reviewer's second look; away until Friday")).unwrap();
+        let turn = crate::marks::Mark { name: "waiting".into(), text: "the reviewer's second look".into(), turn: "theirs".into(), at: "2031-01-01T00:00:00Z".into(), ..Default::default() };
+        store.set_mark("acme/widgets#3", &turn).unwrap();
         let waiting = run(&mut store, "get_pr", json!({ "pr": "acme/widgets#3" }))["waiting"].clone();
-        assert_eq!((waiting["turn"].as_str(), waiting["on"].as_str()), (Some("theirs"), Some("the reviewer's second look; away until Friday")));
+        assert_eq!(waiting["turn"], "theirs");
+        let pink = json!({ "target": "acme/widgets#3", "name": "x", "text": "y", "colour": "pink" });
+        assert!(call(&mut store, &Config::default(), "monitor", "set_mark", &pink).is_err());
     }
 
     #[test]

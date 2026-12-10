@@ -224,6 +224,27 @@ UPDATE edge SET kind = 'base_of' WHERE kind = 'stacked_on';
 UPDATE edge SET kind = 'pinned_by' WHERE kind = 'pins';
 "#, r#"
 ALTER TABLE decision ADD COLUMN done INTEGER NOT NULL DEFAULT 0;
+"#, r#"
+CREATE TABLE mark (
+  target TEXT NOT NULL,
+  name TEXT NOT NULL,
+  text TEXT NOT NULL,
+  colour TEXT NOT NULL DEFAULT '',
+  holds_merge INTEGER NOT NULL DEFAULT 0,
+  turn TEXT NOT NULL DEFAULT '',
+  excuses_check TEXT NOT NULL DEFAULT '',
+  head TEXT NOT NULL DEFAULT '',
+  at TEXT NOT NULL,
+  PRIMARY KEY (target, name)
+);
+INSERT INTO mark (target, name, text, colour, holds_merge, at)
+  SELECT p.repo || '#' || p.number, 'hold', f.value, 'red', 1, COALESCE(p.polled_at, '') FROM pr_flag f JOIN pr p ON p.id = f.pr_id WHERE f.flag = 'hold';
+INSERT INTO mark (target, name, text, colour, turn, at)
+  SELECT p.repo || '#' || p.number, 'waiting', substr(f.value, instr(f.value, char(9)) + 1), 'yellow', 'theirs', substr(f.value, 1, instr(f.value, char(9)) - 1)
+  FROM pr_flag f JOIN pr p ON p.id = f.pr_id WHERE f.flag = 'waiting_on';
+INSERT INTO mark (target, name, text, colour, excuses_check, at)
+  SELECT p.repo || '#' || p.number, 'check excused', f.value, 'grey', f.value, COALESCE(p.polled_at, '') FROM pr_flag f JOIN pr p ON p.id = f.pr_id WHERE f.flag = 'excused_checks';
+DELETE FROM pr_flag WHERE flag IN ('hold', 'waiting_on', 'excused_checks');
 "#];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.
@@ -232,14 +253,8 @@ pub const FLAG_APPROVED_BY_COMMENT: &str = "approved_by_comment";
 pub const FLAG_MERGING: &str = "merging";
 /// Flag: the head at which the pull request was first seen ready; the value is `head time`.
 pub const FLAG_READY: &str = "ready";
-/// Flag: the pull request must not merge although GitHub would allow it; the value is the reason.
-pub const FLAG_HOLD: &str = "hold";
 /// Flag: how many open review threads still wait for the author's answer.
 pub const FLAG_THREADS_UNANSWERED: &str = "threads_unanswered";
-/// Flag: failed checks the monitor says do not count against the pull request; the value is their names, one per line.
-pub const FLAG_EXCUSED_CHECKS: &str = "excused_checks";
-/// Flag: who the pull request waits on, as the monitor knows it; the value is `time<TAB>who and why`.
-pub const FLAG_WAITING_ON: &str = "waiting_on";
 /// Flag: who is asked for a review and has not given one; the value is the names, comma-separated.
 pub const FLAG_REVIEW_REQUESTED: &str = "review_requested";
 

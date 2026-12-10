@@ -119,6 +119,14 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             }
             Ok(Some(format!("{}\n{}", monitor_rules().trim_end(), waiting.unwrap_or_default()).trim_end().to_string()))
         }
+        // Each prompt tells the monitor when the desk has changed, so it never answers from memory.
+        "user-prompt-submit" => {
+            let session = register(store, input, env, now)?;
+            if session.role != MONITOR {
+                return Ok(None);
+            }
+            waiting_line(store, &session)
+        }
         "session-end" => {
             store.end_session(input["session_id"].as_str().unwrap_or_default(), now)?;
             Ok(None)

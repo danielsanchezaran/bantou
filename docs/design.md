@@ -71,9 +71,13 @@ Three kinds of thing make the desk work. Each new need is put into exactly one o
 - how to review, by the repository's own rule files;
 - who to ask, when, and with which words.
 
-For these the code offers only a place to write the answer down and show it (`add_note`,
-`record_decision`, `set_hold`, `set_waiting_on`, `excuse_check`, `review_points`). It never works
-the answer out. When a wish sounds like "the desk should understand X", it is a rule; when it
+For these the code offers only a place to write the answer down and show it: `set_mark` (a named,
+coloured mark of the agent's own choosing on a pull request or group, with three mechanical
+switches: holds the merge, whose turn, excuses a check), `add_note`, `record_decision`,
+`review_points`. It never works the answer out, and it has no tool per meaning: the desk is a
+display and a message channel between the agent and the user. Hooks, not the agent's memory, put
+the rules in front of the agent: at session start and after every compaction, and a line on each
+prompt and before stopping while changes wait. When a wish sounds like "the desk should understand X", it is a rule; when it
 sounds like "the desk should remember or show X", it is code.
 
 **Config holds** what differs between users: watch hours, merge method and window, whether an LGTM

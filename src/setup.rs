@@ -16,6 +16,7 @@ pub fn hook_settings(exe: &str, dry_run: bool) -> Value {
     let guarded = if dry_run { "Edit|Write|NotebookEdit|Bash|mcp__.*" } else { "Edit|Write|NotebookEdit|mcp__.*slack_read_channel" };
     json!({ "hooks": {
         "SessionStart": [{ "hooks": run("session-start") }],
+        "UserPromptSubmit": [{ "hooks": run("user-prompt-submit") }],
         "SessionEnd": [{ "hooks": run("session-end") }],
         "Stop": [{ "hooks": run("stop") }],
         "PreToolUse": [{ "matcher": guarded, "hooks": run("pre-tool-use") }],

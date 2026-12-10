@@ -8,7 +8,8 @@ use chrono::{DateTime, Duration, Utc};
 use crate::model::PrRef;
 use crate::sessions::TaskMark;
 use crate::status::{self, Light, Waiting};
-use crate::store::{Activity, EdgeRow, PrRow, Store, FLAG_APPROVED_BY_COMMENT, FLAG_HOLD, FLAG_MERGING, FLAG_WAITING_ON};
+use crate::marks::Mark;
+use crate::store::{Activity, EdgeRow, PrRow, Store, FLAG_APPROVED_BY_COMMENT, FLAG_MERGING};
 
 /// Days a merged or closed pull request stays on the board.
 const KEEP_FINISHED_DAYS: i64 = 3;
@@ -56,8 +57,8 @@ pub struct PrItem {
     /// Whether a task about it is with a session, and whether that session has read it.
     pub task: Option<TaskMark>,
     pub waiting: Option<Waiting>,
-    /// Who it waits on and why, as the monitor recorded it, while nobody else has written since.
-    pub waiting_on: Option<String>,
+    /// What the agent wants shown on it.
+    pub marks: Vec<Mark>,
     pub blockers: Vec<String>,
     pub head_sha: String,
     /// Review points not yet addressed, or addressed but not checked again on the current head.
@@ -118,8 +119,7 @@ impl Board {
         let approved_by_comment = store.flags(FLAG_APPROVED_BY_COMMENT)?;
         let merging = store.flags(FLAG_MERGING)?;
         let points = store.open_point_counts()?;
-        let (holds, waiting_ons) = (store.flags(FLAG_HOLD)?, store.flags(FLAG_WAITING_ON)?);
-        let excused = store.flags(crate::store::FLAG_EXCUSED_CHECKS)?;
+        let all_marks = store.marks()?;
         let unanswered = store.flags(crate::store::FLAG_THREADS_UNANSWERED)?;
         let mut needs: HashMap<String, usize> = HashMap::new();
         for item in store.items(Some("open"))? {
@@ -138,13 +138,14 @@ impl Board {
             let by_comment = approved_by_comment.contains_key(&row.id);
             // The monitor's merge counts only for the head it started on.
             let merging_now = row.state == "OPEN" && merging.get(&row.id).is_some_and(|head| *head == row.head_sha);
-            let hold = holds.get(&row.id);
-            // Failed checks the monitor excused leave the pull request judged by its other checks.
+            let marks: Vec<Mark> = all_marks.get(&row.pr.to_string()).cloned().unwrap_or_default();
+            let hold = marks.iter().find(|mark| mark.holds_merge);
+            // Failed checks a mark excuses leave the pull request judged by its other checks.
             let judged;
-            let row = match excused.get(&row.id) {
-                Some(names) if row.ci_state == "FAILURE" => {
+            let row = match marks.iter().any(|mark| !mark.excuses_check.is_empty()) {
+                true if row.ci_state == "FAILURE" => {
                     let checks = store.checks(row.id)?;
-                    let counts = |check: &&crate::model::Check| !names.lines().any(|name| name == check.name);
+                    let counts = |check: &&crate::model::Check| !marks.iter().any(|mark| mark.excuses_check == check.name);
                     let state = if checks.iter().filter(counts).any(|check| check.failed()) {
                         "FAILURE"
                     } else if checks.iter().filter(counts).any(|check| check.conclusion == "PENDING") {
@@ -164,16 +165,16 @@ impl Board {
                 light => light,
             };
             let mut waiting = status::waiting(row, activity.get(&row.id).unwrap_or(&no_activity), &me, now);
-            // "Waiting on a person" stands until somebody else writes on the pull request.
-            let waiting_on = waiting_ons.get(&row.id).and_then(|value| value.split_once('\t')).and_then(|(set_at, who)| {
-                let set_at = DateTime::parse_from_rfc3339(set_at).ok()?.with_timezone(&Utc);
+            // A mark that says whose move it is stands until somebody else writes on the pull request.
+            let turn_mark = marks.iter().rev().filter(|mark| !mark.turn.is_empty()).find_map(|mark| {
+                let set_at = DateTime::parse_from_rfc3339(&mark.at).ok()?.with_timezone(&Utc);
                 let answered = activity.get(&row.id).and_then(|activity| activity.others.as_deref()).is_some_and(|others| {
                     DateTime::parse_from_rfc3339(others).is_ok_and(|others| others.with_timezone(&Utc) > set_at)
                 });
-                (!answered && waiting.is_some()).then(|| (set_at, who.to_string()))
+                (!answered).then_some((set_at, mark))
             });
-            if let (Some((set_at, _)), Some(waiting)) = (&waiting_on, waiting.as_mut()) {
-                waiting.turn = status::Turn::Theirs;
+            if let (Some((set_at, mark)), Some(waiting)) = (&turn_mark, waiting.as_mut()) {
+                waiting.turn = if mark.turn == "ours" { status::Turn::Ours } else { status::Turn::Theirs };
                 waiting.hours = (now - *set_at).num_hours().max(0);
             }
             items.insert(
@@ -190,11 +191,10 @@ impl Board {
                     needs_you: needs.get(&row.pr.to_string()).copied().unwrap_or(0),
                     task: tasks.get(&row.pr.to_string()).copied(),
                     waiting,
-                    waiting_on: waiting_on.map(|(_, who)| who),
                     blockers: match light {
                         Light::Merged | Light::Closed | Light::Unknown | Light::Ready | Light::Merging => Vec::new(),
                         _ => hold
-                            .map(|reason| format!("on hold: {reason}"))
+                            .map(|mark| format!("{}: {}", mark.name, mark.text))
                             .into_iter()
                             .chain(status::blockers(row, &names, by_comment))
                             // Open threads the author has answered wait for the reviewer, not for a fix.
@@ -206,6 +206,7 @@ impl Board {
                     },
                     head_sha: row.head_sha.clone(),
                     open_points: points.get(&row.id).copied().unwrap_or(0),
+                    marks,
                     after,
                 },
             );

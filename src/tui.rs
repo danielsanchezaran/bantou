@@ -101,8 +101,25 @@ fn pr_line(item: &PrItem) -> Line<'static> {
     if let Some(waiting) = item.waiting.filter(|waiting| waiting.is_stale() && item.light != Light::Ready) {
         spans.push(waiting_span(waiting));
     }
+    // The agent's own marks, as coloured tags; one made for an older commit is dimmed.
+    for mark in &item.marks {
+        let style = Style::new().fg(mark_colour(mark));
+        spans.push(Span::styled(format!(" [{}]", mark.name), if mark.outdated(&item.head_sha) { style.add_modifier(Modifier::DIM) } else { style }));
+    }
     spans.push(Span::raw(format!("  {}", item.title)));
     Line::from(spans)
+}
+
+fn mark_colour(mark: &crate::marks::Mark) -> Color {
+    match mark.colour.as_str() {
+        "red" => Color::Red,
+        "orange" => ORANGE,
+        "yellow" => Color::Yellow,
+        "green" => Color::Green,
+        "blue" => Color::Blue,
+        "purple" => PURPLE,
+        _ => Color::Gray,
+    }
 }
 
 fn row_line(row: &Row) -> Line<'static> {
@@ -375,8 +392,15 @@ fn details(store: &Store, item: &PrItem) -> Result<Vec<Line<'static>>> {
             Turn::Ours => "our turn",
             Turn::Theirs => "their turn",
         };
-        let on = item.waiting_on.as_ref().map(|who| format!(": {who}")).unwrap_or_default();
-        lines.push(Line::from(vec![Span::styled("waiting: ", dim), Span::raw(format!("{whose} for {}{on}", waiting.age()))]));
+        lines.push(Line::from(vec![Span::styled("waiting: ", dim), Span::raw(format!("{whose} for {}", waiting.age()))]));
+    }
+    for mark in &item.marks {
+        let old = if mark.outdated(&item.head_sha) { "  (older than the head)" } else { "" };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{}: ", mark.name), Style::new().fg(mark_colour(mark)).add_modifier(Modifier::BOLD)),
+            Span::raw(mark.text.clone()),
+            Span::styled(old, dim),
+        ]));
     }
     let failed: Vec<String> = store.checks(item.id)?.into_iter().filter(|check| check.failed()).map(|check| check.name).collect();
     if !failed.is_empty() {
