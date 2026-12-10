@@ -143,7 +143,12 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             if session.role != MONITOR {
                 return Ok(None);
             }
-            waiting_line(store, &session)
+            // What the user has selected on the board is what "this" and "it" mean in their message.
+            let focus = store.meta("focus")?.filter(|focus| !focus.is_empty()).map(|focus| {
+                format!("bantou: the user has {focus} selected on the board; \"this\", \"it\" or no name at all in their message means that. get_focus gives its details.")
+            });
+            let lines: Vec<String> = focus.into_iter().chain(waiting_line(store, &session)?).collect();
+            Ok((!lines.is_empty()).then(|| lines.join("\n")))
         }
         "session-end" => {
             store.end_session(input["session_id"].as_str().unwrap_or_default(), now)?;

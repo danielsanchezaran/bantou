@@ -231,6 +231,7 @@ impl App {
         self.details = match (self.pane, self.rows.get(self.selected), self.items.get(self.item_selected)) {
             (Pane::Inbox, _, Some(item)) => item_details(item),
             (Pane::Board | Pane::Chat, Some(Row::Pr(item)), _) => details(store, item)?,
+            (Pane::Board | Pane::Chat, Some(Row::Group { name, kind, .. }), _) => group_summary(name, kind, &self.rows[self.selected + 1..]),
             (Pane::Board | Pane::Chat, Some(Row::Mark(mark)), _) => {
                 let title = Line::from(Span::styled(mark.name.clone(), Style::new().fg(mark_colour(mark)).add_modifier(Modifier::BOLD)));
                 std::iter::once(title).chain(mark.text.lines().map(|line| Line::from(line.to_string()))).collect()
@@ -348,6 +349,28 @@ impl App {
         self.tab = Tab::ALL[(current + step) % Tab::ALL.len()];
         self.selected = 0;
     }
+}
+
+/// A group's summary: the agent's marks on it, then each member with its light and what holds it.
+fn group_summary(name: &str, kind: &str, below: &[Row]) -> Vec<Line<'static>> {
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut lines = vec![Line::from(vec![Span::styled(name.to_string(), Style::new().add_modifier(Modifier::BOLD)), Span::styled(format!("  {kind}"), dim)])];
+    for row in below.iter().take_while(|row| !matches!(row, Row::Group { .. })) {
+        match row {
+            Row::Mark(mark) => lines.push(Line::from(vec![
+                Span::styled(format!("{}: ", mark.name), Style::new().fg(mark_colour(mark)).add_modifier(Modifier::BOLD)),
+                Span::raw(mark.text.clone()),
+            ])),
+            Row::Pr(item) => {
+                let mut spans = vec![light_span(item.light), Span::raw(format!(" {} ", short(&item.pr)))];
+                spans.extend(item.marks.iter().map(|mark| Span::styled(format!("[{}] ", mark.name), Style::new().fg(mark_colour(mark)))));
+                spans.push(Span::styled(item.blockers.join(", "), dim));
+                lines.push(Line::from(spans));
+            }
+            _ => {}
+        }
+    }
+    lines
 }
 
 fn details(store: &Store, item: &PrItem) -> Result<Vec<Line<'static>>> {
