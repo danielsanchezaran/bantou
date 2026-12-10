@@ -1,0 +1,141 @@
+//! User configuration and file locations.
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Datelike, Local, Timelike};
+use serde::Deserialize;
+
+/// A GitHub search whose results are added to the store, optionally into a group.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Discover {
+    pub query: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default = "default_kind")]
+    pub kind: String,
+}
+
+fn default_kind() -> String {
+    "mine".to_string()
+}
+
+/// When the poller works. Empty `days` means every day.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Schedule {
+    /// ISO weekdays, 1 = Monday.
+    pub days: Vec<u32>,
+    pub start_hour: u32,
+    pub end_hour: u32,
+    pub interval_seconds: u64,
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Self { days: Vec::new(), start_hour: 0, end_hour: 24, interval_seconds: 120 }
+    }
+}
+
+impl Schedule {
+    pub fn is_open(&self, at: DateTime<Local>) -> bool {
+        let day_ok = self.days.is_empty() || self.days.contains(&at.weekday().number_from_monday());
+        day_ok && (self.start_hour..self.end_hour).contains(&at.hour())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    /// The `gh` program to run.
+    pub gh: String,
+    pub discover: Vec<Discover>,
+    pub schedule: Schedule,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            gh: "gh".to_string(),
+            discover: vec![
+                Discover { query: "is:pr is:open author:@me".to_string(), group: String::new(), kind: default_kind() },
+                Discover {
+                    query: "is:pr is:open review-requested:@me".to_string(),
+                    group: "To review".to_string(),
+                    kind: "review".to_string(),
+                },
+            ],
+            schedule: Schedule::default(),
+        }
+    }
+}
+
+impl Config {
+    /// Reads `config.toml` from the config folder; a missing file gives the defaults.
+    pub fn load() -> Result<Self> {
+        let path = config_dir()?.join("config.toml");
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("{} is not valid", path.display()))
+    }
+}
+
+fn home() -> Result<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")
+}
+
+/// `$BANTOU_CONFIG_DIR`, or `$XDG_CONFIG_HOME/bantou`, or `~/.config/bantou`.
+pub fn config_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("BANTOU_CONFIG_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(dir) => Ok(PathBuf::from(dir).join("bantou")),
+        None => Ok(home()?.join(".config/bantou")),
+    }
+}
+
+/// `$BANTOU_DB`, or `$XDG_DATA_HOME/bantou/bantou.db`, or `~/.local/share/bantou/bantou.db`.
+pub fn store_path() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("BANTOU_DB") {
+        return Ok(PathBuf::from(path));
+    }
+    match std::env::var_os("XDG_DATA_HOME") {
+        Some(dir) => Ok(PathBuf::from(dir).join("bantou/bantou.db")),
+        None => Ok(home()?.join(".local/share/bantou/bantou.db")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn schedule_gates_days_and_hours() {
+        let schedule = Schedule { days: vec![1, 2, 3, 4, 5], start_hour: 8, end_hour: 20, interval_seconds: 120 };
+        let at = |day, hour| Local.with_ymd_and_hms(2030, 1, day, hour, 0, 0).unwrap();
+        // 2030-01-07 is a Monday, 2030-01-05 a Saturday.
+        assert!(schedule.is_open(at(7, 8)));
+        assert!(schedule.is_open(at(7, 19)));
+        assert!(!schedule.is_open(at(7, 20)));
+        assert!(!schedule.is_open(at(7, 7)));
+        assert!(!schedule.is_open(at(5, 12)));
+        assert!(Schedule::default().is_open(at(5, 3)));
+    }
+
+    #[test]
+    fn config_file_overrides_defaults_and_rejects_unknown_keys() {
+        let config: Config = toml::from_str(
+            "gh = \"/opt/gh\"\n[schedule]\nstart_hour = 9\n[[discover]]\nquery = \"is:pr org:acme\"\ngroup = \"Acme\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.gh, "/opt/gh");
+        assert_eq!((config.schedule.start_hour, config.schedule.end_hour), (9, 24));
+        assert_eq!(config.discover, [Discover { query: "is:pr org:acme".into(), group: "Acme".into(), kind: "mine".into() }]);
+        assert!(toml::from_str::<Config>("ghh = \"x\"").is_err());
+    }
+}

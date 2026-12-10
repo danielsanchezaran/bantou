@@ -10,12 +10,12 @@ left`.
 |---|---|---|---|
 | R1 | A tool usable inside an organization, in a new repository that holds no company content | M0 | done (M0) |
 | R2 | A dashboard in TUI form | M2 | open |
-| R3 | PRs grouped semantically (the sets that sessions handle today) | M1, M2 | open |
+| R3 | PRs grouped semantically (the sets that sessions handle today) | M1, M2 | partly (M1): groups stored and listed; board in M2 |
 | R4 | A separate tab for PRs the user is asked to review | M2 | open |
-| R5 | No webhooks; polling only | M1 | open |
+| R5 | No webhooks; polling only | M1 | done (M1) |
 | R6 | See quickly whether things changed | M2 | open |
 | R7 | See quickly whether Claude needs the user's input; nothing gets missed | M3 | open |
-| R8 | PR chains and merge order | M1, M2 | open |
+| R8 | PR chains and merge order | M1, M2 | partly (M1): edges stored, open predecessors block "ready"; board in M2 |
 | R9 | A space for meta questions across PRs (merge order, cross-PR decisions) | M3 | open |
 | R10 | Embedded Claude conversation; the real Claude Code, no other harness | M7 | open |
 | R11 | Get in context for one PR, or the whole picture | M3 | open |

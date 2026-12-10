@@ -1,0 +1,582 @@
+//! The desk's single SQLite file: the only place state lives.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+
+use crate::model::{Check, PrRef, PrSnapshot};
+
+/// Schema changes in order; `PRAGMA user_version` records how many have run.
+const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE pr (
+  id INTEGER PRIMARY KEY,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL DEFAULT '',
+  author TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT '',
+  is_draft INTEGER NOT NULL DEFAULT 0,
+  review_decision TEXT NOT NULL DEFAULT '',
+  mergeable TEXT NOT NULL DEFAULT 'UNKNOWN',
+  mergeable_pending TEXT,
+  merge_state TEXT NOT NULL DEFAULT '',
+  head_sha TEXT NOT NULL DEFAULT '',
+  head_branch TEXT NOT NULL DEFAULT '',
+  base_branch TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  additions INTEGER NOT NULL DEFAULT 0,
+  deletions INTEGER NOT NULL DEFAULT 0,
+  changed_files INTEGER NOT NULL DEFAULT 0,
+  ci_state TEXT NOT NULL DEFAULT '',
+  unresolved_threads INTEGER NOT NULL DEFAULT 0,
+  watch INTEGER NOT NULL DEFAULT 1,
+  merge_mode TEXT NOT NULL DEFAULT 'ask',
+  added_at TEXT NOT NULL,
+  polled_at TEXT,
+  UNIQUE (repo, number)
+);
+CREATE TABLE check_run (
+  pr_id INTEGER NOT NULL REFERENCES pr(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  conclusion TEXT NOT NULL,
+  url TEXT NOT NULL,
+  PRIMARY KEY (pr_id, name)
+);
+CREATE TABLE head (
+  pr_id INTEGER NOT NULL REFERENCES pr(id) ON DELETE CASCADE,
+  sha TEXT NOT NULL,
+  seen_at TEXT NOT NULL,
+  additions INTEGER NOT NULL,
+  deletions INTEGER NOT NULL,
+  changed_files INTEGER NOT NULL,
+  PRIMARY KEY (pr_id, sha)
+);
+CREATE TABLE pr_event (
+  id INTEGER PRIMARY KEY,
+  pr_id INTEGER NOT NULL REFERENCES pr(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  url TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  at TEXT NOT NULL,
+  own INTEGER NOT NULL DEFAULT 0,
+  seen_by_user INTEGER NOT NULL DEFAULT 0,
+  seen_by_monitor INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (pr_id, kind, external_id)
+);
+CREATE TABLE grp (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL DEFAULT 'mine',
+  description TEXT NOT NULL DEFAULT '',
+  position INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE grp_pr (
+  grp_id INTEGER NOT NULL REFERENCES grp(id) ON DELETE CASCADE,
+  pr_id INTEGER NOT NULL REFERENCES pr(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (grp_id, pr_id)
+);
+CREATE TABLE edge (
+  from_pr INTEGER NOT NULL REFERENCES pr(id) ON DELETE CASCADE,
+  to_pr INTEGER NOT NULL REFERENCES pr(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (from_pr, to_pr, kind)
+);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"#];
+
+/// Group kinds: the user's own work, pull requests to review, and others' work a chain depends on.
+pub const GROUP_KINDS: &[&str] = &["mine", "review", "depends"];
+/// Edge kinds; `from` must merge before `to`, `to` is stacked on `from`, or `to` pins a commit of `from`.
+pub const EDGE_KINDS: &[&str] = &["merge_before", "stacked_on", "pins"];
+
+/// One row of `pr`: the last stored state of a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrRow {
+    pub id: i64,
+    pub pr: PrRef,
+    pub title: String,
+    pub url: String,
+    pub author: String,
+    pub state: String,
+    pub is_draft: bool,
+    pub review_decision: String,
+    /// The last mergeable value seen in two polls in a row.
+    pub mergeable: String,
+    /// A different value seen once, waiting for a second poll to confirm it.
+    pub mergeable_pending: Option<String>,
+    pub merge_state: String,
+    pub head_sha: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub updated_at: String,
+    pub additions: i64,
+    pub deletions: i64,
+    pub changed_files: i64,
+    pub ci_state: String,
+    pub unresolved_threads: i64,
+    pub watch: bool,
+    pub merge_mode: String,
+    /// Empty until the first poll.
+    pub polled_at: String,
+}
+
+/// An event to store; `own` marks one caused by the user's own account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEvent {
+    pub kind: String,
+    pub actor: String,
+    pub summary: String,
+    pub url: String,
+    pub external_id: String,
+    pub at: String,
+    pub own: bool,
+}
+
+/// A stored event with its pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventRow {
+    pub id: i64,
+    pub pr: PrRef,
+    pub kind: String,
+    pub actor: String,
+    pub summary: String,
+    pub url: String,
+    pub at: String,
+    pub own: bool,
+    pub seen_by_user: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRow {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeRow {
+    pub from: PrRef,
+    pub to: PrRef,
+    pub kind: String,
+    pub detail: String,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+const PR_COLUMNS: &str = "id, repo, number, title, url, author, state, is_draft, review_decision, mergeable, \
+    mergeable_pending, merge_state, head_sha, head_branch, base_branch, updated_at, additions, deletions, \
+    changed_files, ci_state, unresolved_threads, watch, merge_mode, polled_at";
+
+fn pr_from_row(row: &Row<'_>) -> rusqlite::Result<PrRow> {
+    Ok(PrRow {
+        id: row.get(0)?,
+        pr: PrRef { repo: row.get(1)?, number: row.get(2)? },
+        title: row.get(3)?,
+        url: row.get(4)?,
+        author: row.get(5)?,
+        state: row.get(6)?,
+        is_draft: row.get(7)?,
+        review_decision: row.get(8)?,
+        mergeable: row.get(9)?,
+        mergeable_pending: row.get(10)?,
+        merge_state: row.get(11)?,
+        head_sha: row.get(12)?,
+        head_branch: row.get(13)?,
+        base_branch: row.get(14)?,
+        updated_at: row.get(15)?,
+        additions: row.get(16)?,
+        deletions: row.get(17)?,
+        changed_files: row.get(18)?,
+        ci_state: row.get(19)?,
+        unresolved_threads: row.get(20)?,
+        watch: row.get(21)?,
+        merge_mode: row.get(22)?,
+        polled_at: row.get::<_, Option<String>>(23)?.unwrap_or_default(),
+    })
+}
+
+impl Store {
+    /// Opens the store at `path`, creating the file and running any schema changes not yet applied.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("could not open {}", path.display()))?;
+        Self::prepare(conn)
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> Result<Self> {
+        Self::prepare(Connection::open_in_memory()?)
+    }
+
+    fn prepare(conn: Connection) -> Result<Self> {
+        // The poller, the desk and the tool server open the same file at once.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        let done: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        for (index, migration) in MIGRATIONS.iter().enumerate().skip(done as usize) {
+            conn.execute_batch(&format!("BEGIN;\n{migration}\nPRAGMA user_version = {};\nCOMMIT;", index + 1))
+                .with_context(|| format!("schema change {} failed", index + 1))?;
+        }
+        Ok(Self { conn })
+    }
+
+    /// Starts watching `pr`; returns its row id. Adding a watched pull request again changes nothing.
+    pub fn add_pr(&self, pr: &PrRef, now: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO pr (repo, number, added_at) VALUES (?1, ?2, ?3) ON CONFLICT (repo, number) DO NOTHING",
+            params![pr.repo, pr.number, now],
+        )?;
+        self.pr_id(pr)?.context("pull request row missing right after insert")
+    }
+
+    pub fn pr_id(&self, pr: &PrRef) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT id FROM pr WHERE repo = ?1 AND number = ?2", params![pr.repo, pr.number], |row| row.get(0))
+            .optional()?)
+    }
+
+    /// Row id of a pull request that must already be in the store.
+    pub fn require_pr_id(&self, pr: &PrRef) -> Result<i64> {
+        self.pr_id(pr)?.with_context(|| format!("{pr} is not in the store; add it first"))
+    }
+
+    pub fn get_pr(&self, pr: &PrRef) -> Result<Option<PrRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {PR_COLUMNS} FROM pr WHERE repo = ?1 AND number = ?2"),
+                params![pr.repo, pr.number],
+                pr_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Every pull request in the store, by repository and number.
+    pub fn list_prs(&self) -> Result<Vec<PrRow>> {
+        let mut statement = self.conn.prepare(&format!("SELECT {PR_COLUMNS} FROM pr ORDER BY repo, number"))?;
+        let rows = statement.query_map([], pr_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The pull requests the poller still reads: open ones, and ones never polled.
+    pub fn watched(&self) -> Result<Vec<PrRef>> {
+        Ok(self.list_prs()?.into_iter().filter(|row| row.watch).map(|row| row.pr).collect())
+    }
+
+    pub fn remove_pr(&self, pr: &PrRef) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM pr WHERE repo = ?1 AND number = ?2", params![pr.repo, pr.number])? > 0)
+    }
+
+    /// Writes one poll of a pull request: its fields, checks, head and events, in one transaction.
+    ///
+    /// `mergeable` and `mergeable_pending` are the debounced values, not the raw one of `snapshot`.
+    /// Events already stored are skipped; returns how many were new. With `as_seen` the events are
+    /// stored as already seen, for the first poll of a pull request, whose history is not news.
+    pub fn record_poll(
+        &mut self,
+        snapshot: &PrSnapshot,
+        mergeable: &str,
+        mergeable_pending: Option<&str>,
+        events: &[NewEvent],
+        as_seen: bool,
+        now: &str,
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO pr (repo, number, added_at) VALUES (?1, ?2, ?3) ON CONFLICT (repo, number) DO NOTHING",
+            params![snapshot.pr.repo, snapshot.pr.number, now],
+        )?;
+        let id: i64 = tx.query_row(
+            "SELECT id FROM pr WHERE repo = ?1 AND number = ?2",
+            params![snapshot.pr.repo, snapshot.pr.number],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "UPDATE pr SET title = ?2, url = ?3, author = ?4, state = ?5, is_draft = ?6, review_decision = ?7, \
+             mergeable = ?8, mergeable_pending = ?9, merge_state = ?10, head_sha = ?11, head_branch = ?12, \
+             base_branch = ?13, updated_at = ?14, additions = ?15, deletions = ?16, changed_files = ?17, \
+             ci_state = ?18, unresolved_threads = ?19, watch = ?20, polled_at = ?21 WHERE id = ?1",
+            params![
+                id,
+                snapshot.title,
+                snapshot.url,
+                snapshot.author,
+                snapshot.state,
+                snapshot.is_draft,
+                snapshot.review_decision,
+                mergeable,
+                mergeable_pending,
+                snapshot.merge_state,
+                snapshot.head_sha,
+                snapshot.head_branch,
+                snapshot.base_branch,
+                snapshot.updated_at,
+                snapshot.additions,
+                snapshot.deletions,
+                snapshot.changed_files,
+                snapshot.ci_state,
+                snapshot.unresolved_threads,
+                snapshot.state == "OPEN",
+                now,
+            ],
+        )?;
+        tx.execute("DELETE FROM check_run WHERE pr_id = ?1", params![id])?;
+        for check in &snapshot.checks {
+            // Two runs can share a name after a re-run; the last one listed is the current one.
+            tx.execute(
+                "INSERT OR REPLACE INTO check_run (pr_id, name, conclusion, url) VALUES (?1, ?2, ?3, ?4)",
+                params![id, check.name, check.conclusion, check.url],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO head (pr_id, sha, seen_at, additions, deletions, changed_files) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT (pr_id, sha) DO UPDATE SET additions = ?4, deletions = ?5, changed_files = ?6",
+            params![id, snapshot.head_sha, now, snapshot.additions, snapshot.deletions, snapshot.changed_files],
+        )?;
+        let mut inserted = 0;
+        for event in events {
+            inserted += tx.execute(
+                "INSERT OR IGNORE INTO pr_event (pr_id, kind, actor, summary, url, external_id, at, own, seen_by_user, seen_by_monitor) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                params![id, event.kind, event.actor, event.summary, event.url, event.external_id, event.at, event.own, as_seen],
+            )?;
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn checks(&self, pr_id: i64) -> Result<Vec<Check>> {
+        let mut statement = self.conn.prepare("SELECT name, conclusion, url FROM check_run WHERE pr_id = ?1 ORDER BY name")?;
+        let rows = statement
+            .query_map(params![pr_id], |row| Ok(Check { name: row.get(0)?, conclusion: row.get(1)?, url: row.get(2)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Events newest first, at most `limit`; with `unseen_only`, only those the user has not seen.
+    pub fn events(&self, unseen_only: bool, limit: usize) -> Result<Vec<EventRow>> {
+        let mut statement = self.conn.prepare(
+            "SELECT e.id, p.repo, p.number, e.kind, e.actor, e.summary, e.url, e.at, e.own, e.seen_by_user \
+             FROM pr_event e JOIN pr p ON p.id = e.pr_id WHERE (?1 = 0 OR e.seen_by_user = 0) \
+             ORDER BY e.at DESC, e.id DESC LIMIT ?2",
+        )?;
+        let rows = statement
+            .query_map(params![unseen_only, limit as i64], |row| {
+                Ok(EventRow {
+                    id: row.get(0)?,
+                    pr: PrRef { repo: row.get(1)?, number: row.get(2)? },
+                    kind: row.get(3)?,
+                    actor: row.get(4)?,
+                    summary: row.get(5)?,
+                    url: row.get(6)?,
+                    at: row.get(7)?,
+                    own: row.get(8)?,
+                    seen_by_user: row.get(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// How many events of each pull request the user has not seen, own actions left out.
+    pub fn unseen_counts(&self) -> Result<std::collections::HashMap<i64, i64>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT pr_id, COUNT(*) FROM pr_event WHERE seen_by_user = 0 AND own = 0 GROUP BY pr_id")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Marks every event of `pr_id` as seen by the user.
+    pub fn mark_seen(&self, pr_id: i64) -> Result<()> {
+        self.conn.execute("UPDATE pr_event SET seen_by_user = 1 WHERE pr_id = ?1", params![pr_id])?;
+        Ok(())
+    }
+
+    /// Creates the group if it does not exist; returns its id.
+    pub fn ensure_group(&self, name: &str, kind: &str) -> Result<i64> {
+        anyhow::ensure!(GROUP_KINDS.contains(&kind), "unknown group kind `{kind}`; use one of {GROUP_KINDS:?}");
+        self.conn.execute(
+            "INSERT INTO grp (name, kind, position) VALUES (?1, ?2, (SELECT COALESCE(MAX(position), 0) + 1 FROM grp)) \
+             ON CONFLICT (name) DO NOTHING",
+            params![name, kind],
+        )?;
+        Ok(self.conn.query_row("SELECT id FROM grp WHERE name = ?1", params![name], |row| row.get(0))?)
+    }
+
+    pub fn groups(&self) -> Result<Vec<GroupRow>> {
+        let mut statement = self.conn.prepare("SELECT id, name, kind, description FROM grp ORDER BY position, id")?;
+        let rows = statement
+            .query_map([], |row| Ok(GroupRow { id: row.get(0)?, name: row.get(1)?, kind: row.get(2)?, description: row.get(3)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Puts `pr_id` at the end of the group, unless it is already a member.
+    pub fn add_to_group(&self, group_id: i64, pr_id: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO grp_pr (grp_id, pr_id, position) \
+             VALUES (?1, ?2, (SELECT COALESCE(MAX(position), 0) + 1 FROM grp_pr WHERE grp_id = ?1)) \
+             ON CONFLICT (grp_id, pr_id) DO NOTHING",
+            params![group_id, pr_id],
+        )?;
+        Ok(())
+    }
+
+    /// Row ids of a group's members in display order.
+    pub fn group_members(&self, group_id: i64) -> Result<Vec<i64>> {
+        let mut statement = self.conn.prepare("SELECT pr_id FROM grp_pr WHERE grp_id = ?1 ORDER BY position, pr_id")?;
+        let rows = statement.query_map(params![group_id], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Row ids of pull requests that belong to no group.
+    pub fn ungrouped(&self) -> Result<Vec<i64>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT id FROM pr WHERE id NOT IN (SELECT pr_id FROM grp_pr) ORDER BY repo, number")?;
+        let rows = statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_edge(&self, from: i64, to: i64, kind: &str, detail: &str) -> Result<()> {
+        anyhow::ensure!(EDGE_KINDS.contains(&kind), "unknown edge kind `{kind}`; use one of {EDGE_KINDS:?}");
+        anyhow::ensure!(from != to, "an edge needs two different pull requests");
+        self.conn.execute(
+            "INSERT INTO edge (from_pr, to_pr, kind, detail) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (from_pr, to_pr, kind) DO UPDATE SET detail = ?4",
+            params![from, to, kind, detail],
+        )?;
+        Ok(())
+    }
+
+    pub fn edges(&self) -> Result<Vec<EdgeRow>> {
+        let mut statement = self.conn.prepare(
+            "SELECT f.repo, f.number, t.repo, t.number, e.kind, e.detail FROM edge e \
+             JOIN pr f ON f.id = e.from_pr JOIN pr t ON t.id = e.to_pr ORDER BY f.repo, f.number, t.repo, t.number",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(EdgeRow {
+                    from: PrRef { repo: row.get(0)?, number: row.get(1)? },
+                    to: PrRef { repo: row.get(2)?, number: row.get(3)? },
+                    kind: row.get(4)?,
+                    detail: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |row| row.get(0)).optional()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::github::tests::snapshot;
+
+    fn event(kind: &str, id: &str) -> NewEvent {
+        NewEvent {
+            kind: kind.to_string(),
+            actor: "reviewer".to_string(),
+            summary: "text".to_string(),
+            url: String::new(),
+            external_id: id.to_string(),
+            at: "2030-01-02T00:00:00Z".to_string(),
+            own: false,
+        }
+    }
+
+    #[test]
+    fn a_poll_is_stored_and_read_back() {
+        let mut store = Store::in_memory().unwrap();
+        let snapshot = snapshot("abc", "MERGEABLE", "SUCCESS");
+        let new = store.record_poll(&snapshot, "MERGEABLE", None, &[event("comment", "C1")], false, "t1").unwrap();
+        assert_eq!(new, 1);
+        let row = store.get_pr(&snapshot.pr).unwrap().unwrap();
+        assert_eq!((row.head_sha.as_str(), row.ci_state.as_str(), row.watch), ("abc", "SUCCESS", true));
+        assert_eq!(store.checks(row.id).unwrap().len(), 3);
+        assert_eq!(store.unseen_counts().unwrap()[&row.id], 1);
+    }
+
+    #[test]
+    fn the_same_event_is_stored_once() {
+        let mut store = Store::in_memory().unwrap();
+        let snapshot = snapshot("abc", "MERGEABLE", "SUCCESS");
+        let events = [event("comment", "C1"), event("review", "C1")];
+        assert_eq!(store.record_poll(&snapshot, "MERGEABLE", None, &events, false, "t1").unwrap(), 2);
+        assert_eq!(store.record_poll(&snapshot, "MERGEABLE", None, &events, false, "t2").unwrap(), 0);
+    }
+
+    #[test]
+    fn first_poll_history_is_not_news() {
+        let mut store = Store::in_memory().unwrap();
+        let snapshot = snapshot("abc", "MERGEABLE", "SUCCESS");
+        store.record_poll(&snapshot, "MERGEABLE", None, &[event("comment", "C1")], true, "t1").unwrap();
+        assert!(store.unseen_counts().unwrap().is_empty());
+        assert!(store.events(true, 10).unwrap().is_empty());
+        assert_eq!(store.events(false, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_merged_pull_request_stops_being_watched() {
+        let mut store = Store::in_memory().unwrap();
+        let mut snapshot = snapshot("abc", "MERGEABLE", "SUCCESS");
+        store.record_poll(&snapshot, "MERGEABLE", None, &[], true, "t1").unwrap();
+        assert_eq!(store.watched().unwrap(), [snapshot.pr.clone()]);
+        snapshot.state = "MERGED".to_string();
+        store.record_poll(&snapshot, "MERGEABLE", None, &[], false, "t2").unwrap();
+        assert!(store.watched().unwrap().is_empty());
+    }
+
+    #[test]
+    fn groups_keep_member_order_and_edges_are_validated() {
+        let store = Store::in_memory().unwrap();
+        let a = store.add_pr(&PrRef::parse("acme/widgets#1").unwrap(), "t").unwrap();
+        let b = store.add_pr(&PrRef::parse("acme/gears#2").unwrap(), "t").unwrap();
+        let c = store.add_pr(&PrRef::parse("acme/gears#3").unwrap(), "t").unwrap();
+        let group = store.ensure_group("chain", "mine").unwrap();
+        store.add_to_group(group, b).unwrap();
+        store.add_to_group(group, a).unwrap();
+        store.add_to_group(group, b).unwrap();
+        assert_eq!(store.group_members(group).unwrap(), [b, a]);
+        assert_eq!(store.ungrouped().unwrap(), [c]);
+        store.add_edge(b, a, "merge_before", "").unwrap();
+        assert_eq!(store.edges().unwrap()[0].from.number, 2);
+        assert!(store.add_edge(a, a, "merge_before", "").is_err());
+        assert!(store.add_edge(a, b, "sideways", "").is_err());
+        assert!(store.ensure_group("x", "theirs").is_err());
+    }
+
+    #[test]
+    fn reopening_a_store_keeps_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/bantou.db");
+        Store::open(&path).unwrap().set_meta("k", "v").unwrap();
+        assert_eq!(Store::open(&path).unwrap().meta("k").unwrap().as_deref(), Some("v"));
+    }
+}
