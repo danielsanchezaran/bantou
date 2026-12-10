@@ -21,20 +21,20 @@ left`.
 | R11 | Get in context for one PR, or the whole picture | M3 | done (M3): `get_pr`, `get_group`, `get_overview`, and `get_focus` for the board's selection; checked with a real Claude Code session |
 | R12 | Accept merge, review, schedule and reply policies, or interview the user to create them | M6 | open |
 | R13 | The tool is for one monitor Claude; code and large reviews go to developer sessions or subagents | M4 | done (M4): `send_task` to the owning session; the monitor's edit tools are denied by hook; review storage per head in M6 |
-| R14 | Slack threads are tracked; associate an existing thread or create a new one | M5 | open |
+| R14 | Slack threads are tracked; associate an existing thread or create a new one | M5 | done (M5): a thread with a watched pull request's link is tied to it by the desk, others with `link_thread`; a new thread is a post the user approves in the inbox, then linked; messages show on the pull request |
 | R15 | Monitor and developer sessions connect without copying ids; the monitor knows which session does what | M4 | done (M4): sessions register by hook, named by folder; owner shown per pull request; checked with real sessions, also across a resume |
 | R16 | Decide merges per PR: mark "ready to merge"; per PR automatic or on the user's go | M6 | open |
-| R17 | Slack through Claude's connector | M5 | open |
+| R17 | Slack through Claude's connector | M5 | done (M5): the desk holds no Slack token; checked with a real monitor session reading a real channel |
 | R18 | Review rules per project (AGENTS.md and others), with a default ruleset when there are none | M6 | open |
 | R19 | A developer session opens a PR and the monitor takes over the conversation, with as little friction as possible | M4 | done (M4): `gh pr create` makes the session the owner and starts the watch, with no step by the user; Slack thread at handoff in M5 |
 | R20 | Visual communication with colour: green for healthy, a ready-to-merge mark, purple for merging and merged; little text | M2 | partly (M2): lights, ready mark, purple for merged, merge-mode letter; "merging" and the orange needs-you mark come with M3 and M6 |
 | R21 | "Fix it" about a PR goes to that PR's developer session; the monitor is only a middleman | M4 | done (M4): role stated at session start, edits denied, task to the owner; checked with a real monitor session |
-| R22 | Replies, on GitHub and on Slack, come from the Claude with the right context | M4, M5 | partly (M4): a task of kind `reply` goes to the owning session; the Slack side in M5 |
-| R23 | Information and decisions made in Slack are captured | M5 | open |
+| R22 | Replies, on GitHub and on Slack, come from the Claude with the right context | M4, M5 | partly (M5): a task of kind `reply` goes to the owning session, for GitHub and for Slack; its draft comes back and is posted after the user approves it in the inbox. The policy that says who posts where is M6 |
+| R23 | Information and decisions made in Slack are captured | M5 | done (M5): `record_decision` keeps the words, the person and the link; shown with the pull request and returned by `get_pr` |
 | R24 | Markers for stale PRs or groups, and for points not fully addressed | M2, M6 | partly (M2): whose turn and for how long, stale mark, stale count per group, Stale tab; open threads counted; per-point tracking in M6 |
 | R25 | Named `bantou`, written in Rust | M0 | done (M0) |
 | R26 | Covers what the current monitor sessions do (design section 17) | M1 to M8 | open |
-| R27 | Slack is read cheaply (one search per channel, helper, adaptive interval) | M5 | open |
+| R27 | Slack is read cheaply (one search per channel, helper, adaptive interval) | M5 | done (M5): one search for all channels after one watermark, only relevant messages handed over, the desk parses them, interval 10 min after a message and 60 min when quiet; measured about 460 output tokens for a read with nothing new |
 | R28 | One monitor for everything; topics separated visually | M2, M3 | partly (M3): one store, one board and one inbox for every group; one registered monitor per desk in M4 |
 | R29 | Milestones, a commit after each, checked against this list | all | open |
 | R30 | When a PR merges or changes, the sessions whose work depends on it are notified automatically, so they can adjust | M4 | done (M4): the poller itself tells owners of dependent pull requests and followers, without a model |

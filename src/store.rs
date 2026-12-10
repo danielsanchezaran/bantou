@@ -152,6 +152,53 @@ CREATE TABLE task_msg (
   read_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX task_msg_unread ON task_msg (to_session, read_at);
+"#, r#"
+CREATE TABLE slack_channel (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE slack_thread (
+  id INTEGER PRIMARY KEY,
+  channel TEXT NOT NULL,
+  thread_ts TEXT NOT NULL,
+  url TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  UNIQUE (channel, thread_ts)
+);
+CREATE TABLE slack_link (
+  thread_id INTEGER NOT NULL REFERENCES slack_thread(id) ON DELETE CASCADE,
+  target TEXT NOT NULL,
+  PRIMARY KEY (thread_id, target)
+);
+CREATE TABLE slack_msg (
+  id INTEGER PRIMARY KEY,
+  thread_id INTEGER NOT NULL REFERENCES slack_thread(id) ON DELETE CASCADE,
+  ts TEXT NOT NULL,
+  user TEXT NOT NULL,
+  text TEXT NOT NULL,
+  url TEXT NOT NULL DEFAULT '',
+  UNIQUE (thread_id, ts)
+);
+CREATE TABLE decision (
+  id INTEGER PRIMARY KEY,
+  text TEXT NOT NULL,
+  by TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  refs TEXT NOT NULL DEFAULT '[]',
+  at TEXT NOT NULL
+);
+CREATE TABLE person (
+  name TEXT PRIMARY KEY,
+  github TEXT NOT NULL DEFAULT '',
+  slack TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE ping (
+  id INTEGER PRIMARY KEY,
+  pr TEXT NOT NULL,
+  person TEXT NOT NULL,
+  place TEXT NOT NULL DEFAULT '',
+  at TEXT NOT NULL
+);
 "#];
 
 /// Inbox item kinds: a decision, a post to approve, a merge go, a question across pull requests,

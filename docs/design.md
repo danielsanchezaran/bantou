@@ -296,11 +296,13 @@ A thread is a tracked object like a PR.
 
 **Associating an existing thread.**
 
-- Automatic: when a PR enters the store, the monitor searches Slack for the PR's URL. Each match
-  becomes a proposed link (`fyi` item: confirm or reject).
-- Manual: paste a thread permalink on a PR or group, or tell the monitor in chat.
-- A thread can be linked to several PRs (one review-request thread often covers many), with a role
-  per link.
+- Automatic: a message that contains the link of a watched pull request ties its whole thread to
+  that pull request. The desk does this itself when the message is recorded.
+- Manual: the monitor calls `link_thread` when the user says which thread belongs to which pull
+  request or group, or when a new message in an unlinked thread is clearly about one.
+- A thread can be linked to several pull requests and groups (one review-request thread often
+  covers many). Its messages then show as events on each of them, also the ones stored before
+  the link was made.
 
 **Creating a thread.** When a post is needed and the reply policy finds no linked thread, the
 monitor creates an `approve_post` item of kind "new thread": channel (from the policy's default
@@ -324,12 +326,28 @@ GitHub, so a reply is read for content, not only counted.
   acting on it.
 - A decision that contradicts an earlier one is flagged with both shown side by side.
 
-**Reading Slack.** Two options, chosen in the config:
+**Reading Slack.** The desk holds no Slack token: the monitor reads through its own connector.
+Because every read costs tokens, the desk makes each one as small as it can:
 
-| Option | How | Cost |
-|---|---|---|
-| Through Claude's Slack connector (first version) | The monitor reads the tracked threads on a schedule and writes replies to the store | Tokens per round; works for anyone with the connector |
-| Slack app token (later, optional) | The poller reads threads directly | No tokens; needs a Slack admin to issue the token |
+1. `bantou wait` wakes the monitor only when a read is due: `active_minutes` (10) after the last
+   read while the channels had a message in the last two hours, `idle_minutes` (60) otherwise, and
+   only inside the schedule.
+2. `slack_due` returns the exact arguments of one search that covers every watched channel
+   (repeated `in:` filters mean "any of these") and asks only for messages after the newest one
+   already read.
+3. The monitor hands to `slack_record` only the result blocks worth keeping, unchanged: threads
+   already linked, messages with a pull request link, messages to the user, and messages about a
+   watched pull request or group. The rest it leaves out; `seen_until` still moves the watermark.
+4. The desk parses the blocks itself (message id, thread, person, text, link), so the model does
+   not re-type them as structured data, and a result it cannot read is refused instead of being
+   counted as "nothing new".
+
+A read that finds nothing new is one search and about 460 output tokens. A later option, if an
+administrator issues a Slack app token, is for the poller to read directly at no token cost.
+
+**People and pings.** A person seen in Slack is remembered with their Slack id; `people` adds the
+GitHub login. `record_ping` is called before a person is asked again about a pull request: it
+refuses inside `ping_cooldown_hours` (24) unless the user said to ping again.
 
 Posting always goes through the monitor's connector after an approved item, so posts stay under
 the user's name and the reply policy.

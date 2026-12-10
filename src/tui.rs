@@ -339,6 +339,17 @@ fn details(store: &Store, item: &PrItem) -> Result<Vec<Line<'static>>> {
         let text = last.map_or(String::new(), |message| message.text.lines().next().unwrap_or_default().to_string());
         lines.push(Line::from(vec![Span::styled(format!("⇄ {} ", task.kind), Style::new().fg(Color::Cyan)), Span::raw(text)]));
     }
+    for decision in store.decisions(Some(&item.pr.to_string()))?.into_iter().take(3) {
+        lines.push(Line::from(vec![
+            Span::styled("⚖ ", Style::new().fg(Color::Magenta)),
+            Span::raw(decision.text),
+            Span::styled(format!("  {}", decision.by), dim),
+        ]));
+    }
+    for (url, title, ..) in store.threads_of(&item.pr.to_string())? {
+        let label = if title.is_empty() { url } else { title };
+        lines.push(Line::from(vec![Span::styled("# ", Style::new().fg(Color::Blue)), Span::styled(label, dim)]));
+    }
     if !item.blockers.is_empty() {
         lines.push(Line::from(vec![Span::styled("not ready: ", dim), Span::styled(item.blockers.join(", "), Style::new().fg(Color::Yellow))]));
     }
@@ -598,6 +609,18 @@ mod tests {
     }
 
     #[test]
+    fn a_decision_and_a_slack_thread_show_with_their_pull_request() {
+        let store = sample_store();
+        store.add_decision("merge after the release", "lead", "", &["acme/widgets#1".to_string()], "t").unwrap();
+        store.link_thread("C1", "1893553200.000100", "", "release thread", &["acme/widgets#1".to_string()]).unwrap();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        app.on_key(&store, KeyCode::Down).unwrap();
+        let text = screen(&app);
+        assert!(text.contains("⚖ merge after the release  lead") && text.contains("# release thread"), "{text}");
+    }
+
+    #[test]
     fn a_typed_answer_is_stored_word_for_word() {
         let store = sample_store();
         let id = add_item(&store, "decide", "Which first?", &["group:chain"]);
@@ -613,7 +636,7 @@ mod tests {
     #[test]
     fn accepting_a_proposed_group_creates_it() {
         let mut store = sample_store();
-        crate::tools::call(&mut store, "monitor", "propose_group", &serde_json::json!({ "name": "pair", "prs": ["acme/widgets#5"], "reason": "r" })).unwrap();
+        crate::tools::call(&mut store, &crate::config::Slack::default(), "monitor","propose_group", &serde_json::json!({ "name": "pair", "prs": ["acme/widgets#5"], "reason": "r" })).unwrap();
         let mut app = App::new();
         app.refresh(&store).unwrap();
         app.on_key(&store, KeyCode::Char('i')).unwrap();

@@ -7,6 +7,7 @@ mod mcp;
 mod model;
 mod poller;
 mod sessions;
+mod slack;
 mod status;
 mod store;
 mod tools;
@@ -262,7 +263,7 @@ fn main() -> Result<()> {
                 store.follow(pr, &session)?;
             }
         }
-        Command::Mcp { session } => mcp::serve(&mut store, &session)?,
+        Command::Mcp { session } => mcp::serve(&mut store, &config.slack, &session)?,
         Command::Monitor { args } => {
             use std::os::unix::process::CommandExt;
             let exe = std::env::current_exe()?.to_string_lossy().to_string();
@@ -278,7 +279,7 @@ fn main() -> Result<()> {
             drop(store);
             up(detached, &args)?;
         }
-        Command::Wait { timeout } => cli::wait(&store, &cli::caller(&store, named)?, timeout)?,
+        Command::Wait { timeout } => cli::wait(&store, &config, &cli::caller(&store, named)?, timeout)?,
         Command::Task { command: TaskCommand::List { all } } => {
             let caller = cli::caller(&store, named)?;
             print!("{}", cli::task_list(&mut store, &caller, all)?);

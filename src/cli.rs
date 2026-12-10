@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
+use crate::config::Config;
 use crate::hook::Env;
 use crate::model::PrRef;
 use crate::poller::now;
@@ -42,12 +43,17 @@ pub fn caller(store: &Store, named: Option<&str>) -> Result<Caller> {
 }
 
 /// Blocks until something waits for the caller; `timeout` of zero waits without limit.
-pub fn wait(store: &Store, caller: &Caller, timeout: u64) -> Result<()> {
+pub fn wait(store: &Store, config: &Config, caller: &Caller, timeout: u64) -> Result<()> {
     let started = Instant::now();
     loop {
         if caller.address == MONITOR {
             if store.monitor_has_news()? {
                 println!("bantou: changes wait: call get_changes");
+                return Ok(());
+            }
+            // Slack is read by the monitor itself, so it is woken when a channel is due, inside the schedule only.
+            if config.schedule.is_open(chrono::Local::now()) && store.slack_due(chrono::Utc::now(), &config.slack, false)?.is_some() {
+                println!("bantou: Slack is due: call slack_due");
                 return Ok(());
             }
         } else {

@@ -45,6 +45,24 @@ impl Schedule {
     }
 }
 
+/// How often the monitor reads Slack, and how often it may ping a person.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Slack {
+    /// Minutes between reads of a channel that had a message in the last two hours.
+    pub active_minutes: i64,
+    /// Minutes between reads of a quiet channel; zero means only when the user asks.
+    pub idle_minutes: i64,
+    /// Hours before the same person may be pinged again about the same pull request.
+    pub ping_cooldown_hours: i64,
+}
+
+impl Default for Slack {
+    fn default() -> Self {
+        Self { active_minutes: 10, idle_minutes: 60, ping_cooldown_hours: 24 }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
@@ -52,6 +70,7 @@ pub struct Config {
     pub gh: String,
     pub discover: Vec<Discover>,
     pub schedule: Schedule,
+    pub slack: Slack,
 }
 
 impl Default for Config {
@@ -68,6 +87,7 @@ impl Default for Config {
                 },
             ],
             schedule: Schedule::default(),
+            slack: Slack::default(),
         }
     }
 }

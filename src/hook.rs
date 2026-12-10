@@ -49,16 +49,7 @@ const EDIT_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
 
 /// The first pull request link in `text`.
 pub fn pr_in(text: &str) -> Option<PrRef> {
-    const HOST: &str = "https://github.com/";
-    text.match_indices(HOST).find_map(|(start, _)| {
-        let mut parts = text[start + HOST.len()..].splitn(4, '/');
-        let (owner, name, pull, rest) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-        let number: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        if pull != "pull" || owner.is_empty() || name.is_empty() {
-            return None;
-        }
-        Some(PrRef { repo: format!("{owner}/{name}"), number: number.parse().ok()? })
-    })
+    crate::slack::prs_in(text).into_iter().next()
 }
 
 fn register(store: &Store, input: &Value, env: &Env, now: &str) -> Result<SessionRow> {

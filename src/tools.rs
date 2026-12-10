@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 use crate::model::PrRef;
 use crate::poller::now;
 use crate::status::{Light, Turn};
+use crate::config::Slack;
 use crate::sessions::{MsgRow, SessionRow, TaskRow, MONITOR, TASK_KINDS};
+use crate::slack::parse_results;
 use crate::store::{NewItem, Store};
 use crate::view::{Board, PrItem, Row, Tab};
 
@@ -141,6 +143,61 @@ pub fn tools() -> Vec<Tool> {
                 json!({ "pr": { "type": "string", "description": PR_FORMAT }, "session": { "type": "string" }, "follow_only": { "type": "boolean" } }),
                 &["pr", "session"],
             ),
+        },
+        Tool {
+            name: "slack_due",
+            description: "The one Slack search that reads every watched channel for what is new, with its exact arguments. Call it when `bantou wait` says Slack is due or the user asks about Slack. `watch` adds channels; `force` gives the search whatever the interval.",
+            schema: object(
+                json!({
+                    "watch": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "name": { "type": "string" } }, "required": ["id"] } },
+                    "force": { "type": "boolean" }
+                }),
+                &[],
+            ),
+        },
+        Tool {
+            name: "slack_record",
+            description: "Hand over the result blocks of the Slack search that are worth keeping, as they came; the desk reads the messages out of them and marks Slack as read up to `seen_until`. A thread that contains the link of a watched pull request is tied to it by the desk; the result lists new messages in threads tied to nothing.",
+            schema: object(
+                json!({ "results": { "type": "string", "description": "Whole result blocks, unchanged; empty when none is worth keeping" },
+                        "seen_until": { "type": "string", "description": "The largest Message_ts you read on this page" } }),
+                &["results", "seen_until"],
+            ),
+        },
+        Tool {
+            name: "link_thread",
+            description: "Tie a Slack thread to pull requests or groups: an existing thread, or one you just posted after the user approved it. Its messages then show on those pull requests.",
+            schema: object(
+                json!({
+                    "channel": { "type": "string" }, "thread_ts": { "type": "string" }, "url": { "type": "string" }, "title": { "type": "string" },
+                    "targets": { "type": "array", "items": { "type": "string" }, "description": "owner/name#number or group:<name>" }
+                }),
+                &["channel", "thread_ts", "targets"],
+            ),
+        },
+        Tool {
+            name: "record_decision",
+            description: "Keep a decision or a piece of information somebody gave, in Slack, on GitHub or in the chat, so it is not lost: `text` is their own words, `source` the link to where they said it.",
+            schema: object(
+                json!({ "text": { "type": "string" }, "by": { "type": "string" }, "source": { "type": "string" },
+                        "refs": { "type": "array", "items": { "type": "string" }, "description": "owner/name#number or group:<name>" } }),
+                &["text", "by", "refs"],
+            ),
+        },
+        Tool {
+            name: "record_ping",
+            description: "Call it before you ask a person again about a pull request: it records the ping, or refuses when that person was pinged too recently.",
+            schema: object(
+                json!({ "pr": { "type": "string", "description": PR_FORMAT }, "person": { "type": "string" },
+                        "place": { "type": "string", "description": "Where: a thread link or `github`" },
+                        "force": { "type": "boolean", "description": "Only when the user said to ping again" } }),
+                &["pr", "person"],
+            ),
+        },
+        Tool {
+            name: "people",
+            description: "Who is who: name, GitHub login and Slack id. With `name`, stores or completes one person first.",
+            schema: object(json!({ "name": { "type": "string" }, "github": { "type": "string" }, "slack": { "type": "string" } }), &[]),
         },
         Tool {
             name: "propose_group",
@@ -345,6 +402,10 @@ fn pr_details(store: &Store, pr: &PrRef, events: u64) -> Result<Value> {
         "open_items": store.items(Some("open"))?.into_iter().filter(|item| item.refs.contains(&reference)).collect::<Vec<_>>(),
         "recent_events": store.pr_events(id, events as usize)?.iter().map(event_json).collect::<Vec<_>>(),
         "owner_session": owner_json(store, pr)?,
+        "slack_threads": store.threads_of(&reference)?.into_iter()
+            .map(|(url, title, channel, thread_ts)| json!({ "url": url, "title": title, "channel": channel, "thread_ts": thread_ts })).collect::<Vec<_>>(),
+        "decisions": store.decisions(Some(&reference))?,
+        "pings": store.pings(&reference)?.into_iter().map(|(person, place, at)| json!({ "person": person, "place": place, "at": at })).collect::<Vec<_>>(),
         "open_tasks": store.tasks(Some(&reference), false)?.iter().map(|task| task_json(store, task, false)).collect::<Result<Vec<_>>>()?,
     });
     if let (Some(details), Some(extra)) = (details.as_object_mut(), extra.as_object()) {
@@ -404,12 +465,75 @@ pub fn apply_action(store: &Store, action: &str) -> Result<()> {
 }
 
 /// Runs the tool `name` with `args`; `session` names the caller in what it writes.
-pub fn call(store: &mut Store, session: &str, name: &str, args: &Value) -> Result<Value> {
-    dispatch(store, session, name, args).map(compact)
+pub fn call(store: &mut Store, slack: &Slack, session: &str, name: &str, args: &Value) -> Result<Value> {
+    dispatch(store, slack, session, name, args).map(compact)
 }
 
-fn dispatch(store: &mut Store, session: &str, name: &str, args: &Value) -> Result<Value> {
+/// How the monitor reads Slack: said with every `slack_due` result.
+const SLACK_HOW: &str = "Make one Slack search (public and private) with exactly the arguments in `search`. Then call \
+slack_record once per page with `seen_until` = the largest Message_ts of the page and `results` = only the result blocks \
+worth keeping, each whole and unchanged from `### Result` to `---`: those whose permalink has a thread_ts listed in \
+`linked_threads`, those with a pull request link, those that mention or answer the user, and those about a watched pull \
+request or group. Leave out everything else. The message whose Message_ts equals `latest` was recorded before. When the \
+search gives a cursor for a next page, search again with that cursor.";
+
+/// Characters of an unlinked message returned to the monitor.
+const UNLINKED_TEXT: usize = 160;
+
+fn dispatch(store: &mut Store, slack: &Slack, session: &str, name: &str, args: &Value) -> Result<Value> {
     match name {
+        "slack_due" => {
+            for channel in args.get("watch").and_then(Value::as_array).cloned().unwrap_or_default() {
+                store.watch_channel(text(&channel, "id")?, optional_text(&channel, "name"))?;
+            }
+            let force = args.get("force").and_then(Value::as_bool) == Some(true);
+            let Some(due) = store.slack_due(Utc::now(), slack, force)? else {
+                return Ok(json!({ "note": "Slack is not due, or no channel is watched" }));
+            };
+            // The same filter repeated means "any of these channels", so one search reads them all.
+            let filters = due.channels.iter().map(|channel| format!("in:<#{channel}>")).collect::<Vec<_>>().join(" ");
+            let search = json!({
+                "filters": filters, "after": due.after.to_string(), "sort": "timestamp", "sort_dir": "asc",
+                "response_format": "detailed", "include_context": false, "limit": 20, "natural_language_query": "",
+            });
+            Ok(json!({ "search": search, "latest": due.latest, "linked_threads": store.linked_threads()?, "how": SLACK_HOW }))
+        }
+        "slack_record" => {
+            let recorded = store.record_slack(&parse_results(optional_text(args, "results"))?, optional_text(args, "seen_until"), &now())?;
+            let unlinked: Vec<Value> = recorded
+                .unlinked
+                .iter()
+                .map(|message| {
+                    let brief: String = message.text.chars().take(UNLINKED_TEXT).collect();
+                    json!({ "channel": message.channel, "thread_ts": message.thread_ts, "user": message.user, "text": brief })
+                })
+                .collect();
+            Ok(json!({ "new": recorded.new, "not_linked": unlinked,
+                       "note": if unlinked.is_empty() { "" } else { "link_thread the ones about a watched pull request or group; ignore the rest" } }))
+        }
+        "link_thread" => {
+            store.link_thread(text(args, "channel")?, text(args, "thread_ts")?, optional_text(args, "url"), optional_text(args, "title"), &list(args, "targets"))?;
+            Ok(json!({ "linked": true }))
+        }
+        "record_decision" => {
+            let id = store.add_decision(text(args, "text")?, text(args, "by")?, optional_text(args, "source"), &list(args, "refs"), &now())?;
+            Ok(json!({ "id": id }))
+        }
+        "record_ping" => {
+            let force = args.get("force").and_then(Value::as_bool) == Some(true);
+            let pr = PrRef::parse(text(args, "pr")?)?.to_string();
+            store.record_ping(&pr, text(args, "person")?, optional_text(args, "place"), slack.ping_cooldown_hours, force, Utc::now())?;
+            Ok(json!({ "recorded": true }))
+        }
+        "people" => {
+            let name = optional_text(args, "name");
+            if !name.is_empty() {
+                store.set_person(name, optional_text(args, "github"), optional_text(args, "slack"))?;
+            }
+            let people: Vec<Value> =
+                store.people()?.into_iter().map(|(name, github, slack)| json!({ "name": name, "github": github, "slack": slack })).collect();
+            Ok(json!({ "people": people }))
+        }
         "get_overview" => overview(store),
         "get_focus" => match store.meta("focus")? {
             Some(focus) if focus.starts_with("group:") => {
@@ -592,19 +716,47 @@ mod tests {
     use crate::view::tests::sample_store;
 
     fn run(store: &mut Store, name: &str, args: Value) -> Value {
-        call(store, "monitor", name, &args).unwrap()
+        call(store, &Slack::default(), "monitor", name, &args).unwrap()
+    }
+
+    #[test]
+    fn slack_is_read_per_channel_and_what_was_said_stays_with_the_pull_request() {
+        let mut store = sample_store();
+        let due = run(&mut store, "slack_due", json!({ "watch": [{ "id": "C1", "name": "team" }, { "id": "C2" }] }));
+        assert_eq!(due["search"]["filters"], "in:<#C1> in:<#C2>");
+        assert_eq!((due["search"]["response_format"].as_str(), due["search"]["sort_dir"].as_str()), (Some("detailed"), Some("asc")));
+        let results = "### Result 1 of 2\nChannel: #team (ID: C1)\nFrom: Lead (ID: U9) \nMessage_ts: 4070908800.000100\n\
+Permalink: [link](https://slack.example/archives/C1/p4070908800000100)\nText: \n> https://github.com/acme/widgets/pull/1 merge it after the release\n\n---\n\n\
+### Result 2 of 2\nChannel: #team (ID: C1)\nFrom: Lead (ID: U9) \nMessage_ts: 4070908900.000100\n\
+Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n> anyone for lunch\n\n---\n";
+        let recorded = run(&mut store, "slack_record", json!({ "results": results }));
+        assert_eq!((recorded["new"].as_i64(), recorded["not_linked"][0]["text"].as_str()), (Some(2), Some("anyone for lunch")));
+        // A result the desk cannot read is refused, not counted as "nothing new".
+        assert!(call(&mut store, &Slack::default(), "monitor", "slack_record", &json!({ "results": "### Result 1 of 1\n1. #team - Lead: hi" })).is_err());
+        // Just read, so nothing is due; the user asking overrides the interval.
+        assert!(run(&mut store, "slack_due", json!({}))["search"].is_null());
+        assert_eq!(run(&mut store, "slack_due", json!({ "force": true }))["latest"], "4070908900.000100");
+        run(&mut store, "record_decision", json!({ "text": "merge it after the release", "by": "lead", "refs": ["acme/widgets#1"] }));
+        run(&mut store, "record_ping", json!({ "pr": "acme/widgets#1", "person": "reviewer", "place": "github" }));
+        let refused = call(&mut store, &Slack::default(), "monitor", "record_ping", &json!({ "pr": "acme/widgets#1", "person": "reviewer" }));
+        assert!(refused.unwrap_err().to_string().contains("Do not ping again"));
+        let pr = run(&mut store, "get_pr", json!({ "pr": "acme/widgets#1" }));
+        assert_eq!(pr["decisions"][0]["text"], "merge it after the release");
+        assert_eq!(pr["slack_threads"][0]["thread_ts"], "4070908800.000100");
+        assert_eq!(pr["pings"][0]["person"], "reviewer");
+        assert_eq!(run(&mut store, "people", json!({ "name": "Lead", "slack": "U1" }))["people"][0]["slack"], "U1");
     }
 
     #[test]
     fn every_tool_listed_can_be_called() {
         let mut store = sample_store();
         for tool in tools() {
-            let result = call(&mut store, "monitor", tool.name, &json!({}));
+            let result = call(&mut store, &Slack::default(), "monitor",tool.name, &json!({}));
             if let Err(error) = result {
                 assert!(!error.to_string().contains("unknown tool"), "{} is listed but not handled", tool.name);
             }
         }
-        assert!(call(&mut store, "monitor", "nope", &json!({})).is_err());
+        assert!(call(&mut store, &Slack::default(), "monitor","nope", &json!({})).is_err());
     }
 
     #[test]
@@ -618,7 +770,7 @@ mod tests {
         // Two checks passed; the one still running is the only one named.
         assert_eq!(pr["checks_passed"], 2);
         assert_eq!(pr["checks_not_passed"], json!([{ "name": "lint", "result": "PENDING" }]));
-        assert!(call(&mut store, "monitor", "get_pr", &json!({ "pr": "acme/widgets#99" })).is_err());
+        assert!(call(&mut store, &Slack::default(), "monitor","get_pr", &json!({ "pr": "acme/widgets#99" })).is_err());
     }
 
     #[test]
@@ -635,7 +787,7 @@ mod tests {
         assert_eq!(changes["answered_items_not_closed"], json!([id]));
         assert!(run(&mut store, "get_changes", json!({}))["answers"].is_null());
         run(&mut store, "close_item", json!({ "id": id, "status": "done" }));
-        assert!(call(&mut store, "monitor", "close_item", &json!({ "id": id, "status": "done" })).is_err());
+        assert!(call(&mut store, &Slack::default(), "monitor","close_item", &json!({ "id": id, "status": "done" })).is_err());
     }
 
     #[test]
@@ -669,7 +821,7 @@ mod tests {
     fn fix_it_goes_to_the_owner_and_the_answer_comes_back_as_a_change() {
         let mut store = sample_store();
         // Nobody owns the pull request yet: the monitor is told to ask, not to act.
-        let refused = call(&mut store, "monitor", "send_task", &json!({ "pr": "acme/widgets#3", "kind": "fix", "text": "Fix the lint check." }));
+        let refused = call(&mut store, &Slack::default(), "monitor","send_task", &json!({ "pr": "acme/widgets#3", "kind": "fix", "text": "Fix the lint check." }));
         assert!(refused.unwrap_err().to_string().contains("no session owns acme/widgets#3"));
         store.register_session("dev-id", "developer", "/work/widgets", "", "t").unwrap();
         run(&mut store, "assign_pr", json!({ "pr": "acme/widgets#3", "session": "widgets-dev" }));
@@ -729,7 +881,7 @@ mod tests {
         let mut store = sample_store();
         run(&mut store, "add_note", json!({ "target": "group:chain", "text": "lands this week" }));
         assert_eq!(run(&mut store, "get_group", json!({ "name": "chain" }))["notes"][0]["text"], "lands this week");
-        assert!(call(&mut store, "monitor", "add_note", &json!({ "target": "group:none", "text": "x" })).is_err());
+        assert!(call(&mut store, &Slack::default(), "monitor","add_note", &json!({ "target": "group:none", "text": "x" })).is_err());
         assert_eq!(run(&mut store, "get_focus", json!({}))["focus"], "nothing selected");
         store.set_meta("focus", "acme/widgets#3").unwrap();
         assert_eq!(run(&mut store, "get_focus", json!({}))["pr"]["state"], "failing or blocked");
