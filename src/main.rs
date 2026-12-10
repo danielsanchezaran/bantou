@@ -141,6 +141,13 @@ enum Command {
     },
     /// Print what the monitor tried to change during dry runs
     Tried,
+    /// Call one of the monitor's desk tools from a shell; without a name, list them
+    Tool {
+        name: Option<String>,
+        /// The tool's arguments as JSON
+        #[arg(default_value = "{}")]
+        args: String,
+    },
     /// Print every pull request by group, with its state
     Status,
     /// Print recent events
@@ -340,6 +347,15 @@ fn main() -> Result<()> {
             }
         }
         Command::Hooks => println!("{}", serde_json::to_string_pretty(&setup::hook_settings(&std::env::current_exe()?.to_string_lossy(), false))?),
+        Command::Tool { name: None, .. } => {
+            for tool in tools::tools() {
+                println!("{}\n    {}\n    {}", tool.name, tool.description, tool.schema["properties"]);
+            }
+        }
+        Command::Tool { name: Some(name), args } => {
+            let args = serde_json::from_str(&args).context("the arguments are not valid JSON")?;
+            println!("{}", tools::call(&mut store, &config, named.unwrap_or(sessions::MONITOR), &name, &args)?);
+        }
         Command::Tried => {
             for (at, _, text) in store.notes(hook::DRY_RUN)? {
                 println!("{at}  {text}");
