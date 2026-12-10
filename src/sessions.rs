@@ -1,0 +1,444 @@
+//! Who does what: the Claude sessions the desk knows, the pull requests they own or follow, and
+//! the task threads between them.
+//!
+//! A task is a thread between two addresses. An address is a session id, `monitor` (whichever
+//! session is the monitor now) or `desk` (the tool itself, for automatic notices).
+
+use anyhow::{Context, Result};
+use rusqlite::{params, OptionalExtension, Row};
+
+use crate::model::PrRef;
+use crate::store::Store;
+
+/// The address of the monitor, whichever session holds the role.
+pub const MONITOR: &str = "monitor";
+/// The sender of automatic notices.
+pub const DESK: &str = "desk";
+
+/// What a task asks for.
+pub const TASK_KINDS: &[&str] = &["fix", "reply", "review", "question", "rebase", "notice", "other"];
+
+/// One Claude Code session.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SessionRow {
+    pub id: String,
+    /// A readable handle: the folder name and the first characters of the id.
+    pub name: String,
+    /// `monitor` or `developer`.
+    pub role: String,
+    pub cwd: String,
+    pub socket: String,
+    pub last_seen: String,
+    /// Empty while the session runs.
+    pub ended_at: String,
+}
+
+impl SessionRow {
+    /// Where messages for this session go.
+    pub fn address(&self) -> &str {
+        if self.role == MONITOR {
+            MONITOR
+        } else {
+            &self.id
+        }
+    }
+}
+
+/// One task thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRow {
+    pub id: i64,
+    pub kind: String,
+    /// `owner/name#number`, or empty for a task about no pull request.
+    pub pr: String,
+    pub from: String,
+    pub to: String,
+    /// `open`, `done` or `dropped`.
+    pub status: String,
+    pub created_at: String,
+}
+
+/// One message of a thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MsgRow {
+    pub task_id: i64,
+    pub from: String,
+    pub to: String,
+    pub text: String,
+    pub at: String,
+    pub read: bool,
+}
+
+/// What the board shows for the open tasks of a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskMark {
+    /// Sent, and the receiving session has not read it yet.
+    Sent,
+    /// Read by the session that has to act.
+    InWork,
+}
+
+const SESSION_COLUMNS: &str = "id, name, role, cwd, socket, last_seen, ended_at";
+
+fn session_from_row(row: &Row<'_>) -> rusqlite::Result<SessionRow> {
+    Ok(SessionRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        role: row.get(2)?,
+        cwd: row.get(3)?,
+        socket: row.get(4)?,
+        last_seen: row.get(5)?,
+        ended_at: row.get(6)?,
+    })
+}
+
+fn task_from_row(row: &Row<'_>) -> rusqlite::Result<TaskRow> {
+    Ok(TaskRow {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        pr: row.get(2)?,
+        from: row.get(3)?,
+        to: row.get(4)?,
+        status: row.get(5)?,
+        created_at: row.get(6)?,
+    })
+}
+
+const TASK_COLUMNS: &str = "id, kind, pr, from_session, to_session, status, created_at";
+
+impl Store {
+    /// Records that a session started or is still alive, and returns it.
+    pub fn register_session(&self, id: &str, role: &str, cwd: &str, socket: &str, now: &str) -> Result<SessionRow> {
+        anyhow::ensure!(!id.is_empty(), "a session needs an id");
+        let folder = std::path::Path::new(cwd).file_name().and_then(|name| name.to_str()).unwrap_or("session");
+        let name = format!("{folder}-{}", id.chars().take(4).collect::<String>());
+        self.conn.execute(
+            "INSERT INTO session (id, name, role, cwd, socket, started_at, last_seen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) \
+             ON CONFLICT (id) DO UPDATE SET role = ?3, cwd = ?4, last_seen = ?6, ended_at = '', \
+             socket = CASE WHEN ?5 = '' THEN socket ELSE ?5 END",
+            params![id, name, role, cwd, socket, now],
+        )?;
+        self.session(id)?.context("the session was just stored")
+    }
+
+    pub fn end_session(&self, id: &str, now: &str) -> Result<()> {
+        self.conn.execute("UPDATE session SET ended_at = ?2 WHERE id = ?1", params![id, now])?;
+        Ok(())
+    }
+
+    /// The session with this id, name or unique start of either.
+    pub fn session(&self, key: &str) -> Result<Option<SessionRow>> {
+        let exact = self
+            .conn
+            .query_row(&format!("SELECT {SESSION_COLUMNS} FROM session WHERE id = ?1 OR name = ?1"), params![key], session_from_row)
+            .optional()?;
+        if exact.is_some() || key.is_empty() {
+            return Ok(exact);
+        }
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM session WHERE substr(id, 1, length(?1)) = ?1 OR substr(name, 1, length(?1)) = ?1"
+        ))?;
+        let mut found = statement.query_map(params![key], session_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        anyhow::ensure!(found.len() <= 1, "`{key}` matches {} sessions; give more of the name", found.len());
+        Ok(found.pop())
+    }
+
+    /// The sessions that matter now, the running ones first, then the most recently seen: an ended
+    /// session is listed only while it owns a pull request or has unread messages.
+    pub fn sessions(&self) -> Result<Vec<SessionRow>> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM session s WHERE ended_at = '' \
+             OR EXISTS (SELECT 1 FROM pr_owner o WHERE o.session = s.id) \
+             OR EXISTS (SELECT 1 FROM task_msg m WHERE m.to_session = s.id AND m.read_at = '') \
+             ORDER BY ended_at != '', last_seen DESC"
+        ))?;
+        let rows = statement.query_map([], session_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// A readable name for an address.
+    pub fn address_name(&self, address: &str) -> Result<String> {
+        if address == MONITOR || address == DESK {
+            return Ok(address.to_string());
+        }
+        Ok(self.session(address)?.map_or_else(|| address.to_string(), |session| session.name))
+    }
+
+    /// Makes `session` the owner of a pull request; open threads with the previous owner move to it.
+    pub fn set_owner(&self, pr: &PrRef, session: &str) -> Result<()> {
+        let pr_id = self.require_pr_id(pr)?;
+        let previous = self.owner(pr)?;
+        self.conn.execute(
+            "INSERT INTO pr_owner (pr_id, session) VALUES (?1, ?2) ON CONFLICT (pr_id) DO UPDATE SET session = ?2",
+            params![pr_id, session],
+        )?;
+        if let Some(previous) = previous.filter(|previous| previous != session) {
+            let reference = pr.to_string();
+            self.conn.execute(
+                "UPDATE task_msg SET to_session = ?2 WHERE to_session = ?1 AND read_at = '' \
+                 AND task_id IN (SELECT id FROM task WHERE pr = ?3 AND status = 'open')",
+                params![previous, session, reference],
+            )?;
+            self.conn.execute(
+                "UPDATE task SET to_session = ?2 WHERE to_session = ?1 AND pr = ?3 AND status = 'open'",
+                params![previous, session, reference],
+            )?;
+            self.conn.execute(
+                "UPDATE task SET from_session = ?2 WHERE from_session = ?1 AND pr = ?3 AND status = 'open'",
+                params![previous, session, reference],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The id of the session that owns a pull request.
+    pub fn owner(&self, pr: &PrRef) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT o.session FROM pr_owner o JOIN pr p ON p.id = o.pr_id WHERE p.repo = ?1 AND p.number = ?2",
+                params![pr.repo, pr.number],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Pull requests a session owns, as `owner/name#number`.
+    pub fn owned_by(&self, session: &str) -> Result<Vec<String>> {
+        let mut statement = self.conn.prepare(
+            "SELECT p.repo, p.number FROM pr_owner o JOIN pr p ON p.id = o.pr_id WHERE o.session = ?1 ORDER BY p.repo, p.number",
+        )?;
+        let rows = statement
+            .query_map(params![session], |row| Ok(format!("{}#{}", row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Has `session` told when the pull request merges, closes or gets new commits.
+    pub fn follow(&self, pr: &PrRef, session: &str) -> Result<()> {
+        self.conn.execute("INSERT OR IGNORE INTO follow (pr_id, session) VALUES (?1, ?2)", params![self.require_pr_id(pr)?, session])?;
+        Ok(())
+    }
+
+    /// Starts a thread and returns its id.
+    pub fn add_task(&self, kind: &str, pr: &str, from: &str, to: &str, text: &str, now: &str) -> Result<i64> {
+        anyhow::ensure!(TASK_KINDS.contains(&kind), "unknown task kind `{kind}`; use one of {TASK_KINDS:?}");
+        anyhow::ensure!(!text.trim().is_empty(), "a task needs a text");
+        anyhow::ensure!(from != to, "a task goes to another session");
+        self.conn.execute(
+            "INSERT INTO task (kind, pr, from_session, to_session, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![kind, pr, from, to, now],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.conn.execute(
+            "INSERT INTO task_msg (task_id, from_session, to_session, text, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, from, to, text, now],
+        )?;
+        Ok(id)
+    }
+
+    pub fn task(&self, id: i64) -> Result<Option<TaskRow>> {
+        Ok(self.conn.query_row(&format!("SELECT {TASK_COLUMNS} FROM task WHERE id = ?1"), params![id], task_from_row).optional()?)
+    }
+
+    /// Adds a message to an open thread; it goes to the other side.
+    pub fn reply_task(&self, id: i64, from: &str, text: &str, now: &str) -> Result<()> {
+        let task = self.task(id)?.with_context(|| format!("there is no task {id}"))?;
+        anyhow::ensure!(task.status == "open", "task {id} is closed; start a new one");
+        anyhow::ensure!(from == task.from || from == task.to, "task {id} is between other sessions");
+        let to = if from == task.from { &task.to } else { &task.from };
+        self.conn.execute(
+            "INSERT INTO task_msg (task_id, from_session, to_session, text, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, from, to, text, now],
+        )?;
+        Ok(())
+    }
+
+    /// Closes a thread as `done` or `dropped`.
+    pub fn close_task(&self, id: i64, status: &str, now: &str) -> Result<()> {
+        anyhow::ensure!(matches!(status, "done" | "dropped"), "a task closes as `done` or `dropped`, not `{status}`");
+        let changed =
+            self.conn.execute("UPDATE task SET status = ?2, closed_at = ?3 WHERE id = ?1 AND status = 'open'", params![id, status, now])?;
+        anyhow::ensure!(changed == 1, "task {id} is already closed or does not exist");
+        Ok(())
+    }
+
+    /// Tasks, newest first: of one pull request when given, and the open ones unless `all`.
+    pub fn tasks(&self, pr: Option<&str>, all: bool) -> Result<Vec<TaskRow>> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {TASK_COLUMNS} FROM task WHERE (?1 IS NULL OR pr = ?1) AND (?2 OR status = 'open') ORDER BY id DESC"
+        ))?;
+        let rows = statement.query_map(params![pr, all], task_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Open tasks an address takes part in, oldest first.
+    pub fn tasks_of(&self, address: &str) -> Result<Vec<TaskRow>> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {TASK_COLUMNS} FROM task WHERE status = 'open' AND (to_session = ?1 OR from_session = ?1) ORDER BY id"
+        ))?;
+        let rows = statement.query_map(params![address], task_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The messages of a thread, oldest first.
+    pub fn messages(&self, task: i64) -> Result<Vec<MsgRow>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT task_id, from_session, to_session, text, at, read_at != '' FROM task_msg WHERE task_id = ?1 ORDER BY id")?;
+        let rows = statement.query_map(params![task], msg_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn unread_count(&self, address: &str) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM task_msg WHERE to_session = ?1 AND read_at = ''", params![address], |row| row.get(0))?)
+    }
+
+    /// The messages an address has not read, oldest first; they count as read from now on.
+    pub fn take_messages(&mut self, address: &str, now: &str) -> Result<Vec<MsgRow>> {
+        let tx = self.conn.transaction()?;
+        let rows = {
+            let mut statement = tx.prepare(
+                "SELECT task_id, from_session, to_session, text, at, 0 FROM task_msg WHERE to_session = ?1 AND read_at = '' ORDER BY id",
+            )?;
+            let rows = statement.query_map(params![address], msg_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        tx.execute("UPDATE task_msg SET read_at = ?2 WHERE to_session = ?1 AND read_at = ''", params![address, now])?;
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    /// The task mark of every pull request that has an open task sent by the monitor or the desk.
+    pub fn task_marks(&self) -> Result<std::collections::HashMap<String, TaskMark>> {
+        let mut statement = self.conn.prepare(
+            "SELECT t.pr, EXISTS (SELECT 1 FROM task_msg m WHERE m.task_id = t.id AND m.to_session = t.to_session AND m.read_at = '') \
+             FROM task t WHERE t.status = 'open' AND t.pr != '' AND t.kind != 'notice'",
+        )?;
+        let mut marks = std::collections::HashMap::new();
+        for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))? {
+            let (pr, unread) = row?;
+            let mark = if unread { TaskMark::Sent } else { TaskMark::InWork };
+            // An unread task is the one to show when a pull request has several.
+            marks.entry(pr).and_modify(|current| *current = if unread { TaskMark::Sent } else { *current }).or_insert(mark);
+        }
+        Ok(marks)
+    }
+
+    /// Tells the sessions whose work depends on `pr` what happened to it, and returns how many were told.
+    ///
+    /// They are the owners of the pull requests it has an edge to, and its followers. With
+    /// `built_on_only`, only the owners whose pull request is stacked on it or pins it are told: new
+    /// commits do not concern a pull request that merely merges later.
+    pub fn notify_dependents(&self, pr: &PrRef, what: &str, built_on_only: bool, now: &str) -> Result<usize> {
+        let pr_id = self.require_pr_id(pr)?;
+        let mut statement = self.conn.prepare(
+            "SELECT o.session, p.repo || '#' || p.number, e.kind FROM edge e \
+             JOIN pr_owner o ON o.pr_id = e.to_pr JOIN pr p ON p.id = e.to_pr \
+             WHERE e.from_pr = ?1 AND (?2 = 0 OR e.kind IN ('stacked_on', 'pins')) \
+             UNION SELECT session, '', 'follows' FROM follow WHERE pr_id = ?1",
+        )?;
+        let targets = statement
+            .query_map(params![pr_id, built_on_only], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let owner = self.owner(pr)?;
+        let mut told = 0;
+        for (session, dependent, kind) in targets {
+            // The owner of the pull request itself already knows what it did.
+            if owner.as_deref() == Some(session.as_str()) {
+                continue;
+            }
+            let text = if dependent.is_empty() {
+                format!("{pr} {what}. You follow it.")
+            } else {
+                format!("{pr} {what}. Your {dependent} depends on it ({kind}).")
+            };
+            self.add_task("notice", &dependent, DESK, &session, &text, now)?;
+            told += 1;
+        }
+        Ok(told)
+    }
+}
+
+fn msg_from_row(row: &Row<'_>) -> rusqlite::Result<MsgRow> {
+    Ok(MsgRow { task_id: row.get(0)?, from: row.get(1)?, to: row.get(2)?, text: row.get(3)?, at: row.get(4)?, read: row.get(5)? })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::tests::sample_store;
+
+    fn pr(text: &str) -> PrRef {
+        PrRef::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_session_is_found_by_id_name_or_their_start() {
+        let store = sample_store();
+        let session = store.register_session("abcd1234-ef", "developer", "/work/widgets", "uds:/x.sock", "t1").unwrap();
+        assert_eq!((session.name.as_str(), session.address()), ("widgets-abcd", "abcd1234-ef"));
+        assert_eq!(store.session("widgets").unwrap().unwrap().id, "abcd1234-ef");
+        assert_eq!(store.session("abcd").unwrap().unwrap().id, "abcd1234-ef");
+        assert!(store.session("zzz").unwrap().is_none());
+        store.register_session("abff0000", "monitor", "/work/widgets", "", "t2").unwrap();
+        assert!(store.session("ab").is_err(), "two sessions start with `ab`");
+        assert_eq!(store.session("abff").unwrap().unwrap().address(), MONITOR);
+        // Starting again keeps the socket and clears the end.
+        store.end_session("abcd1234-ef", "t3").unwrap();
+        let again = store.register_session("abcd1234-ef", "developer", "/work/widgets", "", "t4").unwrap();
+        assert_eq!((again.socket.as_str(), again.ended_at.as_str()), ("uds:/x.sock", ""));
+    }
+
+    #[test]
+    fn a_thread_goes_back_and_forth_until_it_is_closed() {
+        let mut store = sample_store();
+        let id = store.add_task("review", "acme/widgets#1", MONITOR, "dev", "Why is the cache keyed by path?", "t1").unwrap();
+        assert_eq!(store.task_marks().unwrap()["acme/widgets#1"], TaskMark::Sent);
+        assert_eq!(store.unread_count("dev").unwrap(), 1);
+        assert_eq!(store.take_messages("dev", "t2").unwrap()[0].text, "Why is the cache keyed by path?");
+        assert_eq!(store.task_marks().unwrap()["acme/widgets#1"], TaskMark::InWork);
+        store.reply_task(id, "dev", "Two repos share file names.", "t3").unwrap();
+        assert!(store.monitor_has_news().unwrap());
+        assert_eq!(store.take_messages(MONITOR, "t4").unwrap()[0].from, "dev");
+        store.reply_task(id, MONITOR, "Clear, thanks.", "t5").unwrap();
+        assert_eq!(store.messages(id).unwrap().len(), 3);
+        assert!(store.reply_task(id, "stranger", "hello", "t6").is_err());
+        store.close_task(id, "done", "t7").unwrap();
+        assert!(store.reply_task(id, "dev", "one more", "t8").is_err());
+        assert!(store.task_marks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_new_owner_inherits_the_open_threads() {
+        let mut store = sample_store();
+        store.set_owner(&pr("acme/widgets#1"), "old").unwrap();
+        let id = store.add_task("fix", "acme/widgets#1", MONITOR, "old", "Fix the lint check.", "t1").unwrap();
+        store.set_owner(&pr("acme/widgets#1"), "new").unwrap();
+        assert_eq!(store.owned_by("new").unwrap(), ["acme/widgets#1"]);
+        assert_eq!(store.take_messages("new", "t2").unwrap().len(), 1);
+        store.reply_task(id, "new", "Done in the next push.", "t3").unwrap();
+    }
+
+    #[test]
+    fn dependents_and_followers_are_told_once_each_and_the_owner_is_not() {
+        let mut store = sample_store();
+        // In the sample, widgets#1 must merge before widgets#2, and #2 before #3.
+        store.set_owner(&pr("acme/widgets#1"), "first").unwrap();
+        store.set_owner(&pr("acme/widgets#2"), "second").unwrap();
+        store.follow(&pr("acme/widgets#1"), "watcher").unwrap();
+        store.follow(&pr("acme/widgets#1"), "first").unwrap();
+        // New commits concern only what is built on them: #2 merely merges after #1.
+        assert_eq!(store.notify_dependents(&pr("acme/widgets#1"), "got new commits", true, "t0").unwrap(), 1);
+        assert_eq!(store.take_messages("watcher", "t0").unwrap().len(), 1);
+        assert_eq!(store.notify_dependents(&pr("acme/widgets#1"), "merged", false, "t1").unwrap(), 2);
+        let told = store.take_messages("second", "t2").unwrap();
+        assert_eq!(told[0].text, "acme/widgets#1 merged. Your acme/widgets#2 depends on it (merge_before).");
+        assert_eq!(store.take_messages("watcher", "t2").unwrap()[0].text, "acme/widgets#1 merged. You follow it.");
+        assert_eq!(store.unread_count("first").unwrap(), 0);
+        // A notice is not work the monitor waits on, so it leaves no mark on the board.
+        assert!(store.task_marks().unwrap().is_empty());
+    }
+}

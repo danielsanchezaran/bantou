@@ -1,16 +1,19 @@
+mod cli;
 mod config;
 mod diff;
 mod github;
+mod hook;
 mod mcp;
 mod model;
 mod poller;
+mod sessions;
 mod status;
 mod store;
 mod tools;
 mod tui;
 mod view;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use config::Config;
@@ -23,6 +26,9 @@ use store::{PrRow, Store};
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
+    /// Who runs the command, when it is not run by a Claude Code session: a session name or `monitor`
+    #[arg(long = "as", global = true)]
+    as_session: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -35,18 +41,39 @@ enum Command {
     },
     /// Search GitHub for pull requests to watch, as configured
     Discover,
-    /// Serve the desk's tools to a Claude Code session over standard input and output
+    /// Serve the desk's tools to the monitor session over standard input and output
     Mcp {
         /// How this session is named in what it writes
         #[arg(long, default_value = "monitor")]
         session: String,
     },
-    /// Return when something waits for the monitor: an event by others or an answer of the user
+    /// Start Claude Code as the desk's monitor; further arguments go to `claude`
+    Monitor {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Return when something waits for the calling session: run it in the background
     Wait {
-        /// Give up after this many seconds
-        #[arg(long, default_value_t = 3600)]
+        /// Give up after this many seconds; zero waits without limit
+        #[arg(long, default_value_t = 0)]
         timeout: u64,
     },
+    /// Read and answer the tasks of the calling session
+    Task {
+        #[command(subcommand)]
+        command: TaskCommand,
+    },
+    /// Keep a short fact about a pull request (owner/name#number) or a group (group:<name>)
+    Note { target: String, text: String },
+    /// List the Claude sessions the desk knows
+    Sessions,
+    /// Handle a Claude Code hook event read from standard input
+    Hook {
+        /// session-start, session-end, stop, pre-tool-use or post-tool-use
+        event: String,
+    },
+    /// Print the hook settings that connect Claude Code sessions to the desk
+    Hooks,
     /// Watch or forget pull requests
     Pr {
         #[command(subcommand)]
@@ -98,6 +125,47 @@ enum PrCommand {
         #[arg(required = true)]
         prs: Vec<PrRef>,
     },
+    /// Make the calling session the owner of pull requests: their tasks come to it
+    Own {
+        #[arg(required = true)]
+        prs: Vec<PrRef>,
+    },
+    /// Have the calling session told when these pull requests merge, close or get new commits
+    Follow {
+        #[arg(required = true)]
+        prs: Vec<PrRef>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TaskCommand {
+    /// Print the unread task messages and mark them read
+    List {
+        /// Print every open task with its whole thread
+        #[arg(long)]
+        all: bool,
+    },
+    /// Answer or ask back in a task thread
+    Reply {
+        id: i64,
+        #[arg(default_value = "")]
+        text: String,
+        /// Close the task as done
+        #[arg(long)]
+        done: bool,
+    },
+    /// Start a task: a question to the owner of a pull request, or to the monitor about your own
+    New {
+        text: String,
+        #[arg(long)]
+        pr: Option<PrRef>,
+        /// fix, reply, review, question, rebase or other
+        #[arg(long, default_value = "question")]
+        kind: String,
+        /// A session name, or `monitor`
+        #[arg(long)]
+        to: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -129,6 +197,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load()?;
     let mut store = Store::open(&config::store_path()?)?;
+    let named = cli.as_session.as_deref();
     match cli.command.unwrap_or(Command::Desk) {
         Command::Poll { once: true } => {
             let report = poller::poll_once(&mut store, &config)?;
@@ -168,18 +237,63 @@ fn main() -> Result<()> {
         Command::Edge { from, kind, to, detail } => {
             store.add_edge(store.require_pr_id(&from)?, store.require_pr_id(&to)?, &kind, &detail)?;
         }
-        Command::Mcp { session } => mcp::serve(&mut store, &session)?,
-        Command::Wait { timeout } => {
-            let started = std::time::Instant::now();
-            while !store.monitor_has_news()? {
-                if started.elapsed().as_secs() >= timeout {
-                    println!("nothing new");
-                    return Ok(());
-                }
-                std::thread::sleep(std::time::Duration::from_secs(2));
+        Command::Pr { command: PrCommand::Own { prs } } => {
+            let caller = cli::caller(&store, named)?;
+            let session = caller.session.context("only a session can own a pull request")?;
+            for pr in &prs {
+                store.add_pr(pr, &poller::now())?;
+                store.set_owner(pr, &session)?;
             }
-            println!("changes are waiting: call get_changes");
         }
+        Command::Pr { command: PrCommand::Follow { prs } } => {
+            let caller = cli::caller(&store, named)?;
+            let session = caller.session.context("only a session can follow a pull request")?;
+            for pr in &prs {
+                store.add_pr(pr, &poller::now())?;
+                store.follow(pr, &session)?;
+            }
+        }
+        Command::Mcp { session } => mcp::serve(&mut store, &session)?,
+        Command::Monitor { args } => {
+            use std::os::unix::process::CommandExt;
+            let exe = std::env::current_exe()?.to_string_lossy().to_string();
+            let servers = serde_json::json!({ "mcpServers": { "bantou": { "command": exe, "args": ["mcp"] } } });
+            let error = std::process::Command::new("claude")
+                .env("BANTOU_ROLE", sessions::MONITOR)
+                .args(["--mcp-config", &servers.to_string(), "--settings", &hook_settings(&exe).to_string()])
+                .args(args)
+                .exec();
+            return Err(error).context("could not start `claude`");
+        }
+        Command::Wait { timeout } => cli::wait(&store, &cli::caller(&store, named)?, timeout)?,
+        Command::Task { command: TaskCommand::List { all } } => {
+            let caller = cli::caller(&store, named)?;
+            print!("{}", cli::task_list(&mut store, &caller, all)?);
+        }
+        Command::Task { command: TaskCommand::Reply { id, text, done } } => {
+            cli::task_reply(&store, &cli::caller(&store, named)?, id, &text, done)?;
+        }
+        Command::Task { command: TaskCommand::New { text, pr, kind, to } } => {
+            let id = cli::task_new(&store, &cli::caller(&store, named)?, pr.as_ref(), &kind, to.as_deref(), &text)?;
+            println!("task {id}");
+        }
+        Command::Note { target, text } => {
+            let by = cli::caller(&store, named)?.name;
+            if let Some(group) = target.strip_prefix("group:") {
+                store.group_by_name(group)?.with_context(|| format!("there is no group `{group}`"))?;
+            } else {
+                store.require_pr_id(&PrRef::parse(&target)?)?;
+            }
+            store.add_note(&target, &text, &by, &poller::now())?;
+        }
+        Command::Sessions => print!("{}", cli::sessions(&store)?),
+        Command::Hook { event } => {
+            let input: serde_json::Value = serde_json::from_reader(std::io::stdin().lock()).context("the hook input is not JSON")?;
+            if let Some(output) = hook::handle(&store, &event, &input, &hook::Env::read(), &poller::now())? {
+                println!("{output}");
+            }
+        }
+        Command::Hooks => println!("{}", serde_json::to_string_pretty(&hook_settings(&std::env::current_exe()?.to_string_lossy()))?),
         Command::Desk => tui::run(&store)?,
         Command::Status => print_status(&store)?,
         Command::Events { unseen, limit } => {
@@ -190,6 +304,18 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Claude Code settings whose hooks call this program.
+fn hook_settings(exe: &str) -> serde_json::Value {
+    let run = |event: &str| serde_json::json!([{ "type": "command", "command": format!("{exe} hook {event}") }]);
+    serde_json::json!({ "hooks": {
+        "SessionStart": [{ "hooks": run("session-start") }],
+        "SessionEnd": [{ "hooks": run("session-end") }],
+        "Stop": [{ "hooks": run("stop") }],
+        "PreToolUse": [{ "matcher": "Edit|Write|NotebookEdit", "hooks": run("pre-tool-use") }],
+        "PostToolUse": [{ "matcher": "Bash", "hooks": run("post-tool-use") }],
+    } })
 }
 
 /// The symbol and ANSI colour of a light, for plain terminal output.

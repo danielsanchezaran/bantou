@@ -196,31 +196,46 @@ Rules:
 
 Goal: no session ids copied by hand.
 
-**Registration.** The desk ships a small Claude Code plugin (MCP server entry, a skill, hooks).
-In a repository where the plugin is enabled, a `SessionStart` hook registers the session in the
-store: session id, transcript path, working directory, current git branch. The hook receives the
-session id from Claude Code, so the registry always holds the current id, also after a resume.
-A session can name itself and state its topic with the MCP tool `register_session`.
+**Registration.** Claude Code hooks call `bantou hook <event>` (`bantou hooks` prints the
+settings). The `SessionStart` hook registers the session: its id, folder and messaging socket. A
+resumed session keeps its id, so it is the same session to the desk. Each session gets a readable
+name, the folder name and the first characters of the id (`widgets-14f2`); that name, or its start,
+is all the monitor or the user ever types.
 
-**Ownership, inferred first.**
+**Two ways in, by role.** The monitor uses the tool server. A developer session uses hooks and a
+few shell commands (`bantou task list`, `bantou task reply`, `bantou note`, `bantou wait`), which
+print short plain text. Claude Code puts the session id in the environment of a session's shell, so
+these commands know who calls them. A developer session therefore carries no tool descriptions in
+its context, and a session with nothing waiting gets no text from the hooks at all.
 
-1. By branch: a session whose working directory is on a PR's head branch owns that PR.
-2. By creation: a hook on `gh pr create` records the new PR for the session that ran it.
-3. By assignment: the user or the monitor assigns a PR to a session on the board.
+**Ownership.**
 
-The board shows the owner beside each PR, and "no owner" or "owner not seen for 2 days" in red.
-A restarted session registers again and takes back its PRs by branch.
+1. By creation: the hook after `gh pr create` records the new pull request for the session that
+   ran it, starts watching it, and tells the session in one message how tasks will reach it.
+2. By claim: a session runs `bantou pr own <pr>`.
+3. By assignment: the monitor calls `assign_pr` when the user says which session works on it.
 
-**Tasks.** The monitor sends work with `send_task(pr, text)`; it does not need to know which
-session owns the PR. The task is stored with a status. Delivery has two routes:
+When ownership moves, the open threads move with it. `bantou pr follow <pr>` (or `assign_pr` with
+`follow_only`) has a session told about a pull request it does not own.
 
-- The developer session runs the plugin's waiting command in the background (the same mechanism
-  the monitor uses); it returns when a task arrives.
-- If the session supports direct messages between local sessions, the desk also nudges it.
+**Tasks.** The monitor sends work with `send_task(pr, kind, text)`; it does not need to know which
+session owns the pull request. A task without an owner is refused with the instruction to ask the
+user. Delivery needs no polling by a model:
 
-The developer session acknowledges, works, and closes the task with a report; the report becomes a
-`pr_event` and, if it needs the user, an inbox item. Tasks that stay unacknowledged show on the
-board, so a dead session is noticed.
+- A session that is working is told when its turn ends: the `Stop` hook holds it once with
+  "N task messages wait".
+- A session that is idle is woken by `bantou wait`, which it keeps running in the background.
+- A session that starts or is resumed with messages waiting is told by the `SessionStart` hook.
+
+The board shows a yellow `⇢` while the receiving session has not read a task and a cyan `⇄` while
+it works on it. When the owner's session has ended, `send_task` says so and the monitor puts a
+`blocked` item into the inbox.
+
+**Notices to dependent sessions.** When the poller records that a pull request merged, closed,
+reopened or got new commits, the desk itself (no model) tells the sessions that depend on it: the
+owners of the pull requests it has an edge to, and its followers. New commits are told only to
+what is stacked on the pull request or pins it. The notice is a task of kind `notice` from `desk`;
+it needs no answer.
 
 **Questions and answers during a review.** A review often needs some back and forth: the reviewer
 does not understand a choice, or the author needs the reviewer to explain a point. Every task is

@@ -112,6 +112,46 @@ CREATE TABLE note (
   by TEXT NOT NULL DEFAULT '',
   at TEXT NOT NULL
 );
+"#, r#"
+CREATE TABLE session (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  role TEXT NOT NULL,
+  cwd TEXT NOT NULL DEFAULT '',
+  socket TEXT NOT NULL DEFAULT '',
+  started_at TEXT NOT NULL,
+  last_seen TEXT NOT NULL,
+  ended_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE pr_owner (
+  pr_id INTEGER PRIMARY KEY REFERENCES pr(id) ON DELETE CASCADE,
+  session TEXT NOT NULL
+);
+CREATE TABLE follow (
+  pr_id INTEGER NOT NULL REFERENCES pr(id) ON DELETE CASCADE,
+  session TEXT NOT NULL,
+  PRIMARY KEY (pr_id, session)
+);
+CREATE TABLE task (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,
+  pr TEXT NOT NULL DEFAULT '',
+  from_session TEXT NOT NULL,
+  to_session TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT NOT NULL,
+  closed_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE task_msg (
+  id INTEGER PRIMARY KEY,
+  task_id INTEGER NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+  from_session TEXT NOT NULL,
+  to_session TEXT NOT NULL,
+  text TEXT NOT NULL,
+  at TEXT NOT NULL,
+  read_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX task_msg_unread ON task_msg (to_session, read_at);
 "#];
 
 /// Inbox item kinds: a decision, a post to approve, a merge go, a question across pull requests,
@@ -280,7 +320,7 @@ pub struct EdgeRow {
 }
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 const PR_COLUMNS: &str = "id, repo, number, title, url, author, state, is_draft, review_decision, mergeable, \
@@ -714,11 +754,12 @@ impl Store {
         Ok(rows)
     }
 
-    /// Whether anything waits for the monitor: an event by others or an answer of the user.
+    /// Whether anything waits for the monitor: an event by others, an answer of the user or a message of a session.
     pub fn monitor_has_news(&self) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM pr_event WHERE seen_by_monitor = 0 AND own = 0) \
-             OR EXISTS (SELECT 1 FROM item WHERE status = 'answered' AND delivered = 0)",
+             OR EXISTS (SELECT 1 FROM item WHERE status = 'answered' AND delivered = 0) \
+             OR EXISTS (SELECT 1 FROM task_msg WHERE to_session = 'monitor' AND read_at = '')",
             [],
             |row| row.get(0),
         )?)

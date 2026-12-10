@@ -1,0 +1,184 @@
+//! The commands a developer session runs in its shell. They print short plain text: a session that
+//! only receives tasks needs no tool server, so no tool descriptions take room in its context.
+
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+
+use crate::hook::Env;
+use crate::model::PrRef;
+use crate::poller::now;
+use crate::sessions::{SessionRow, MONITOR};
+use crate::store::Store;
+
+/// Who runs the command: an address and a readable name.
+pub struct Caller {
+    pub address: String,
+    pub name: String,
+    /// The session id, when the caller is a session.
+    pub session: Option<String>,
+}
+
+impl Caller {
+    fn of(session: SessionRow) -> Self {
+        Self { address: session.address().to_string(), name: session.name.clone(), session: Some(session.id) }
+    }
+}
+
+/// The caller named by `--as`, or the Claude Code session whose shell runs the command.
+pub fn caller(store: &Store, named: Option<&str>) -> Result<Caller> {
+    if let Some(name) = named {
+        if name == MONITOR {
+            return Ok(Caller { address: MONITOR.to_string(), name: MONITOR.to_string(), session: None });
+        }
+        return Ok(Caller::of(store.session(name)?.with_context(|| format!("there is no session `{name}`; see `bantou sessions`"))?));
+    }
+    let id = std::env::var("CLAUDE_CODE_SESSION_ID")
+        .context("this command runs inside a Claude Code session; outside of one, say who you are with `--as <session or monitor>`")?;
+    let env = Env::read();
+    let cwd = std::env::current_dir()?.to_string_lossy().to_string();
+    let role = if env.role == MONITOR { MONITOR } else { "developer" };
+    Ok(Caller::of(store.register_session(&id, role, &cwd, &env.socket, &now())?))
+}
+
+/// Blocks until something waits for the caller; `timeout` of zero waits without limit.
+pub fn wait(store: &Store, caller: &Caller, timeout: u64) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        if caller.address == MONITOR {
+            if store.monitor_has_news()? {
+                println!("bantou: changes wait: call get_changes");
+                return Ok(());
+            }
+        } else {
+            let unread = store.unread_count(&caller.address)?;
+            if unread > 0 {
+                println!("bantou: {unread} task message(s) wait: run `bantou task list`");
+                return Ok(());
+            }
+        }
+        if timeout > 0 && started.elapsed().as_secs() >= timeout {
+            println!("bantou: nothing new");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// Prints the caller's unread messages by task and marks them read; with `all`, every open task and its thread.
+pub fn task_list(store: &mut Store, caller: &Caller, all: bool) -> Result<String> {
+    let unread = store.take_messages(&caller.address, &now())?;
+    let mut out = String::new();
+    for task in store.tasks_of(&caller.address)? {
+        let messages = if all {
+            store.messages(task.id)?
+        } else {
+            unread.iter().filter(|message| message.task_id == task.id).cloned().collect()
+        };
+        if messages.is_empty() {
+            continue;
+        }
+        let about = if task.pr.is_empty() { String::new() } else { format!(" {}", task.pr) };
+        out.push_str(&format!("#{} {}{}\n", task.id, task.kind, about));
+        for message in messages {
+            out.push_str(&format!("  {}: {}\n", store.address_name(&message.from)?, message.text));
+        }
+    }
+    // A notice needs no answer; everything else is a thread.
+    if out.is_empty() {
+        return Ok("no task messages\n".to_string());
+    }
+    out.push_str("answer or ask back: bantou task reply <id> \"<text>\"   finished: add --done\n");
+    Ok(out)
+}
+
+/// Adds the caller's message to a thread; `done` closes it.
+pub fn task_reply(store: &Store, caller: &Caller, id: i64, text: &str, done: bool) -> Result<()> {
+    let task = store.task(id)?.with_context(|| format!("there is no task {id}"))?;
+    // A notice comes from the desk itself: there is nobody to answer, it can only be closed.
+    if task.from != crate::sessions::DESK && !text.trim().is_empty() {
+        store.reply_task(id, &caller.address, text, &now())?;
+    }
+    if done {
+        store.close_task(id, "done", &now())?;
+    }
+    Ok(())
+}
+
+/// Starts a thread from the caller: to the named session, else to the monitor when the caller owns
+/// the pull request, else to the pull request's owner.
+pub fn task_new(store: &Store, caller: &Caller, pr: Option<&PrRef>, kind: &str, to: Option<&str>, text: &str) -> Result<i64> {
+    let owner = match pr {
+        Some(pr) => store.owner(pr)?,
+        None => None,
+    };
+    let target = match to {
+        Some(MONITOR) => MONITOR.to_string(),
+        Some(name) => store.session(name)?.with_context(|| format!("there is no session `{name}`"))?.address().to_string(),
+        None => match owner {
+            Some(owner) if Some(&owner) != caller.session.as_ref() => owner,
+            _ => MONITOR.to_string(),
+        },
+    };
+    if target == caller.address {
+        bail!("this would send the task to yourself; name the receiver with --to");
+    }
+    store.add_task(kind, &pr.map(ToString::to_string).unwrap_or_default(), &caller.address, &target, text, &now())
+}
+
+/// One line per session: name, state, what it owns and what waits for it.
+pub fn sessions(store: &Store) -> Result<String> {
+    let mut out = String::new();
+    for session in store.sessions()? {
+        let state = if session.ended_at.is_empty() { "running" } else { "ended" };
+        let owns = store.owned_by(&session.id)?.join(" ");
+        let unread = store.unread_count(session.address())?;
+        out.push_str(&format!("{:<28} {:<9} {:<7} unread {unread}  {owns}\n", session.name, session.role, state));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::tests::sample_store;
+
+    fn named(store: &Store, name: &str) -> Caller {
+        caller(store, Some(name)).unwrap()
+    }
+
+    #[test]
+    fn a_reviewer_asks_the_author_and_reads_the_answer() {
+        let mut store = sample_store();
+        let pr = PrRef::parse("acme/widgets#1").unwrap();
+        store.register_session("author-id", "developer", "/work/widgets", "", "t").unwrap();
+        store.register_session("reviewer-id", "developer", "/work/review", "", "t").unwrap();
+        store.set_owner(&pr, "author-id").unwrap();
+        let (author, reviewer) = (named(&store, "widgets-auth"), named(&store, "review-revi"));
+        // A question about a pull request goes to its owner; the owner's own question goes to the monitor.
+        let id = task_new(&store, &reviewer, Some(&pr), "question", None, "Why is the cache keyed by path?").unwrap();
+        let listed = task_list(&mut store, &author, false).unwrap();
+        assert!(listed.contains(&format!("#{id} question acme/widgets#1")) && listed.contains("review-revi: Why is the cache"), "{listed}");
+        assert_eq!(task_list(&mut store, &author, false).unwrap(), "no task messages\n");
+        task_reply(&store, &author, id, "Two repos share file names.", false).unwrap();
+        assert!(task_list(&mut store, &reviewer, false).unwrap().contains("widgets-auth: Two repos share file names."));
+        task_reply(&store, &reviewer, id, "", true).unwrap();
+        assert_eq!(store.task(id).unwrap().unwrap().status, "done");
+        let to_monitor = task_new(&store, &author, Some(&pr), "question", None, "May I split this?").unwrap();
+        assert_eq!(store.task(to_monitor).unwrap().unwrap().to, MONITOR);
+        assert!(task_list(&mut store, &author, true).unwrap().contains("May I split this?"));
+    }
+
+    #[test]
+    fn a_notice_is_closed_without_an_answer() {
+        let mut store = sample_store();
+        store.register_session("dev-id", "developer", "/work/widgets", "", "t").unwrap();
+        let id = store.add_task("notice", "", crate::sessions::DESK, "dev-id", "acme/widgets#1 merged. You follow it.", "t").unwrap();
+        let dev = named(&store, "widgets-dev-");
+        assert!(task_list(&mut store, &dev, false).unwrap().contains("desk: acme/widgets#1 merged"));
+        task_reply(&store, &dev, id, "noted", true).unwrap();
+        assert_eq!(store.messages(id).unwrap().len(), 1);
+        assert_eq!(store.task(id).unwrap().unwrap().status, "done");
+        assert!(sessions(&store).unwrap().contains("widgets-dev-"));
+    }
+}

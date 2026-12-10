@@ -6,6 +6,7 @@ use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 
 use crate::model::PrRef;
+use crate::sessions::TaskMark;
 use crate::status::{self, Light, Waiting};
 use crate::store::{Activity, EdgeRow, PrRow, Store};
 
@@ -52,6 +53,8 @@ pub struct PrItem {
     pub news: i64,
     /// Open inbox items about this pull request.
     pub needs_you: usize,
+    /// Whether a task about it is with a session, and whether that session has read it.
+    pub task: Option<TaskMark>,
     pub waiting: Option<Waiting>,
     pub blockers: Vec<String>,
     /// Pull requests that must merge first and are still open.
@@ -106,6 +109,7 @@ impl Board {
         let activity = store.activity()?;
         let open: HashSet<&PrRef> = rows.iter().filter(|row| row.state != "MERGED").map(|row| &row.pr).collect();
         let no_activity = Activity::default();
+        let tasks = store.task_marks()?;
         let mut needs: HashMap<String, usize> = HashMap::new();
         for item in store.items(Some("open"))? {
             for reference in item.refs {
@@ -133,6 +137,7 @@ impl Board {
                     merge_mode: row.merge_mode.clone(),
                     news: unseen.get(&row.id).copied().unwrap_or(0),
                     needs_you: needs.get(&row.pr.to_string()).copied().unwrap_or(0),
+                    task: tasks.get(&row.pr.to_string()).copied(),
                     waiting: status::waiting(row, activity.get(&row.id).unwrap_or(&no_activity), &me, now),
                     blockers: match light {
                         Light::Merged | Light::Closed | Light::Unknown | Light::Ready => Vec::new(),

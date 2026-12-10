@@ -14,6 +14,7 @@ use ratatui::Frame;
 
 use crate::status::{Light, Turn, Waiting};
 use crate::poller::now;
+use crate::sessions::TaskMark;
 use crate::store::{ItemRow, Store, MERGE_MODES};
 use crate::tools::apply_action;
 use crate::view::{local_time, short, Board, PrItem, Row, Tab};
@@ -81,6 +82,12 @@ fn pr_line(item: &PrItem) -> Line<'static> {
     let mut spans = vec![Span::raw("  "), light_span(item.light), Span::raw(" "), mode_span(&item.merge_mode), Span::raw(" ")];
     spans.push(Span::styled(format!("{:<14}", short(&item.pr)), Style::new().add_modifier(Modifier::BOLD)));
     spans.push(needs_span(item.needs_you));
+    // A task with a session: yellow until that session has read it, cyan while it works on it.
+    match item.task {
+        Some(TaskMark::Sent) => spans.push(Span::styled(" ⇢", Style::new().fg(Color::Yellow))),
+        Some(TaskMark::InWork) => spans.push(Span::styled(" ⇄", Style::new().fg(Color::Cyan))),
+        None => {}
+    }
     spans.push(news_span(item.news));
     if let Some(waiting) = item.waiting.filter(|waiting| waiting.is_stale() && item.light != Light::Ready) {
         spans.push(waiting_span(waiting));
@@ -317,6 +324,21 @@ fn details(store: &Store, item: &PrItem) -> Result<Vec<Line<'static>>> {
         Line::from(Span::styled(item.url.clone(), dim)),
         Line::from(vec![Span::styled("by ", dim), Span::raw(item.author.clone()), Span::styled("   merge ", dim), Span::raw(item.merge_mode.clone())]),
     ];
+    if let Some(owner) = store.owner(&item.pr)? {
+        let session = store.session(&owner)?;
+        let ended = session.as_ref().is_some_and(|session| !session.ended_at.is_empty());
+        let name = session.map_or(owner, |session| session.name);
+        let mut spans = vec![Span::styled("session ", dim), Span::raw(name)];
+        if ended {
+            spans.push(Span::styled(" ended", Style::new().fg(Color::Red)));
+        }
+        lines.push(Line::from(spans));
+    }
+    for task in store.tasks(Some(&item.pr.to_string()), false)? {
+        let last = store.messages(task.id)?.pop();
+        let text = last.map_or(String::new(), |message| message.text.lines().next().unwrap_or_default().to_string());
+        lines.push(Line::from(vec![Span::styled(format!("⇄ {} ", task.kind), Style::new().fg(Color::Cyan)), Span::raw(text)]));
+    }
     if !item.blockers.is_empty() {
         lines.push(Line::from(vec![Span::styled("not ready: ", dim), Span::styled(item.blockers.join(", "), Style::new().fg(Color::Yellow))]));
     }
@@ -554,6 +576,25 @@ mod tests {
         let text = screen(&app);
         assert!(text.contains("Needs you (0)") && text.contains("✓ Merge widgets#1?  → go"), "{text}");
         assert!(!text.contains("◆1"));
+    }
+
+    #[test]
+    fn a_task_with_a_session_shows_whether_it_was_read() {
+        let mut store = sample_store();
+        let pr = crate::model::PrRef::parse("acme/widgets#3").unwrap();
+        store.register_session("dev-id", "developer", "/work/widgets", "", "t").unwrap();
+        store.set_owner(&pr, "dev-id").unwrap();
+        store.add_task("fix", "acme/widgets#3", crate::sessions::MONITOR, "dev-id", "Fix the failing check.", "t").unwrap();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        assert!(screen(&app).contains("widgets#3      ⇢"), "{}", screen(&app));
+        store.take_messages("dev-id", "t").unwrap();
+        for _ in 0..3 {
+            app.on_key(&store, KeyCode::Down).unwrap();
+        }
+        let text = screen(&app);
+        assert!(text.contains("widgets#3      ⇄"), "{text}");
+        assert!(text.contains("session widgets-dev-") && text.contains("⇄ fix Fix the failing check."), "{text}");
     }
 
     #[test]

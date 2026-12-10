@@ -37,8 +37,23 @@ pub fn apply(store: &mut Store, snapshots: &[PrSnapshot], me: &str, now: &str) -
         };
         let first_poll = old.as_ref().map_or(true, |row| row.polled_at.is_empty());
         let outcome = diff(old.as_ref(), &old_checks, snapshot, me, now);
-        new_events +=
+        let recorded =
             store.record_poll(snapshot, &outcome.mergeable, outcome.mergeable_pending.as_deref(), &outcome.events, first_poll, now)?;
+        new_events += recorded;
+        // The first poll only records the state; a repeated poll records nothing new.
+        if first_poll || recorded == 0 {
+            continue;
+        }
+        for event in &outcome.events {
+            let (what, built_on_only) = match event.kind.as_str() {
+                "merged" => ("merged", false),
+                "closed" => ("was closed without merging", false),
+                "reopened" => ("was reopened", false),
+                "new_head" => ("got new commits", true),
+                _ => continue,
+            };
+            store.notify_dependents(&snapshot.pr, what, built_on_only, now)?;
+        }
     }
     Ok(new_events)
 }

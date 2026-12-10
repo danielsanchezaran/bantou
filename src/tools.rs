@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use crate::model::PrRef;
 use crate::poller::now;
 use crate::status::{Light, Turn};
+use crate::sessions::{MsgRow, SessionRow, TaskRow, MONITOR, TASK_KINDS};
 use crate::store::{NewItem, Store};
 use crate::view::{Board, PrItem, Row, Tab};
 
@@ -98,6 +99,48 @@ pub fn tools() -> Vec<Tool> {
             name: "watch_pr",
             description: "Start watching a pull request, optionally in a group.",
             schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT }, "group": { "type": "string" } }), &["pr"]),
+        },
+        Tool {
+            name: "send_task",
+            description: "Send work or a question to the session that owns a pull request. This is how 'fix it', 'reply to that', 'rebase' and review questions leave your hands: you never do them yourself. The task is a thread: the session can answer or ask back, and its messages arrive in get_changes.",
+            schema: object(
+                json!({
+                    "pr": { "type": "string", "description": PR_FORMAT },
+                    "kind": { "type": "string", "enum": TASK_KINDS },
+                    "text": { "type": "string", "description": "What is needed, with the user's own words quoted when they gave an instruction" },
+                    "to": { "type": "string", "description": "A session name, when the task should not go to the owner of the pull request" }
+                }),
+                &["kind", "text"],
+            ),
+        },
+        Tool {
+            name: "reply_task",
+            description: "Add a message to a task thread, close it, or both. Close as `done` when the result is confirmed, `dropped` when it is no longer needed.",
+            schema: object(
+                json!({ "id": { "type": "integer" }, "text": { "type": "string" }, "close": { "type": "string", "enum": ["done", "dropped"] } }),
+                &["id"],
+            ),
+        },
+        Tool {
+            name: "list_tasks",
+            description: "Open tasks with their last message; with `id`, one task with its whole thread.",
+            schema: object(
+                json!({ "id": { "type": "integer" }, "pr": { "type": "string" }, "all": { "type": "boolean", "description": "Include closed tasks" } }),
+                &[],
+            ),
+        },
+        Tool {
+            name: "list_sessions",
+            description: "The Claude sessions the desk knows: name, folder, whether they run, the pull requests they own and their unread messages.",
+            schema: object(json!({}), &[]),
+        },
+        Tool {
+            name: "assign_pr",
+            description: "Make a session the owner of a pull request (its tasks go there), or with `follow_only` have the session told when that pull request merges, closes or gets new commits.",
+            schema: object(
+                json!({ "pr": { "type": "string", "description": PR_FORMAT }, "session": { "type": "string" }, "follow_only": { "type": "boolean" } }),
+                &["pr", "session"],
+            ),
         },
         Tool {
             name: "propose_group",
@@ -205,6 +248,50 @@ const DEFAULT_EVENTS: u64 = 10;
 /// Characters of an event's text kept in tool results; its link leads to the rest.
 const EVENT_TEXT: usize = 240;
 
+/// The session that owns a pull request, with whether it still runs.
+fn owner_json(store: &Store, pr: &PrRef) -> Result<Value> {
+    let Some(id) = store.owner(pr)? else { return Ok(Value::Null) };
+    Ok(match store.session(&id)? {
+        Some(session) => json!({ "name": session.name, "running": session.ended_at.is_empty(), "last_seen": session.last_seen }),
+        None => json!({ "name": id }),
+    })
+}
+
+/// A task with its last message, or with the whole thread.
+fn task_json(store: &Store, task: &TaskRow, thread: bool) -> Result<Value> {
+    let messages = store.messages(task.id)?;
+    let line = |message: &MsgRow| -> Result<Value> {
+        Ok(json!({ "from": store.address_name(&message.from)?, "text": message.text, "at": message.at, "read": message.read }))
+    };
+    let mut value = json!({
+        "id": task.id,
+        "kind": task.kind,
+        "pr": task.pr,
+        "from": store.address_name(&task.from)?,
+        "to": store.address_name(&task.to)?,
+        "status": task.status,
+        "messages": messages.len(),
+    });
+    if thread {
+        value["thread"] = Value::Array(messages.iter().map(line).collect::<Result<Vec<_>>>()?);
+    } else if let Some(last) = messages.last() {
+        value["last"] = line(last)?;
+    }
+    Ok(value)
+}
+
+/// Where a task of the monitor goes: the named session, or the owner of the pull request.
+fn task_target(store: &Store, pr: Option<&PrRef>, to: &str) -> Result<SessionRow> {
+    if !to.is_empty() {
+        return store.session(to)?.with_context(|| format!("there is no session `{to}`; see list_sessions"));
+    }
+    let pr = pr.context("give `pr` or `to`")?;
+    let owner = store.owner(pr)?.with_context(|| {
+        format!("no session owns {pr}. Ask the user which session works on it (list_sessions shows them), then assign_pr.")
+    })?;
+    store.session(&owner)?.with_context(|| format!("the owner of {pr} is not a known session"))
+}
+
 /// Drops what carries no information: nulls, empty texts, empty lists and empty objects.
 fn compact(value: Value) -> Value {
     match value {
@@ -257,6 +344,8 @@ fn pr_details(store: &Store, pr: &PrRef, events: u64) -> Result<Value> {
         "notes": store.notes(&reference)?.into_iter().map(|(at, by, text)| json!({ "at": at, "by": by, "text": text })).collect::<Vec<_>>(),
         "open_items": store.items(Some("open"))?.into_iter().filter(|item| item.refs.contains(&reference)).collect::<Vec<_>>(),
         "recent_events": store.pr_events(id, events as usize)?.iter().map(event_json).collect::<Vec<_>>(),
+        "owner_session": owner_json(store, pr)?,
+        "open_tasks": store.tasks(Some(&reference), false)?.iter().map(|task| task_json(store, task, false)).collect::<Result<Vec<_>>>()?,
     });
     if let (Some(details), Some(extra)) = (details.as_object_mut(), extra.as_object()) {
         details.extend(extra.clone());
@@ -343,8 +432,14 @@ fn dispatch(store: &mut Store, session: &str, name: &str, args: &Value) -> Resul
             }
             let events = store.take_events()?;
             let answers = store.take_answers()?;
-            let batch = json!({ "events": events.iter().map(event_json).collect::<Vec<_>>(), "answers": answers });
-            if !events.is_empty() || !answers.is_empty() {
+            let messages = store.take_messages(MONITOR, &now())?;
+            let mut told = Vec::new();
+            for message in &messages {
+                let pr = store.task(message.task_id)?.map(|task| task.pr).unwrap_or_default();
+                told.push(json!({ "task": message.task_id, "pr": pr, "from": store.address_name(&message.from)?, "text": message.text }));
+            }
+            let batch = json!({ "events": events.iter().map(event_json).collect::<Vec<_>>(), "answers": answers, "task_messages": told });
+            if !events.is_empty() || !answers.is_empty() || !messages.is_empty() {
                 // Kept so that a session that stopped before acting can read the batch again.
                 store.set_meta("last_changes", &batch.to_string())?;
             }
@@ -393,6 +488,71 @@ fn dispatch(store: &mut Store, session: &str, name: &str, args: &Value) -> Resul
             }
             store.add_note(target, text(args, "text")?, session, &now())?;
             Ok(json!({ "saved": true }))
+        }
+        "send_task" => {
+            let pr = match optional_text(args, "pr") {
+                "" => None,
+                pr => Some(PrRef::parse(pr)?),
+            };
+            let target = task_target(store, pr.as_ref(), optional_text(args, "to"))?;
+            let reference = pr.map(|pr| pr.to_string()).unwrap_or_default();
+            let id = store.add_task(text(args, "kind")?, &reference, MONITOR, target.address(), text(args, "text")?, &now())?;
+            let note = if target.ended_at.is_empty() {
+                "delivered when the session ends its turn or its wait returns"
+            } else {
+                "this session has ended: ask the user to resume it, or assign the pull request to another session"
+            };
+            Ok(json!({ "id": id, "to": target.name, "note": note }))
+        }
+        "reply_task" => {
+            let id = args.get("id").and_then(Value::as_i64).context("`id` is required")?;
+            let reply = optional_text(args, "text");
+            if !reply.is_empty() {
+                store.reply_task(id, MONITOR, reply, &now())?;
+            }
+            let close = optional_text(args, "close");
+            if !close.is_empty() {
+                store.close_task(id, close, &now())?;
+            }
+            anyhow::ensure!(!reply.is_empty() || !close.is_empty(), "give `text`, `close` or both");
+            Ok(json!({ "id": id }))
+        }
+        "list_tasks" => {
+            if let Some(id) = args.get("id").and_then(Value::as_i64) {
+                let task = store.task(id)?.with_context(|| format!("there is no task {id}"))?;
+                return task_json(store, &task, true);
+            }
+            let pr = match optional_text(args, "pr") {
+                "" => None,
+                pr => Some(pr),
+            };
+            let all = args.get("all").and_then(Value::as_bool) == Some(true);
+            let tasks = store.tasks(pr, all)?;
+            Ok(json!({ "tasks": tasks.iter().take(30).map(|task| task_json(store, task, false)).collect::<Result<Vec<_>>>()?,
+                       "more": tasks.len().saturating_sub(30) }))
+        }
+        "list_sessions" => {
+            let mut listed = Vec::new();
+            for session in store.sessions()? {
+                listed.push(json!({
+                    "name": session.name, "role": session.role, "folder": session.cwd, "running": session.ended_at.is_empty(),
+                    "last_seen": session.last_seen, "owns": store.owned_by(&session.id)?,
+                    "unread": store.unread_count(session.address())?,
+                }));
+            }
+            Ok(json!({ "sessions": listed }))
+        }
+        "assign_pr" => {
+            let pr = PrRef::parse(text(args, "pr")?)?;
+            let name = text(args, "session")?;
+            let target = store.session(name)?.with_context(|| format!("there is no session `{name}`; see list_sessions"))?;
+            store.add_pr(&pr, &now())?;
+            if args.get("follow_only").and_then(Value::as_bool) == Some(true) {
+                store.follow(&pr, &target.id)?;
+                return Ok(json!({ "pr": pr.to_string(), "followed_by": target.name }));
+            }
+            store.set_owner(&pr, &target.id)?;
+            Ok(json!({ "pr": pr.to_string(), "owner": target.name }))
         }
         "watch_pr" => {
             let pr = PrRef::parse(text(args, "pr")?)?;
@@ -503,6 +663,48 @@ mod tests {
         // A session that stopped before acting reads the same batch again.
         assert!(run(&mut store, "get_changes", json!({}))["events"].is_null());
         assert_eq!(run(&mut store, "get_changes", json!({ "again": true }))["events"], changes["events"]);
+    }
+
+    #[test]
+    fn fix_it_goes_to_the_owner_and_the_answer_comes_back_as_a_change() {
+        let mut store = sample_store();
+        // Nobody owns the pull request yet: the monitor is told to ask, not to act.
+        let refused = call(&mut store, "monitor", "send_task", &json!({ "pr": "acme/widgets#3", "kind": "fix", "text": "Fix the lint check." }));
+        assert!(refused.unwrap_err().to_string().contains("no session owns acme/widgets#3"));
+        store.register_session("dev-id", "developer", "/work/widgets", "", "t").unwrap();
+        run(&mut store, "assign_pr", json!({ "pr": "acme/widgets#3", "session": "widgets-dev" }));
+        let sent = run(&mut store, "send_task", json!({ "pr": "acme/widgets#3", "kind": "fix", "text": "Fix the lint check." }));
+        assert_eq!(sent["to"], "widgets-dev-");
+        let id = sent["id"].as_i64().unwrap();
+        assert_eq!(run(&mut store, "get_pr", json!({ "pr": "acme/widgets#3" }))["open_tasks"][0]["last"]["read"], false);
+        // The developer asks back; the monitor reads it as a change and answers in the same thread.
+        store.take_messages("dev-id", "t").unwrap();
+        store.reply_task(id, "dev-id", "Which lint rule?", "t").unwrap();
+        let changes = run(&mut store, "get_changes", json!({}));
+        assert_eq!(changes["task_messages"][0], json!({ "task": id, "pr": "acme/widgets#3", "from": "widgets-dev-", "text": "Which lint rule?" }));
+        run(&mut store, "reply_task", json!({ "id": id, "text": "The unused import." }));
+        assert_eq!(run(&mut store, "list_tasks", json!({ "id": id }))["thread"].as_array().unwrap().len(), 3);
+        run(&mut store, "reply_task", json!({ "id": id, "close": "done" }));
+        assert!(run(&mut store, "list_tasks", json!({}))["tasks"].is_null());
+        assert_eq!(run(&mut store, "list_sessions", json!({}))["sessions"][0]["owns"], json!(["acme/widgets#3"]));
+    }
+
+    #[test]
+    fn a_merge_is_told_to_the_session_that_depends_on_it() {
+        let mut store = sample_store();
+        store.register_session("dev-id", "developer", "/work/widgets", "", "t").unwrap();
+        // In the sample, widgets#2 must merge after widgets#1.
+        run(&mut store, "assign_pr", json!({ "pr": "acme/widgets#2", "session": "dev-id" }));
+        let mut merged = crate::github::tests::snapshot("abc", "MERGEABLE", "SUCCESS");
+        merged.pr.number = 1;
+        merged.state = "MERGED".to_string();
+        crate::poller::apply(&mut store, &[merged.clone()], "dev", "2030-01-02T05:00:00Z").unwrap();
+        let told = store.take_messages("dev-id", "t").unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].text, "acme/widgets#1 merged. Your acme/widgets#2 depends on it (merge_before).");
+        // The same state polled again tells nobody a second time.
+        crate::poller::apply(&mut store, &[merged], "dev", "2030-01-02T05:05:00Z").unwrap();
+        assert_eq!(store.unread_count("dev-id").unwrap(), 0);
     }
 
     #[test]

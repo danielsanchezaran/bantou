@@ -14,13 +14,10 @@ use crate::tools;
 /// The protocol revision answered when the client names none.
 const PROTOCOL: &str = "2025-06-18";
 
-const INSTRUCTIONS: &str = "bantou is the user's desk for pull requests. You are their monitor: a middleman who shows \
-them clearly what needs them and carries their words to the sessions that own the work. \
-You never write code and never fix a pull request yourself. \
-Run `bantou wait` in the background; when it returns, call get_changes and act on what it lists. \
-Anything that needs the user goes into their inbox with add_item, never only into the chat. \
-When the user answers an open item in the chat, record their own words with answer_item. \
-When they say 'this' or 'it', call get_focus.";
+/// Short on purpose: the role is stated once by the session-start hook.
+const INSTRUCTIONS: &str = "bantou is the user's desk for pull requests; these tools read and write it. \
+You never write code and never fix a pull request yourself: work goes to the owning session with send_task. \
+When the user answers an open inbox item in the chat, record their own words with answer_item.";
 
 fn reply(id: &Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
