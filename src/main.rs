@@ -104,11 +104,17 @@ enum Command {
         /// The settings file to change, instead of Claude Code's user settings
         #[arg(long)]
         settings: Option<std::path::PathBuf>,
+        /// Add the hooks for Codex agents to Codex's hooks file instead (Codex asks to trust them in `/hooks`)
+        #[arg(long)]
+        codex: bool,
     },
     /// Remove the desk's hooks from Claude Code's settings
     Uninstall {
         #[arg(long)]
         settings: Option<std::path::PathBuf>,
+        /// Remove them from Codex's hooks file instead
+        #[arg(long)]
+        codex: bool,
     },
     /// Answer a few questions to write the config: schedule, merge rules, approvals, Slack
     Init,
@@ -377,14 +383,19 @@ fn main() -> Result<()> {
                 println!("{at}  {text}");
             }
         }
-        Command::Install { settings } => {
-            let path = settings.map_or_else(setup::settings_path, Ok)?;
+        Command::Install { settings, codex } => {
             let exe = std::env::current_exe()?.to_string_lossy().to_string();
-            setup::rewrite(&path, |before| setup::with_hooks(before, &exe))?;
+            let (default, hooks) = if codex {
+                (setup::codex_hooks_path as fn() -> Result<std::path::PathBuf>, setup::codex_hook_settings(&exe))
+            } else {
+                (setup::settings_path as fn() -> Result<std::path::PathBuf>, setup::hook_settings(&exe, false))
+            };
+            let path = settings.map_or_else(default, Ok)?;
+            setup::rewrite(&path, |before| setup::with_hooks(before, &hooks))?;
             println!("hooks added to {}; sessions started from now on are connected to the desk", path.display());
         }
-        Command::Uninstall { settings } => {
-            let path = settings.map_or_else(setup::settings_path, Ok)?;
+        Command::Uninstall { settings, codex } => {
+            let path = settings.map_or_else(if codex { setup::codex_hooks_path } else { setup::settings_path }, Ok)?;
             setup::rewrite(&path, |before| Ok(setup::without_hooks(before)))?;
             println!("hooks removed from {}", path.display());
         }

@@ -20,6 +20,8 @@ pub struct Env {
     pub socket: String,
     /// In a dry run the monitor changes nothing outside the desk: what it tries is recorded instead.
     pub dry_run: bool,
+    /// `codex` for an agent without Claude Code's session id; empty for Claude Code.
+    pub agent: String,
 }
 
 /// The note target under which a dry run records what the monitor tried to do.
@@ -31,6 +33,7 @@ impl Env {
             role: std::env::var("BANTOU_ROLE").unwrap_or_default(),
             socket: std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").unwrap_or_default(),
             dry_run: std::env::var_os("BANTOU_DRY_RUN").is_some(),
+            agent: std::env::var("BANTOU_AGENT").unwrap_or_default(),
         }
     }
 
@@ -107,6 +110,27 @@ fn waiting_line(store: &Store, session: &SessionRow) -> Result<Option<String>> {
     Ok((unread > 0).then(|| format!("bantou: {unread} task message(s) wait for you: run `bantou task list`.")))
 }
 
+/// Minutes after which a task the session has not answered is named to the monitor.
+const TASK_SILENT_MINUTES: i64 = 15;
+
+/// One line naming the tasks that got no answer, so a session that failed or stopped is noticed.
+fn silent_tasks(store: &Store, now: &str) -> Result<Option<String>> {
+    let Ok(now) = chrono::DateTime::parse_from_rfc3339(now) else { return Ok(None) };
+    let before = (now - chrono::Duration::minutes(TASK_SILENT_MINUTES)).to_utc().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let silent: Vec<String> = store
+        .unanswered_tasks(&before)?
+        .into_iter()
+        .map(|(id, name, pr, _, read)| format!("task {id} to {name} ({pr}, {})", if read { "read" } else { "not read" }))
+        .collect();
+    Ok((!silent.is_empty()).then(|| {
+        format!(
+            "bantou: no answer for {TASK_SILENT_MINUTES} minutes or more: {}. A session that is not running reads nothing; tell the user, \
+             or send the work to a running session.",
+            silent.join(", ")
+        )
+    }))
+}
+
 /// One line naming the marks made for a commit that is no longer the head.
 fn outdated_marks(store: &Store) -> Result<Option<String>> {
     let mut outdated = Vec::new();
@@ -127,7 +151,16 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             // Printed text becomes context, so a developer session with nothing waiting gets none.
             let waiting = waiting_line(store, &session)?;
             if session.role != MONITOR {
-                return Ok(waiting);
+                // An agent without Claude Code's session id names itself to the desk's commands.
+                let name = (!env.agent.is_empty()).then(|| {
+                    format!(
+                        "bantou: on the desk you are `{0}`. Run every bantou command with BANTOU_SESSION={0} in its environment. \
+                         Never post on GitHub or Slack yourself: replies go back with `bantou task reply`, and the monitor posts them.",
+                        session.name
+                    )
+                });
+                let lines: Vec<String> = name.into_iter().chain(waiting).collect();
+                return Ok((!lines.is_empty()).then(|| lines.join("\n")));
             }
             // After a compaction the chat's memory is a summary; the desk is what is true.
             let compacted = if input["source"].as_str() == Some("compact") {
@@ -163,6 +196,7 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             let mut reasons: Vec<String> = waiting_line(store, &session)?.into_iter().collect();
             if session.role == MONITOR {
                 reasons.extend(outdated_marks(store)?);
+                reasons.extend(silent_tasks(store, now)?);
             }
             Ok((!reasons.is_empty()).then(|| json!({ "decision": "block", "reason": reasons.join("\n") }).to_string()))
         }

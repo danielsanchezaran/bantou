@@ -321,6 +321,21 @@ impl Store {
     }
 
     /// The task mark of every pull request that has an open task sent by the monitor or the desk.
+    /// Open tasks whose last message is the monitor's and older than `before`: the session has not
+    /// answered, read or not. Each is `(task, session name, pull request, sent at, read)`.
+    pub fn unanswered_tasks(&self, before: &str) -> Result<Vec<(i64, String, String, String, bool)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT t.id, COALESCE(s.name, t.to_session), t.pr, m.at, m.read_at != '' FROM task t \
+             JOIN task_msg m ON m.id = (SELECT MAX(id) FROM task_msg WHERE task_id = t.id) \
+             LEFT JOIN session s ON s.id = t.to_session \
+             WHERE t.status = 'open' AND t.kind != 'notice' AND m.from_session = 'monitor' AND m.at < ?1 ORDER BY m.at",
+        )?;
+        let rows = statement
+            .query_map(params![before], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn task_marks(&self) -> Result<std::collections::HashMap<String, TaskMark>> {
         let mut statement = self.conn.prepare(
             "SELECT t.pr, EXISTS (SELECT 1 FROM task_msg m WHERE m.task_id = t.id AND m.to_session = t.to_session AND m.read_at = '') \

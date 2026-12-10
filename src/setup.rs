@@ -24,6 +24,25 @@ pub fn hook_settings(exe: &str, dry_run: bool) -> Value {
     } })
 }
 
+/// Codex hooks for a developer agent: the desk's lines at start, on each prompt, and a held stop while tasks wait.
+/// Codex reads the same hook format as Claude Code; `BANTOU_AGENT` tells the desk the session has no Claude Code id.
+pub fn codex_hook_settings(exe: &str) -> Value {
+    let run = |event: &str| json!([{ "type": "command", "command": format!("BANTOU_AGENT=codex {exe} hook {event}") }]);
+    json!({ "hooks": {
+        "SessionStart": [{ "matcher": "startup|resume|compact", "hooks": run("session-start") }],
+        "UserPromptSubmit": [{ "hooks": run("user-prompt-submit") }],
+        "Stop": [{ "hooks": run("stop") }],
+    } })
+}
+
+/// Codex's user hooks file.
+pub fn codex_hooks_path() -> Result<PathBuf> {
+    match std::env::var_os("CODEX_HOME") {
+        Some(dir) => Ok(PathBuf::from(dir).join("hooks.json")),
+        None => Ok(PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".codex").join("hooks.json")),
+    }
+}
+
 /// Claude Code's user settings file.
 pub fn settings_path() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
@@ -57,12 +76,12 @@ pub fn without_hooks(mut settings: Value) -> Value {
 }
 
 /// Adds the desk's hooks to `settings`, replacing an earlier set of them.
-pub fn with_hooks(settings: Value, exe: &str) -> Result<Value> {
+pub fn with_hooks(settings: Value, hooks: &Value) -> Result<Value> {
     let mut settings = without_hooks(settings);
     anyhow::ensure!(settings.is_object(), "the settings file does not hold a JSON object");
     let events = settings.as_object_mut().context("settings object")?.entry("hooks").or_insert_with(|| json!({}));
     let events = events.as_object_mut().context("`hooks` in the settings file is not an object")?;
-    for (event, entries) in hook_settings(exe, false)["hooks"].as_object().context("hook settings")? {
+    for (event, entries) in hooks["hooks"].as_object().context("hook settings")? {
         let list = events.entry(event.clone()).or_insert_with(|| json!([]));
         let list = list.as_array_mut().with_context(|| format!("`hooks.{event}` in the settings file is not a list"))?;
         list.extend(entries.as_array().cloned().unwrap_or_default());
@@ -178,23 +197,23 @@ mod tests {
             "model": "x",
             "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "notify-send done" }] }] }
         });
-        let installed = with_hooks(existing.clone(), "/opt/bantou").unwrap();
+        let installed = with_hooks(existing.clone(), &hook_settings("/opt/bantou", false)).unwrap();
         assert_eq!(installed["model"], "x");
         assert_eq!(installed["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(installed["hooks"]["PreToolUse"][0]["matcher"], "Edit|Write|NotebookEdit|mcp__.*slack_read_channel");
         // Installing again, also from another place, does not add a second set.
-        let again = with_hooks(installed.clone(), "/usr/bin/bantou").unwrap();
+        let again = with_hooks(installed.clone(), &hook_settings("/usr/bin/bantou", false)).unwrap();
         assert_eq!(again["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(again["hooks"]["Stop"][1]["hooks"][0]["command"], "/usr/bin/bantou hook stop");
         assert_eq!(without_hooks(again), existing);
-        assert!(with_hooks(json!([]), "/opt/bantou").is_err());
+        assert!(with_hooks(json!([]), &hook_settings("/opt/bantou", false)).is_err());
     }
 
     #[test]
     fn the_settings_file_is_backed_up_once_and_created_when_missing() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("settings.json");
-        rewrite(&path, |settings| with_hooks(settings, "/opt/bantou")).unwrap();
+        rewrite(&path, |settings| with_hooks(settings, &hook_settings("/opt/bantou", false))).unwrap();
         assert!(!path.with_extension("json.before-bantou").exists(), "there was nothing to back up");
         rewrite(&path, |settings| Ok(without_hooks(settings))).unwrap();
         let backup = std::fs::read_to_string(path.with_extension("json.before-bantou")).unwrap();
