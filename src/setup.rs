@@ -1,0 +1,218 @@
+//! Setting the desk up: the questions that write the config, and the hooks in Claude Code's settings.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+
+use crate::config::{Config, Schedule};
+
+/// Claude Code settings whose hooks call the program at `exe`.
+pub fn hook_settings(exe: &str) -> Value {
+    let run = |event: &str| json!([{ "type": "command", "command": format!("{exe} hook {event}") }]);
+    json!({ "hooks": {
+        "SessionStart": [{ "hooks": run("session-start") }],
+        "SessionEnd": [{ "hooks": run("session-end") }],
+        "Stop": [{ "hooks": run("stop") }],
+        "PreToolUse": [{ "matcher": "Edit|Write|NotebookEdit", "hooks": run("pre-tool-use") }],
+        "PostToolUse": [{ "matcher": "Bash", "hooks": run("post-tool-use") }],
+    } })
+}
+
+/// Claude Code's user settings file.
+pub fn settings_path() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+        return Ok(PathBuf::from(dir).join("settings.json"));
+    }
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".claude").join("settings.json"))
+}
+
+/// Whether a hook entry was put there by the desk.
+fn is_ours(entry: &Value) -> bool {
+    entry["hooks"].as_array().is_some_and(|hooks| {
+        hooks.iter().any(|hook| hook["command"].as_str().is_some_and(|command| command.contains("bantou") && command.contains(" hook ")))
+    })
+}
+
+/// Removes the desk's hooks from `settings`, leaving every other hook as it is.
+pub fn without_hooks(mut settings: Value) -> Value {
+    if let Some(events) = settings.get_mut("hooks").and_then(Value::as_object_mut) {
+        for entries in events.values_mut() {
+            if let Some(entries) = entries.as_array_mut() {
+                entries.retain(|entry| !is_ours(entry));
+            }
+        }
+        events.retain(|_, entries| entries.as_array().is_none_or(|entries| !entries.is_empty()));
+        if events.is_empty() {
+            settings.as_object_mut().map(|settings| settings.remove("hooks"));
+        }
+    }
+    settings
+}
+
+/// Adds the desk's hooks to `settings`, replacing an earlier set of them.
+pub fn with_hooks(settings: Value, exe: &str) -> Result<Value> {
+    let mut settings = without_hooks(settings);
+    anyhow::ensure!(settings.is_object(), "the settings file does not hold a JSON object");
+    let events = settings.as_object_mut().context("settings object")?.entry("hooks").or_insert_with(|| json!({}));
+    let events = events.as_object_mut().context("`hooks` in the settings file is not an object")?;
+    for (event, entries) in hook_settings(exe)["hooks"].as_object().context("hook settings")? {
+        let list = events.entry(event.clone()).or_insert_with(|| json!([]));
+        let list = list.as_array_mut().with_context(|| format!("`hooks.{event}` in the settings file is not a list"))?;
+        list.extend(entries.as_array().cloned().unwrap_or_default());
+    }
+    Ok(settings)
+}
+
+/// Rewrites the settings file at `path` with `change`, keeping a copy of the file as it was before the first change.
+pub fn rewrite(path: &Path, change: impl FnOnce(Value) -> Result<Value>) -> Result<()> {
+    let before = if path.exists() {
+        let text = std::fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))?;
+        let backup = path.with_extension("json.before-bantou");
+        if !backup.exists() {
+            std::fs::write(&backup, &text).with_context(|| format!("could not write {}", backup.display()))?;
+        }
+        serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", path.display()))?
+    } else {
+        json!({})
+    };
+    let after = change(before)?;
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(path, format!("{}\n", serde_json::to_string_pretty(&after)?)).with_context(|| format!("could not write {}", path.display()))
+}
+
+/// Asks one question and returns the answer, or `default` for an empty line.
+fn ask(input: &mut impl BufRead, output: &mut impl Write, question: &str, default: &str) -> Result<String> {
+    write!(output, "{question} [{default}]: ")?;
+    output.flush()?;
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    let answer = line.trim();
+    Ok(if answer.is_empty() { default.to_string() } else { answer.to_string() })
+}
+
+fn yes(answer: &str) -> bool {
+    matches!(answer.to_lowercase().as_str(), "y" | "yes")
+}
+
+/// `1-5` or `1,3,5` as ISO weekdays; `all` or an empty answer means every day.
+fn days(answer: &str) -> Result<Vec<u32>> {
+    if answer == "all" {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    for part in answer.split(',') {
+        let (first, last) = part.trim().split_once('-').unwrap_or((part.trim(), part.trim()));
+        let (first, last): (u32, u32) = (first.trim().parse().context("days are numbers, 1 = Monday")?, last.trim().parse().context("days are numbers, 1 = Monday")?);
+        anyhow::ensure!((1..=7).contains(&first) && (1..=7).contains(&last) && first <= last, "days go from 1 (Monday) to 7 (Sunday)");
+        found.extend(first..=last);
+    }
+    Ok(found)
+}
+
+/// `9-17` as a start and an end hour.
+fn hours(answer: &str) -> Result<(u32, u32)> {
+    let (start, end) = answer.split_once('-').context("give hours as start-end, for example 8-20")?;
+    let (start, end): (u32, u32) = (start.trim().parse().context("hours are numbers")?, end.trim().parse().context("hours are numbers")?);
+    anyhow::ensure!(start < end && end <= 24, "hours go from 0 to 24, start before end");
+    Ok((start, end))
+}
+
+fn days_text(days: &[u32]) -> String {
+    if days.is_empty() {
+        "all".to_string()
+    } else {
+        days.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+    }
+}
+
+fn ask_schedule(input: &mut impl BufRead, output: &mut impl Write, what: &str, current: &Schedule) -> Result<Schedule> {
+    let chosen_days = days(&ask(input, output, &format!("{what}: on which days? (1 = Monday, e.g. 1-5, or all)"), &days_text(&current.days))?)?;
+    let (start_hour, end_hour) =
+        hours(&ask(input, output, &format!("{what}: between which hours?"), &format!("{}-{}", current.start_hour, current.end_hour))?)?;
+    Ok(Schedule { days: chosen_days, start_hour, end_hour, interval_seconds: current.interval_seconds })
+}
+
+/// Asks the user for their rules, starting from `current`, and returns the config to write.
+pub fn interview(input: &mut impl BufRead, output: &mut impl Write, current: Config) -> Result<Config> {
+    let mut config = current;
+    writeln!(output, "bantou setup. Press Enter to keep the value in brackets.\n")?;
+    config.schedule = ask_schedule(input, output, "Watching pull requests", &config.schedule)?;
+    config.schedule.interval_seconds =
+        ask(input, output, "Seconds between two reads of GitHub", &config.schedule.interval_seconds.to_string())?.parse().context("a number of seconds")?;
+    config.merge.method = ask(input, output, "How pull requests are merged (merge, squash or rebase)", &config.merge.method)?;
+    anyhow::ensure!(matches!(config.merge.method.as_str(), "merge" | "squash" | "rebase"), "the merge method is merge, squash or rebase");
+    config.merge.lgtm_counts =
+        yes(&ask(input, output, "Does a comment like \"LGTM\" count as an approval when nothing was pushed after it? (y/n)", if config.merge.lgtm_counts { "y" } else { "n" })?);
+    config.merge.wait_minutes =
+        ask(input, output, "Minutes a pull request must stay ready before a merge", &config.merge.wait_minutes.to_string())?.parse().context("a number of minutes")?;
+    config.merge.window = ask_schedule(input, output, "Merging", &config.merge.window)?;
+    config.reply.approve_github =
+        yes(&ask(input, output, "Do you approve each reply on GitHub before it is posted? (y/n)", if config.reply.approve_github { "y" } else { "n" })?);
+    config.reply.approve_slack =
+        yes(&ask(input, output, "Do you approve each Slack post before it is sent? (y/n)", if config.reply.approve_slack { "y" } else { "n" })?);
+    config.slack.active_minutes =
+        ask(input, output, "Minutes between Slack reads while a channel is active", &config.slack.active_minutes.to_string())?.parse().context("a number of minutes")?;
+    config.slack.idle_minutes =
+        ask(input, output, "Minutes between Slack reads while it is quiet (0 = only when you ask)", &config.slack.idle_minutes.to_string())?.parse().context("a number of minutes")?;
+    config.slack.ping_cooldown_hours =
+        ask(input, output, "Hours before the same person may be pinged again about a pull request", &config.slack.ping_cooldown_hours.to_string())?.parse().context("a number of hours")?;
+    Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hooks_are_added_once_and_other_hooks_are_kept() {
+        let existing = json!({
+            "model": "x",
+            "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "notify-send done" }] }] }
+        });
+        let installed = with_hooks(existing.clone(), "/opt/bantou").unwrap();
+        assert_eq!(installed["model"], "x");
+        assert_eq!(installed["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(installed["hooks"]["PreToolUse"][0]["matcher"], "Edit|Write|NotebookEdit");
+        // Installing again, also from another place, does not add a second set.
+        let again = with_hooks(installed.clone(), "/usr/bin/bantou").unwrap();
+        assert_eq!(again["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(again["hooks"]["Stop"][1]["hooks"][0]["command"], "/usr/bin/bantou hook stop");
+        assert_eq!(without_hooks(again), existing);
+        assert!(with_hooks(json!([]), "/opt/bantou").is_err());
+    }
+
+    #[test]
+    fn the_settings_file_is_backed_up_once_and_created_when_missing() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        rewrite(&path, |settings| with_hooks(settings, "/opt/bantou")).unwrap();
+        assert!(!path.with_extension("json.before-bantou").exists(), "there was nothing to back up");
+        rewrite(&path, |settings| Ok(without_hooks(settings))).unwrap();
+        let backup = std::fs::read_to_string(path.with_extension("json.before-bantou")).unwrap();
+        assert!(backup.contains("/opt/bantou hook stop"));
+        assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn the_interview_keeps_defaults_and_takes_answers() {
+        let answers = "1-5\n8-20\n\nmerge\ny\n10\n1-5\n9-17\nn\n\n\n0\n\n";
+        let mut shown = Vec::new();
+        let config = interview(&mut answers.as_bytes(), &mut shown, Config::default()).unwrap();
+        assert_eq!((config.schedule.days.clone(), config.schedule.start_hour, config.schedule.end_hour), (vec![1, 2, 3, 4, 5], 8, 20));
+        assert_eq!(config.schedule.interval_seconds, 120);
+        assert_eq!((config.merge.method.as_str(), config.merge.lgtm_counts, config.merge.wait_minutes), ("merge", true, 10));
+        assert_eq!((config.merge.window.start_hour, config.merge.window.end_hour), (9, 17));
+        assert_eq!((config.reply.approve_github, config.reply.approve_slack), (false, true));
+        assert_eq!((config.slack.active_minutes, config.slack.idle_minutes, config.slack.ping_cooldown_hours), (10, 0, 24));
+        // What is written can be read back.
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+        assert!(String::from_utf8(shown).unwrap().contains("Seconds between two reads of GitHub [120]"));
+        assert!(interview(&mut "1-9\n".as_bytes(), &mut Vec::new(), Config::default()).is_err());
+    }
+}

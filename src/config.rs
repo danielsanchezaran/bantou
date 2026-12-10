@@ -4,10 +4,10 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, Local, Timelike};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// A GitHub search whose results are added to the store, optionally into a group.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Discover {
     pub query: String,
@@ -22,7 +22,7 @@ fn default_kind() -> String {
 }
 
 /// When the poller works. Empty `days` means every day.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Schedule {
     /// ISO weekdays, 1 = Monday.
@@ -46,7 +46,7 @@ impl Schedule {
 }
 
 /// How often the monitor reads Slack, and how often it may ping a person.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Slack {
     /// Minutes between reads of a channel that had a message in the last two hours.
@@ -64,7 +64,7 @@ impl Default for Slack {
 }
 
 /// When a pull request counts as ready to merge, and how a merge is made.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Merge {
     /// `merge`, `squash` or `rebase`: what the monitor passes to `gh pr merge`.
@@ -84,7 +84,7 @@ impl Default for Merge {
 }
 
 /// Where a review finds the rules of a repository.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Review {
     /// Files looked for at the base of the pull request, in this order.
@@ -103,7 +103,7 @@ impl Default for Review {
 }
 
 /// Which posts wait for the user's approval in the inbox.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Reply {
     pub approve_github: bool,
@@ -116,7 +116,7 @@ impl Default for Reply {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     /// The `gh` program to run.

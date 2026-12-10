@@ -19,7 +19,7 @@ left`.
 | R9 | A space for meta questions across PRs (merge order, cross-PR decisions) | M3 | done (M3): inbox items of kind `meta` and `decide`, attached to a group or to several pull requests |
 | R10 | Embedded Claude conversation; the real Claude Code, no other harness | M4, M7 | partly (M4): `bantou up` opens the desk and the unmodified `claude` side by side in tmux, with the poller in a second window; one window without tmux in M7 |
 | R11 | Get in context for one PR, or the whole picture | M3 | done (M3): `get_pr`, `get_group`, `get_overview`, and `get_focus` for the board's selection; checked with a real Claude Code session |
-| R12 | Accept merge, review, schedule and reply policies, or interview the user to create them | M6, M8 | partly (M6): `config.toml` holds the schedule, the merge rules (method, whether an LGTM comment counts, wait, window), the review rule files and which posts need approval; the interview that writes it is M8 |
+| R12 | Accept merge, review, schedule and reply policies, or interview the user to create them | M6, M8 | done (M8): `config.toml` holds the schedule, the merge rules (method, whether an LGTM comment counts, wait, window), the review rule files and which posts need approval; `bantou init` asks for them in the terminal and writes the file |
 | R13 | The tool is for one monitor Claude; code and large reviews go to developer sessions or subagents | M4 | done (M4): `send_task` to the owning session; the monitor's edit tools are denied by hook; review storage per head in M6 |
 | R14 | Slack threads are tracked; associate an existing thread or create a new one | M5 | done (M5): a thread with a watched pull request's link is tied to it by the desk, others with `link_thread`; a new thread is a post the user approves in the inbox, then linked; messages show on the pull request |
 | R15 | Monitor and developer sessions connect without copying ids; the monitor knows which session does what | M4 | done (M4): sessions register by hook, named by folder; owner shown per pull request; checked with real sessions, also across a resume |
@@ -33,13 +33,13 @@ left`.
 | R23 | Information and decisions made in Slack are captured | M5 | done (M5): `record_decision` keeps the words, the person and the link; shown with the pull request and returned by `get_pr` |
 | R24 | Markers for stale PRs or groups, and for points not fully addressed | M2, M6 | done (M6): whose turn and for how long, stale mark, stale count per group, Stale tab; review points stay marked `▲` until a fix is verified on the new commits |
 | R25 | Named `bantou`, written in Rust | M0 | done (M0) |
-| R26 | Covers what the current monitor sessions do (design section 17) | M1 to M8 | open |
+| R26 | Covers what the current monitor sessions do (design section 17) | M1 to M8 | partly: see "Not built yet" below |
 | R27 | Slack is read cheaply (one search per channel, helper, adaptive interval) | M5 | done (M5): one search for all channels after one watermark, only relevant messages handed over, the desk parses them, interval 10 min after a message and 60 min when quiet; measured about 460 output tokens for a read with nothing new |
-| R28 | One monitor for everything; topics separated visually | M2, M3 | partly (M3): one store, one board and one inbox for every group; one registered monitor per desk in M4 |
-| R29 | Milestones, a commit after each, checked against this list | all | open |
+| R28 | One monitor for everything; topics separated visually | M2, M3 | done (M4): one store, one board and one inbox for every group; whichever session holds the monitor role receives what is addressed to `monitor` |
+| R29 | Milestones, a commit after each, checked against this list | all | done for M0 to M6 and M8; M7 not started |
 | R30 | When a PR merges or changes, the sessions whose work depends on it are notified automatically, so they can adjust | M4 | done (M4): the poller itself tells owners of dependent pull requests and followers, without a model |
 | R31 | Reviews allow back and forth: reviewer and author (or the user) ask and answer questions before the review is final | M4 | done (M4): every task is a thread either side can add to; a reviewer's question goes to the pull request's owner |
-| R32 | The tool does not waste tokens: no model where code suffices, compact tool results, each change delivered once | all | partly (M3): poller, board and change queue use no model; tool results compact and capped |
+| R32 | The tool does not waste tokens: no model where code suffices, compact tool results, each change delivered once | all | done (M6): poller, board, merge questions, notices and task delivery use no model; tool results compact and capped; developer sessions carry no tool descriptions; Slack reads hand over only relevant messages |
 | R33 | No protocol library where a few lines do: the tool server is written in the crate | M3 | done (M3) |
 
 ## Milestones
@@ -55,3 +55,28 @@ left`.
 | M6 | Policies (TOML), ready-to-merge and merge modes, conditional go, review profiles and default ruleset, evidence, review points | unit tests of readiness; a real PR evaluated |
 | M7 | Embedded Claude Code pane inside the desk | manual run; render check |
 | M8 | Plugin packaging, install instructions, first-run interview | install on a clean config folder |
+
+M0 to M6 and M8 are built. For M8 the hooks are installed by `bantou install` into Claude Code's
+settings instead of a plugin package. M7 is not started: `bantou up` puts the desk and the
+unmodified `claude` side by side in tmux instead.
+
+## Not built yet
+
+From design section 17 and the requests above:
+
+- A single window without tmux (M7).
+- Events of the base branch: "the base moved", "a merged pull request touches files of an open one".
+- The branch rules of a repository (required approvals, required checks, up-to-date rule) read
+  from GitHub; today what counts as an approval is one setting for all repositories.
+- Per-repository overrides of the merge and review settings.
+- `get_diff` between two heads, and the per-file size of a pull request per head.
+- The evidence table (measurements backing a pull request, verified or only claimed).
+- Trial merges between open pull requests.
+- Checks on pinned commits (ancestry, still reachable).
+- A standing go with a condition in the user's words; today the condition is "when ready" (mode `auto`).
+- A filter on outgoing posts (names, paths, results that must not leave).
+- The end-of-day summary on the board.
+- Discovery of mentions of the user, and of pull requests in other organizations.
+- A registry of long-running background commands of the sessions.
+- Starting a developer or reviewer session from the desk.
+- Reading Slack with an app token in the poller (no tokens of the model).

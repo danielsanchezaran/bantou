@@ -9,6 +9,7 @@ mod model;
 mod poller;
 mod review;
 mod sessions;
+mod setup;
 mod slack;
 mod status;
 mod store;
@@ -86,6 +87,19 @@ enum Command {
     },
     /// Print the hook settings that connect Claude Code sessions to the desk
     Hooks,
+    /// Add those hooks to Claude Code's user settings, so every session is connected
+    Install {
+        /// The settings file to change, instead of Claude Code's user settings
+        #[arg(long)]
+        settings: Option<std::path::PathBuf>,
+    },
+    /// Remove the desk's hooks from Claude Code's settings
+    Uninstall {
+        #[arg(long)]
+        settings: Option<std::path::PathBuf>,
+    },
+    /// Answer a few questions to write the config: schedule, merge rules, approvals, Slack
+    Init,
     /// Watch or forget pull requests
     Pr {
         #[command(subcommand)]
@@ -272,7 +286,7 @@ fn main() -> Result<()> {
             let servers = serde_json::json!({ "mcpServers": { "bantou": { "command": exe, "args": ["mcp"] } } });
             let error = std::process::Command::new("claude")
                 .env("BANTOU_ROLE", sessions::MONITOR)
-                .args(["--mcp-config", &servers.to_string(), "--settings", &hook_settings(&exe).to_string()])
+                .args(["--mcp-config", &servers.to_string(), "--settings", &setup::hook_settings(&exe).to_string()])
                 .args(args)
                 .exec();
             return Err(error).context("could not start `claude`");
@@ -309,7 +323,25 @@ fn main() -> Result<()> {
                 println!("{output}");
             }
         }
-        Command::Hooks => println!("{}", serde_json::to_string_pretty(&hook_settings(&std::env::current_exe()?.to_string_lossy()))?),
+        Command::Hooks => println!("{}", serde_json::to_string_pretty(&setup::hook_settings(&std::env::current_exe()?.to_string_lossy()))?),
+        Command::Install { settings } => {
+            let path = settings.map_or_else(setup::settings_path, Ok)?;
+            let exe = std::env::current_exe()?.to_string_lossy().to_string();
+            setup::rewrite(&path, |before| setup::with_hooks(before, &exe))?;
+            println!("hooks added to {}; sessions started from now on are connected to the desk", path.display());
+        }
+        Command::Uninstall { settings } => {
+            let path = settings.map_or_else(setup::settings_path, Ok)?;
+            setup::rewrite(&path, |before| Ok(setup::without_hooks(before)))?;
+            println!("hooks removed from {}", path.display());
+        }
+        Command::Init => {
+            let path = config::config_dir()?.join("config.toml");
+            let chosen = setup::interview(&mut std::io::stdin().lock(), &mut std::io::stdout(), config)?;
+            std::fs::create_dir_all(config::config_dir()?)?;
+            std::fs::write(&path, toml::to_string_pretty(&chosen)?).with_context(|| format!("could not write {}", path.display()))?;
+            println!("\nwritten to {}", path.display());
+        }
         Command::Desk => tui::run(&store)?,
         Command::Status => print_status(&store)?,
         Command::Events { unseen, limit } => {
@@ -353,18 +385,6 @@ fn up(detached: bool, monitor_args: &[String]) -> Result<()> {
     // Inside tmux a client switches to the session; outside, it attaches.
     let verb = if std::env::var_os("TMUX").is_some() { "switch-client" } else { "attach-session" };
     tmux(&[verb, "-t", TMUX_SESSION])
-}
-
-/// Claude Code settings whose hooks call this program.
-fn hook_settings(exe: &str) -> serde_json::Value {
-    let run = |event: &str| serde_json::json!([{ "type": "command", "command": format!("{exe} hook {event}") }]);
-    serde_json::json!({ "hooks": {
-        "SessionStart": [{ "hooks": run("session-start") }],
-        "SessionEnd": [{ "hooks": run("session-end") }],
-        "Stop": [{ "hooks": run("stop") }],
-        "PreToolUse": [{ "matcher": "Edit|Write|NotebookEdit", "hooks": run("pre-tool-use") }],
-        "PostToolUse": [{ "matcher": "Bash", "hooks": run("post-tool-use") }],
-    } })
 }
 
 /// The symbol and ANSI colour of a light, for plain terminal output.
