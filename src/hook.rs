@@ -211,7 +211,9 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             let context = format!(
                 "bantou: {pr} is now watched and yours. The monitor follows its reviewers and threads and sends you what needs \
                  you as tasks. Keep `bantou wait` running in the background; when it returns, run `bantou task list`. \
-                 Tell the monitor what it must know about this pull request with `bantou note {pr} \"<text>\"`."
+                 Tell the monitor what it must know about this pull request with `bantou note {pr} \"<text>\"`. \
+                 Do not post comments or replies on it yourself: when the monitor asks for a reply, send the text back with \
+                 `bantou task reply`; the monitor posts it after the user approves."
             );
             Ok(Some(json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": context } }).to_string()))
         }
