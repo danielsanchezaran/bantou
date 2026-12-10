@@ -111,6 +111,8 @@ pub struct PrSnapshot {
     pub review_comments: Vec<Comment>,
     /// Review threads not yet resolved.
     pub unresolved_threads: i64,
+    /// People and teams asked for a review who have not given one yet.
+    pub requested_reviewers: Vec<String>,
 }
 
 #[cfg(test)]

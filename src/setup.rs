@@ -9,13 +9,16 @@ use serde_json::{json, Value};
 use crate::config::{Config, Schedule};
 
 /// Claude Code settings whose hooks call the program at `exe`.
-pub fn hook_settings(exe: &str) -> Value {
+///
+/// For a dry run the guard also sees commands and connector tools, to stop the ones that change something.
+pub fn hook_settings(exe: &str, dry_run: bool) -> Value {
     let run = |event: &str| json!([{ "type": "command", "command": format!("{exe} hook {event}") }]);
+    let guarded = if dry_run { "Edit|Write|NotebookEdit|Bash|mcp__.*" } else { "Edit|Write|NotebookEdit" };
     json!({ "hooks": {
         "SessionStart": [{ "hooks": run("session-start") }],
         "SessionEnd": [{ "hooks": run("session-end") }],
         "Stop": [{ "hooks": run("stop") }],
-        "PreToolUse": [{ "matcher": "Edit|Write|NotebookEdit", "hooks": run("pre-tool-use") }],
+        "PreToolUse": [{ "matcher": guarded, "hooks": run("pre-tool-use") }],
         "PostToolUse": [{ "matcher": "Bash", "hooks": run("post-tool-use") }],
     } })
 }
@@ -58,7 +61,7 @@ pub fn with_hooks(settings: Value, exe: &str) -> Result<Value> {
     anyhow::ensure!(settings.is_object(), "the settings file does not hold a JSON object");
     let events = settings.as_object_mut().context("settings object")?.entry("hooks").or_insert_with(|| json!({}));
     let events = events.as_object_mut().context("`hooks` in the settings file is not an object")?;
-    for (event, entries) in hook_settings(exe)["hooks"].as_object().context("hook settings")? {
+    for (event, entries) in hook_settings(exe, false)["hooks"].as_object().context("hook settings")? {
         let list = events.entry(event.clone()).or_insert_with(|| json!([]));
         let list = list.as_array_mut().with_context(|| format!("`hooks.{event}` in the settings file is not a list"))?;
         list.extend(entries.as_array().cloned().unwrap_or_default());

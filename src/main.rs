@@ -1,3 +1,6 @@
+// The recorded GitHub response in the tests is one large `json!`.
+#![recursion_limit = "256"]
+
 mod chat;
 mod cli;
 mod config;
@@ -34,6 +37,10 @@ struct Cli {
     /// Who runs the command, when it is not run by a Claude Code session: a session name or `monitor`
     #[arg(long = "as", global = true)]
     as_session: Option<String>,
+    /// With `monitor` or `desk --chat`: the monitor changes nothing outside the desk (no merge, comment, push or
+    /// Slack post); what it tries is recorded and listed by `bantou tried`
+    #[arg(long, global = true)]
+    dry_run: bool,
 }
 
 #[derive(Subcommand)]
@@ -132,6 +139,8 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, requires = "chat")]
         args: Vec<String>,
     },
+    /// Print what the monitor tried to change during dry runs
+    Tried,
     /// Print every pull request by group, with its state
     Status,
     /// Print recent events
@@ -229,6 +238,10 @@ impl std::str::FromStr for PrRef {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.dry_run {
+        // The monitor's hooks run as its children and read this.
+        std::env::set_var("BANTOU_DRY_RUN", "1");
+    }
     let config = Config::load()?;
     let mut store = Store::open(&config::store_path()?)?;
     let named = cli.as_session.as_deref();
@@ -326,7 +339,12 @@ fn main() -> Result<()> {
                 println!("{output}");
             }
         }
-        Command::Hooks => println!("{}", serde_json::to_string_pretty(&setup::hook_settings(&std::env::current_exe()?.to_string_lossy()))?),
+        Command::Hooks => println!("{}", serde_json::to_string_pretty(&setup::hook_settings(&std::env::current_exe()?.to_string_lossy(), false))?),
+        Command::Tried => {
+            for (at, _, text) in store.notes(hook::DRY_RUN)? {
+                println!("{at}  {text}");
+            }
+        }
         Command::Install { settings } => {
             let path = settings.map_or_else(setup::settings_path, Ok)?;
             let exe = std::env::current_exe()?.to_string_lossy().to_string();
@@ -408,7 +426,7 @@ fn up(detached: bool, monitor_args: &[String]) -> Result<()> {
 fn monitor_command(args: &[String]) -> Result<Vec<String>> {
     let exe = std::env::current_exe()?.to_string_lossy().to_string();
     let servers = serde_json::json!({ "mcpServers": { "bantou": { "command": exe, "args": ["mcp"] } } });
-    let mut argv = vec!["claude".to_string(), "--mcp-config".to_string(), servers.to_string(), "--settings".to_string(), setup::hook_settings(&exe).to_string()];
+    let mut argv = vec!["claude".to_string(), "--mcp-config".to_string(), servers.to_string(), "--settings".to_string(), setup::hook_settings(&exe, std::env::var_os("BANTOU_DRY_RUN").is_some()).to_string()];
     argv.extend(args.iter().cloned());
     Ok(argv)
 }

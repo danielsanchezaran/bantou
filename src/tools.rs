@@ -439,6 +439,7 @@ fn pr_details(store: &Store, pr: &PrRef, events: u64) -> Result<Value> {
         "notes": store.notes(&reference)?.into_iter().map(|(at, by, text)| json!({ "at": at, "by": by, "text": text })).collect::<Vec<_>>(),
         "open_items": store.items(Some("open"))?.into_iter().filter(|item| item.refs.contains(&reference)).collect::<Vec<_>>(),
         "recent_events": store.pr_events(id, events as usize)?.iter().map(event_json).collect::<Vec<_>>(),
+        "review_requested_from": store.flags(crate::store::FLAG_REVIEW_REQUESTED)?.remove(&id),
         "owner_session": owner_json(store, pr)?,
         "review_points_not_settled": item.open_points,
         "slack_threads": store.threads_of(&reference)?.into_iter()

@@ -18,13 +18,19 @@ pub struct Env {
     pub role: String,
     /// The session's messaging socket, kept for the user to see.
     pub socket: String,
+    /// In a dry run the monitor changes nothing outside the desk: what it tries is recorded instead.
+    pub dry_run: bool,
 }
+
+/// The note target under which a dry run records what the monitor tried to do.
+pub const DRY_RUN: &str = "dry-run";
 
 impl Env {
     pub fn read() -> Self {
         Self {
             role: std::env::var("BANTOU_ROLE").unwrap_or_default(),
             socket: std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").unwrap_or_default(),
+            dry_run: std::env::var_os("BANTOU_DRY_RUN").is_some(),
         }
     }
 
@@ -40,12 +46,39 @@ impl Env {
 /// What the monitor is, said once when its session starts.
 pub const MONITOR_ROLE: &str = "You are the monitor of the user's bantou desk: a middleman. You show the user clearly what \
 needs them and carry their words to the sessions that own the work. You never write code, never fix a pull request and never \
-answer a reviewer yourself: 'fix it', 'reply', 'rebase' go to the owning session with send_task. Whatever needs the user goes \
+answer a reviewer yourself: 'fix it', 'reply', 'rebase' go to the owning session with send_task. A review is done by a \
+subagent that you give the result of review_rules; you only record its points with review_points. Whatever needs the user goes \
 into their inbox with add_item, not only into the chat. Keep `bantou wait` running in the background; when it returns, call \
 get_changes. When the user says 'this' or 'it', call get_focus.";
 
 /// The tools the monitor may not use: it relays work, it does not do it.
 const EDIT_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
+
+/// `gh` subcommands that change something on GitHub.
+const GH_WRITES: &[&str] = &["merge", "comment", "review", "close", "reopen", "edit", "ready", "create", "delete", "update-branch", "rerun", "cancel"];
+
+/// What a tool call would change outside the desk, in one line; nothing for a call that only reads.
+pub fn outward(tool: &str, input: &Value) -> Option<String> {
+    if let Some(name) = tool.strip_prefix("mcp__") {
+        let reads = ["read", "search", "get", "list", "fetch", "guide", "discover", "info"];
+        let last = name.rsplit("__").next().unwrap_or(name).to_lowercase();
+        return (!name.starts_with("bantou__") && !reads.iter().any(|word| last.contains(word))).then(|| format!("{tool} {input}"));
+    }
+    if tool != "Bash" {
+        return None;
+    }
+    let command = input["command"].as_str().unwrap_or_default();
+    let words: Vec<&str> = command.split_whitespace().collect();
+    // `git push`, also with options such as `-C <folder>` between the two words.
+    let pushes = words.iter().enumerate().any(|(at, word)| *word == "git" && words[at + 1..].iter().take(4).any(|next| *next == "push"));
+    let writes = pushes
+        || words.windows(3).any(|w| w[0] == "gh" && w[1] != "api" && GH_WRITES.contains(&w[2]))
+        || (words.windows(2).any(|w| w[0] == "gh" && w[1] == "api")
+            && !command.contains("graphql")
+            && words.iter().any(|word| ["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"].contains(word)))
+        || (command.contains("gh api graphql") && command.contains("mutation"));
+    writes.then(|| command.to_string())
+}
 
 /// The first pull request link in `text`.
 pub fn pr_in(text: &str) -> Option<PrRef> {
@@ -92,11 +125,22 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
         }
         "pre-tool-use" => {
             let tool = input["tool_name"].as_str().unwrap_or_default();
-            if env.role != MONITOR || !EDIT_TOOLS.contains(&tool) {
+            if env.role != MONITOR {
                 return Ok(None);
             }
-            let reason = "You are the monitor: you do not write or change files. Send the work to the session that owns the \
-                          pull request with send_task, or ask the user in the inbox when no session owns it.";
+            let tried = if env.dry_run { outward(tool, &input["tool_input"]) } else { None };
+            if let Some(tried) = &tried {
+                store.add_note(DRY_RUN, tried, MONITOR, now)?;
+            } else if !EDIT_TOOLS.contains(&tool) {
+                return Ok(None);
+            }
+            let reason = if tried.is_some() {
+                "Dry run: this was not executed, and it was recorded for the user. Go on as if it had been done, and say in your \
+                 answer that it was a dry run."
+            } else {
+                "You are the monitor: you do not write or change files. Send the work to the session that owns the \
+                 pull request with send_task, or ask the user in the inbox when no session owns it."
+            };
             Ok(Some(
                 json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason } })
                     .to_string(),
@@ -132,7 +176,31 @@ mod tests {
     }
 
     fn monitor() -> Env {
-        Env { role: MONITOR.to_string(), socket: String::new() }
+        Env { role: MONITOR.to_string(), ..Env::default() }
+    }
+
+    #[test]
+    fn a_dry_run_records_what_the_monitor_would_change_and_lets_reads_through() {
+        let store = sample_store();
+        let env = Env { dry_run: true, ..monitor() };
+        let bash = |command: &str| json!({ "tool_name": "Bash", "tool_input": { "command": command } });
+        for read in ["gh pr view 3 --repo acme/widgets", "gh api repos/acme/widgets/pulls/3", "gh api graphql -f query='query { viewer { login } }'", "git log -1"] {
+            assert_eq!(handle(&store, "pre-tool-use", &bash(read), &env, "t").unwrap(), None, "{read}");
+        }
+        let merge = "gh pr merge 3 --repo acme/widgets --squash";
+        for write in [merge, "gh pr comment 3 -b hi", "gh api repos/a/b/issues/3/comments -f body=hi", "git -C x push", "cd x && git push origin y"] {
+            assert!(handle(&store, "pre-tool-use", &bash(write), &env, "t").unwrap().unwrap().contains("Dry run"), "{write}");
+        }
+        let slack = json!({ "tool_name": "mcp__claude_ai_Slack__slack_send_message", "tool_input": { "text": "ping" } });
+        assert!(handle(&store, "pre-tool-use", &slack, &env, "t").unwrap().is_some());
+        for free in ["mcp__claude_ai_Slack__slack_search_public_and_private", "mcp__bantou__send_task"] {
+            assert_eq!(handle(&store, "pre-tool-use", &json!({ "tool_name": free, "tool_input": {} }), &env, "t").unwrap(), None);
+        }
+        let recorded = store.notes(DRY_RUN).unwrap();
+        assert_eq!(recorded.len(), 6);
+        assert_eq!(recorded[0].2, merge);
+        // Outside a dry run the same merge is not stopped by the desk.
+        assert_eq!(handle(&store, "pre-tool-use", &bash(merge), &monitor(), "t").unwrap(), None);
     }
 
     #[test]

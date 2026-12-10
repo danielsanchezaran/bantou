@@ -143,7 +143,8 @@ pub fn waiting(row: &PrRow, activity: &Activity, me: &str, now: DateTime<Utc>) -
     let (own, others, head) = (parse(&activity.own), parse(&activity.others), parse(&activity.head));
     let (ours, theirs) = if row.author == me { (own.max(head), others) } else { (own, others.max(head)) };
     let (turn, since) = match (ours, theirs) {
-        (None, None) => return None,
+        // Nobody has written yet: the author moved last, by opening or pushing, so the other side is awaited.
+        (None, None) => (if row.author == me { Turn::Theirs } else { Turn::Ours }, parse(&Some(row.updated_at.clone()))?),
         (ours, Some(theirs)) if ours.map_or(true, |ours| theirs > ours) => (Turn::Ours, theirs),
         (Some(ours), _) => (Turn::Theirs, ours),
         (None, Some(theirs)) => (Turn::Ours, theirs),

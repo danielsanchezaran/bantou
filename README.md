@@ -73,6 +73,11 @@ bantou desk --chat   # one window: the board, the inbox, the monitor's Claude Co
 example `bantou desk --chat -- --resume`. `bantou up` opens the same three parts as tmux panes
 instead, for those who prefer tmux.
 
+To try it without consequences, add `--dry-run`: `bantou --dry-run desk --chat`. The monitor then
+changes nothing outside the desk: a merge, a comment, a push or a Slack post is stopped and
+recorded, and `bantou tried` lists what it would have done. Point `BANTOU_DB` and
+`BANTOU_CONFIG_DIR` at a scratch folder to keep the trial out of your real store.
+
 `bantou init` writes `~/.config/bantou/config.toml`; the store is
 `~/.local/share/bantou/bantou.db`. Pull requests you opened and reviews requested from you are
 found by the poller. Others are added by hand or by the monitor:

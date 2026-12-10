@@ -226,6 +226,8 @@ pub const FLAG_APPROVED_BY_COMMENT: &str = "approved_by_comment";
 pub const FLAG_MERGING: &str = "merging";
 /// Flag: the head at which the pull request was first seen ready; the value is `head time`.
 pub const FLAG_READY: &str = "ready";
+/// Flag: who is asked for a review and has not given one; the value is the names, comma-separated.
+pub const FLAG_REVIEW_REQUESTED: &str = "review_requested";
 
 /// Inbox item kinds: a decision, a post to approve, a merge go, a question across pull requests,
 /// something to know, and something that stops the monitor.
@@ -571,6 +573,10 @@ impl Store {
                 now,
             ],
         )?;
+        tx.execute(
+            "INSERT INTO pr_flag (pr_id, flag, value) VALUES (?1, ?2, ?3) ON CONFLICT (pr_id, flag) DO UPDATE SET value = ?3",
+            params![id, FLAG_REVIEW_REQUESTED, snapshot.requested_reviewers.join(", ")],
+        )?;
         tx.execute("DELETE FROM check_run WHERE pr_id = ?1", params![id])?;
         for check in &snapshot.checks {
             // Two runs can share a name after a re-run; the last one listed is the current one.
@@ -626,11 +632,13 @@ impl Store {
     }
 
     /// For each pull request, when its last comment or review by the user, by others, and its last new head were.
+    ///
+    /// What a bot writes is nobody's answer, so it does not count for either side.
     pub fn activity(&self) -> Result<std::collections::HashMap<i64, Activity>> {
         let mut statement = self.conn.prepare(
             "SELECT pr_id, \
              MAX(CASE WHEN own = 1 AND kind IN ('review', 'comment', 'review_comment') THEN at END), \
-             MAX(CASE WHEN own = 0 AND kind IN ('review', 'comment', 'review_comment') THEN at END), \
+             MAX(CASE WHEN own = 0 AND actor NOT LIKE '%[bot]' AND kind IN ('review', 'comment', 'review_comment') THEN at END), \
              MAX(CASE WHEN kind = 'new_head' THEN at END) FROM pr_event GROUP BY pr_id",
         )?;
         let rows = statement

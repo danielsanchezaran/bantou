@@ -12,16 +12,17 @@ const FIELDS: &str = r#"
 fragment F on PullRequest {
   number title url state isDraft reviewDecision mergeable mergeStateStatus
   headRefOid headRefName baseRefName updatedAt additions deletions changedFiles
-  author { login }
+  author { __typename login }
+  reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Bot { login } ... on Team { slug } } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
     __typename
     ... on CheckRun { name status conclusion detailsUrl }
     ... on StatusContext { context state targetUrl }
   } } } } } }
-  reviews(last: 60) { nodes { id state submittedAt url body author { login } commit { oid } } }
-  comments(last: 60) { nodes { id createdAt updatedAt url body author { login } } }
+  reviews(last: 60) { nodes { id state submittedAt url body author { __typename login } commit { oid } } }
+  comments(last: 60) { nodes { id createdAt updatedAt url body author { __typename login } } }
   reviewThreads(last: 100) { nodes { isResolved comments(last: 30) { nodes {
-    id createdAt updatedAt url path body author { login }
+    id createdAt updatedAt url path body author { __typename login }
   } } } }
 }"#;
 
@@ -117,12 +118,30 @@ pub fn parse_response(prs: &[PrRef], response: &Value) -> Vec<Result<PrSnapshot,
 
 #[derive(Deserialize)]
 struct Actor {
+    #[serde(rename = "__typename", default)]
+    kind: String,
+    /// A team has a slug instead of a login.
+    #[serde(alias = "slug", default)]
     login: String,
 }
 
+/// The suffix of an automated account's name, as GitHub's REST API writes it.
+pub const BOT_SUFFIX: &str = "[bot]";
+
 fn login(actor: Option<Actor>) -> String {
-    // A deleted account has no author.
-    actor.map(|actor| actor.login).unwrap_or_else(|| "ghost".to_string())
+    match actor {
+        // A deleted account has no author.
+        None => "ghost".to_string(),
+        // Marked, so that a bot's comment is not taken for a person's answer.
+        Some(actor) if actor.kind == "Bot" => format!("{}{BOT_SUFFIX}", actor.login),
+        Some(actor) => actor.login,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRequest {
+    requested_reviewer: Option<Actor>,
 }
 
 #[derive(Deserialize)]
@@ -148,6 +167,7 @@ struct RawPr {
     deletions: i64,
     changed_files: i64,
     author: Option<Actor>,
+    review_requests: Nodes<RawRequest>,
     commits: Nodes<RawCommitNode>,
     reviews: Nodes<RawReview>,
     comments: Nodes<RawComment>,
@@ -325,6 +345,7 @@ impl RawPr {
                 .map(RawComment::into_comment)
                 .collect(),
             unresolved_threads,
+            requested_reviewers: self.review_requests.nodes.into_iter().filter_map(|request| request.requested_reviewer).map(|who| login(Some(who))).collect(),
         }
     }
 }
@@ -335,13 +356,19 @@ pub mod tests {
 
     /// A response for one pull request, with the fields tests change exposed as arguments.
     pub fn response_json(head: &str, mergeable: &str, ci: &str) -> Value {
+        let requests = serde_json::json!({ "nodes": [
+            { "requestedReviewer": { "__typename": "User", "login": "rev2" } },
+            { "requestedReviewer": { "__typename": "Team", "slug": "core" } },
+            { "requestedReviewer": null }
+        ] });
         serde_json::json!({ "data": { "p0": { "pullRequest": {
             "number": 7, "title": "Add the thing", "url": "https://example.test/acme/widgets/pull/7",
             "state": "OPEN", "isDraft": false, "reviewDecision": "REVIEW_REQUIRED",
             "mergeable": mergeable, "mergeStateStatus": "BLOCKED",
             "headRefOid": head, "headRefName": "feat/thing", "baseRefName": "main",
             "updatedAt": "2030-01-02T03:04:05Z", "additions": 10, "deletions": 2, "changedFiles": 3,
-            "author": { "login": "dev" },
+            "author": { "__typename": "User", "login": "dev" },
+            "reviewRequests": requests,
             "commits": { "nodes": [ { "commit": { "statusCheckRollup": { "state": ci, "contexts": { "nodes": [
                 { "__typename": "CheckRun", "name": "tests", "status": "COMPLETED", "conclusion": ci, "detailsUrl": "https://example.test/run/1" },
                 { "__typename": "CheckRun", "name": "lint", "status": "IN_PROGRESS", "conclusion": null, "detailsUrl": "" },
@@ -356,7 +383,7 @@ pub mod tests {
             ] },
             "reviewThreads": { "nodes": [
                 { "isResolved": false, "comments": { "nodes": [
-                    { "id": "T1", "createdAt": "2030-01-02T02:30:00Z", "updatedAt": "2030-01-02T02:30:00Z", "url": "u", "path": "src/lib.rs", "body": "off by one", "author": { "login": "reviewer" } }
+                    { "id": "T1", "createdAt": "2030-01-02T02:30:00Z", "updatedAt": "2030-01-02T02:30:00Z", "url": "u", "path": "src/lib.rs", "body": "off by one", "author": { "__typename": "Bot", "login": "linter" } }
                 ] } },
                 { "isResolved": true, "comments": { "nodes": [] } }
             ] }
@@ -388,6 +415,9 @@ pub mod tests {
         assert_eq!(snapshot.comments[0].author, "ghost");
         assert_eq!(snapshot.review_comments[0].path, "src/lib.rs");
         assert_eq!(snapshot.unresolved_threads, 1);
+        // A bot is marked as one; people and teams still asked for a review are listed.
+        assert_eq!(snapshot.review_comments[0].author, "linter[bot]");
+        assert_eq!(snapshot.requested_reviewers, ["rev2", "core"]);
     }
 
     #[test]
