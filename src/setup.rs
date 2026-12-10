@@ -13,7 +13,7 @@ use crate::config::{Config, Schedule};
 /// For a dry run the guard also sees commands and connector tools, to stop the ones that change something.
 pub fn hook_settings(exe: &str, dry_run: bool) -> Value {
     let run = |event: &str| json!([{ "type": "command", "command": format!("{exe} hook {event}") }]);
-    let guarded = if dry_run { "Edit|Write|NotebookEdit|Bash|mcp__.*" } else { "Edit|Write|NotebookEdit" };
+    let guarded = if dry_run { "Edit|Write|NotebookEdit|Bash|mcp__.*" } else { "Edit|Write|NotebookEdit|mcp__.*slack_read_channel" };
     json!({ "hooks": {
         "SessionStart": [{ "hooks": run("session-start") }],
         "SessionEnd": [{ "hooks": run("session-end") }],
@@ -180,7 +180,7 @@ mod tests {
         let installed = with_hooks(existing.clone(), "/opt/bantou").unwrap();
         assert_eq!(installed["model"], "x");
         assert_eq!(installed["hooks"]["Stop"].as_array().unwrap().len(), 2);
-        assert_eq!(installed["hooks"]["PreToolUse"][0]["matcher"], "Edit|Write|NotebookEdit");
+        assert_eq!(installed["hooks"]["PreToolUse"][0]["matcher"], "Edit|Write|NotebookEdit|mcp__.*slack_read_channel");
         // Installing again, also from another place, does not add a second set.
         let again = with_hooks(installed.clone(), "/usr/bin/bantou").unwrap();
         assert_eq!(again["hooks"]["Stop"].as_array().unwrap().len(), 2);

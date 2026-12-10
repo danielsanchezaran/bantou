@@ -218,6 +218,10 @@ CREATE TABLE review_point (
   checked_head TEXT NOT NULL DEFAULT '',
   at TEXT NOT NULL
 );
+"#, r#"
+ALTER TABLE person ADD COLUMN note TEXT NOT NULL DEFAULT '';
+UPDATE edge SET kind = 'base_of' WHERE kind = 'stacked_on';
+UPDATE edge SET kind = 'pinned_by' WHERE kind = 'pins';
 "#];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.
@@ -304,8 +308,9 @@ const ITEM_COLUMNS: &str =
 
 /// Group kinds: the user's own work, pull requests to review, and others' work a chain depends on.
 pub const GROUP_KINDS: &[&str] = &["mine", "review", "depends"];
-/// Edge kinds; `from` must merge before `to`, `to` is stacked on `from`, or `to` pins a commit of `from`.
-pub const EDGE_KINDS: &[&str] = &["merge_before", "stacked_on", "pins"];
+/// Edge kinds, each read as "`from` <kind> `to`" with `from` the one that comes first: `from` must merge
+/// before `to`, `from` is the base `to` is stacked on, or a commit of `from` is pinned by `to`.
+pub const EDGE_KINDS: &[&str] = &["merge_before", "base_of", "pinned_by"];
 
 /// What happens when a pull request becomes ready: the user merges, the monitor asks, or the monitor merges.
 pub const MERGE_MODES: &[&str] = &["manual", "ask", "auto"];

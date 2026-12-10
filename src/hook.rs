@@ -48,7 +48,8 @@ pub const MONITOR_ROLE: &str = "You are the monitor of the user's bantou desk: a
 needs them and carry their words to the sessions that own the work. You never write code, never fix a pull request and never \
 answer a reviewer yourself: 'fix it', 'reply', 'rebase' go to the owning session with send_task. A review is done by a \
 subagent that you give the result of review_rules; you only record its points with review_points. Whatever needs the user goes \
-into their inbox with add_item, not only into the chat. Keep `bantou wait` running in the background; when it returns, call \
+into their inbox with add_item, not only into the chat. Slack is read only through slack_due and its one search, never a \
+whole channel. Keep `bantou wait` running in the background; when it returns, call \
 get_changes. When the user says 'this' or 'it', call get_focus.";
 
 /// The tools the monitor may not use: it relays work, it does not do it.
@@ -129,14 +130,19 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
                 return Ok(None);
             }
             let tried = if env.dry_run { outward(tool, &input["tool_input"]) } else { None };
+            let whole_channel = tool.ends_with("slack_read_channel");
             if let Some(tried) = &tried {
                 store.add_note(DRY_RUN, tried, MONITOR, now)?;
-            } else if !EDIT_TOOLS.contains(&tool) {
+            } else if !EDIT_TOOLS.contains(&tool) && !whole_channel {
                 return Ok(None);
             }
             let reason = if tried.is_some() {
-                "Dry run: this was not executed, and it was recorded for the user. Go on as if it had been done, and say in your \
-                 answer that it was a dry run."
+                "Dry run: this was not executed, and it was recorded for the user. Do the desk's own next steps (mark_merging, \
+                 close_item, record_ping) as if it had been done, and say in your answer that it was a dry run."
+            } else if whole_channel {
+                // A whole channel is tens of thousands of characters, most of them read before.
+                "Do not read a whole channel. Call slack_due: it gives one search that returns only what is new in every watched \
+                 channel; then hand what matters to slack_record. A single thread may be read with slack_read_thread."
             } else {
                 "You are the monitor: you do not write or change files. Send the work to the session that owns the \
                  pull request with send_task, or ask the user in the inbox when no session owns it."
@@ -196,6 +202,10 @@ mod tests {
         for free in ["mcp__claude_ai_Slack__slack_search_public_and_private", "mcp__bantou__send_task"] {
             assert_eq!(handle(&store, "pre-tool-use", &json!({ "tool_name": free, "tool_input": {} }), &env, "t").unwrap(), None);
         }
+        // A whole-channel read is turned towards the desk's one search, in a dry run or not.
+        let channel = json!({ "tool_name": "mcp__claude_ai_Slack__slack_read_channel", "tool_input": { "channel_id": "C1" } });
+        assert!(handle(&store, "pre-tool-use", &channel, &monitor(), "t").unwrap().unwrap().contains("slack_due"));
+        assert_eq!(handle(&store, "pre-tool-use", &channel, &developer(), "t").unwrap(), None);
         let recorded = store.notes(DRY_RUN).unwrap();
         assert_eq!(recorded.len(), 6);
         assert_eq!(recorded[0].2, merge);

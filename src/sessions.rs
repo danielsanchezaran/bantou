@@ -335,7 +335,7 @@ impl Store {
         let mut statement = self.conn.prepare(
             "SELECT o.session, p.repo || '#' || p.number, e.kind FROM edge e \
              JOIN pr_owner o ON o.pr_id = e.to_pr JOIN pr p ON p.id = e.to_pr \
-             WHERE e.from_pr = ?1 AND (?2 = 0 OR e.kind IN ('stacked_on', 'pins')) \
+             WHERE e.from_pr = ?1 AND (?2 = 0 OR e.kind IN ('base_of', 'pinned_by')) \
              UNION SELECT session, '', 'follows' FROM follow WHERE pr_id = ?1",
         )?;
         let targets = statement

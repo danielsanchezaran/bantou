@@ -399,6 +399,20 @@ impl Store {
         Ok(())
     }
 
+    /// Records what to remember about a person: what they review, when not to ping them.
+    pub fn set_person_note(&self, name: &str, note: &str) -> Result<()> {
+        let changed = self.conn.execute("UPDATE person SET note = ?2 WHERE name = ?1", params![name, note])?;
+        anyhow::ensure!(changed == 1, "nobody is called `{name}`");
+        Ok(())
+    }
+
+    /// The notes about people, by name.
+    pub fn person_notes(&self) -> Result<std::collections::HashMap<String, String>> {
+        let mut statement = self.conn.prepare("SELECT name, note FROM person WHERE note != ''")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     /// Everybody known, as (name, GitHub login, Slack id).
     pub fn people(&self) -> Result<Vec<(String, String, String)>> {
         let mut statement = self.conn.prepare("SELECT name, github, slack FROM person ORDER BY name")?;

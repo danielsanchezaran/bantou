@@ -176,14 +176,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "slack_due",
-            description: "The one Slack search that reads every watched channel for what is new, with its exact arguments. Call it when `bantou wait` says Slack is due or the user asks about Slack. `watch` adds channels; `force` gives the search whatever the interval.",
-            schema: object(
-                json!({
-                    "watch": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "string" }, "name": { "type": "string" } }, "required": ["id"] } },
-                    "force": { "type": "boolean" }
-                }),
-                &[],
-            ),
+            description: "The one Slack search that reads every watched channel for what is new, with its exact arguments. Call it when `bantou wait` says Slack is due or the user asks about Slack. `force` gives the search whatever the interval. Channels are added with watch_slack_channel.",
+            schema: object(json!({ "force": { "type": "boolean" } }), &[]),
+        },
+        Tool {
+            name: "watch_slack_channel",
+            description: "Start reading a Slack channel for what concerns the watched pull requests. Only watched channels are read.",
+            schema: object(json!({ "id": { "type": "string", "description": "The channel id, C…" }, "name": { "type": "string" } }), &["id"]),
         },
         Tool {
             name: "slack_record",
@@ -226,8 +225,8 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "people",
-            description: "Who is who: name, GitHub login and Slack id. With `name`, stores or completes one person first.",
-            schema: object(json!({ "name": { "type": "string" }, "github": { "type": "string" }, "slack": { "type": "string" } }), &[]),
+            description: "Who is who: name, GitHub login, Slack id and a note. With `name`, stores or completes one person first. The note holds what to remember: which repositories they review, when not to ping them.",
+            schema: object(json!({ "name": { "type": "string" }, "github": { "type": "string" }, "slack": { "type": "string" }, "note": { "type": "string" } }), &[]),
         },
         Tool {
             name: "propose_group",
@@ -237,7 +236,7 @@ pub fn tools() -> Vec<Tool> {
                     "name": { "type": "string" },
                     "kind": { "type": "string", "enum": crate::store::GROUP_KINDS },
                     "prs": { "type": "array", "items": { "type": "string" }, "description": "Members, in merge order" },
-                    "edges": { "type": "array", "items": { "type": "object", "properties": {
+                    "edges": { "type": "array", "description": "`from` is always the one that comes first: from merge_before to; from base_of to (to is stacked on from); from pinned_by to (to pins a commit of from)", "items": { "type": "object", "properties": {
                         "from": { "type": "string" }, "kind": { "type": "string", "enum": crate::store::EDGE_KINDS }, "to": { "type": "string" }
                     }, "required": ["from", "kind", "to"] } },
                     "reason": { "type": "string", "description": "One sentence: why these belong together" }
@@ -547,13 +546,14 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             let points: Vec<_> = store.points(&pr)?.into_iter().filter(|point| all || matches!(point.status.as_str(), "open" | "addressed")).collect();
             Ok(json!({ "points": points }))
         }
+        "watch_slack_channel" => {
+            store.watch_channel(text(args, "id")?, optional_text(args, "name"))?;
+            Ok(json!({ "watched": text(args, "id")? }))
+        }
         "slack_due" => {
-            for channel in args.get("watch").and_then(Value::as_array).cloned().unwrap_or_default() {
-                store.watch_channel(text(&channel, "id")?, optional_text(&channel, "name"))?;
-            }
             let force = args.get("force").and_then(Value::as_bool) == Some(true);
             let Some(due) = store.slack_due(Utc::now(), slack, force)? else {
-                return Ok(json!({ "note": "Slack is not due, or no channel is watched" }));
+                return Ok(json!({ "note": "Slack is not due, or no channel is watched (watch_slack_channel adds one)" }));
             };
             // The same filter repeated means "any of these channels", so one search reads them all.
             let filters = due.channels.iter().map(|channel| format!("in:<#{channel}>")).collect::<Vec<_>>().join(" ");
@@ -594,9 +594,16 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             let name = optional_text(args, "name");
             if !name.is_empty() {
                 store.set_person(name, optional_text(args, "github"), optional_text(args, "slack"))?;
+                if !optional_text(args, "note").is_empty() {
+                    store.set_person_note(name, optional_text(args, "note"))?;
+                }
             }
-            let people: Vec<Value> =
-                store.people()?.into_iter().map(|(name, github, slack)| json!({ "name": name, "github": github, "slack": slack })).collect();
+            let notes = store.person_notes()?;
+            let people: Vec<Value> = store
+                .people()?
+                .into_iter()
+                .map(|(name, github, slack)| json!({ "note": notes.get(&name), "name": name, "github": github, "slack": slack }))
+                .collect();
             Ok(json!({ "people": people }))
         }
         "get_overview" => overview(store, config),
@@ -787,7 +794,11 @@ mod tests {
     #[test]
     fn slack_is_read_per_channel_and_what_was_said_stays_with_the_pull_request() {
         let mut store = sample_store();
-        let due = run(&mut store, "slack_due", json!({ "watch": [{ "id": "C1", "name": "team" }, { "id": "C2" }] }));
+        run(&mut store, "watch_slack_channel", json!({ "id": "C1", "name": "team" }));
+        run(&mut store, "watch_slack_channel", json!({ "id": "C2" }));
+        run(&mut store, "people", json!({ "name": "Lead", "github": "lead", "note": "reviews widgets; not on Fridays" }));
+        assert_eq!(run(&mut store, "people", json!({}))["people"][0]["note"], "reviews widgets; not on Fridays");
+        let due = run(&mut store, "slack_due", json!({}));
         assert_eq!(due["search"]["filters"], "in:<#C1> in:<#C2>");
         assert_eq!((due["search"]["response_format"].as_str(), due["search"]["sort_dir"].as_str()), (Some("detailed"), Some("asc")));
         let results = "### Result 1 of 2\nChannel: #team (ID: C1)\nFrom: Lead (ID: U9) \nMessage_ts: 4070908800.000100\n\

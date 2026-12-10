@@ -122,11 +122,11 @@ enum Command {
     Edge {
         /// The pull request that comes first, as owner/name#number
         from: PrRef,
-        /// merge_before, stacked_on or pins
+        /// merge_before, base_of (the second is stacked on the first) or pinned_by (the second pins a commit of the first)
         kind: String,
         /// The pull request that comes after
         to: PrRef,
-        /// For pins: the submodule and commit
+        /// For pinned_by: the submodule and commit
         #[arg(long, default_value = "")]
         detail: String,
     },

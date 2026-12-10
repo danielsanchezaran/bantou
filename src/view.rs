@@ -126,7 +126,7 @@ impl Board {
         for row in rows.iter().filter(|row| keep(row, now)) {
             let after: Vec<PrRef> = edges
                 .iter()
-                .filter(|edge| edge.to == row.pr && edge.kind != "pins" && open.contains(&edge.from))
+                .filter(|edge| edge.to == row.pr && edge.kind != "pinned_by" && open.contains(&edge.from))
                 .map(|edge| edge.from.clone())
                 .collect();
             let names: Vec<String> = after.iter().map(short).collect();
@@ -264,12 +264,12 @@ fn keep(row: &PrRow, now: DateTime<Utc>) -> bool {
     DateTime::parse_from_rfc3339(&row.updated_at).map_or(true, |updated| now - updated.with_timezone(&Utc) < Duration::days(KEEP_FINISHED_DAYS))
 }
 
-/// For each pull request, how many others must merge before it along `merge_before` and `stacked_on` edges.
+/// For each pull request, how many others must merge before it along `merge_before` and `base_of` edges.
 fn chain_depths(rows: &[PrRow], edges: &[EdgeRow]) -> HashMap<i64, usize> {
     let id_of: HashMap<&PrRef, i64> = rows.iter().map(|row| (&row.pr, row.id)).collect();
     let before: Vec<(i64, i64)> = edges
         .iter()
-        .filter(|edge| edge.kind != "pins")
+        .filter(|edge| edge.kind != "pinned_by")
         .filter_map(|edge| Some((*id_of.get(&edge.from)?, *id_of.get(&edge.to)?)))
         .collect();
     let mut depth: HashMap<i64, usize> = rows.iter().map(|row| (row.id, 0)).collect();
@@ -324,7 +324,7 @@ pub mod tests {
             store.add_to_group(chain, id).unwrap();
         }
         store.add_edge(ids[0], ids[1], "merge_before", "").unwrap();
-        store.add_edge(ids[1], ids[2], "stacked_on", "").unwrap();
+        store.add_edge(ids[1], ids[2], "base_of", "").unwrap();
         let review = store.ensure_group("To review", "review").unwrap();
         store.add_to_group(review, ids[3]).unwrap();
         store

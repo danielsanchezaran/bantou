@@ -138,7 +138,7 @@ Tables (main columns only):
 | `pr_event` | pr, kind, actor, summary, url, external_id, at, seen_by_user, seen_by_monitor | One row per comment, review, new head, CI change, state change; `external_id` (plus the comment's `updated_at`) makes it unique, so no event repeats |
 | `group` | id, name, description, kind (`mine` / `review`) | The semantic groups; `review` holds PRs the user is asked to review |
 | `group_pr` | group, pr, position | Membership and display order |
-| `edge` | from_pr, to_pr, kind (`merge_before` / `stacked_on` / `pins`), detail | Chains and order; for `pins`, `detail` is the submodule and pinned commit |
+| `edge` | from_pr, to_pr, kind (`merge_before` / `base_of` / `pinned_by`, `from` always comes first), detail | Chains and order; for `pinned_by`, `detail` is the submodule and pinned commit |
 | `thread` | channel, parent_ts, title, last_read_ts, last_reply_ts | A tracked Slack thread |
 | `thread_link` | thread, pr or group, role (`review_request` / `discussion`) | A thread can belong to several PRs |
 | `session` | name, session_id, transcript_path, cwd, branch, role (`monitor` / `developer` / `reviewer`), last_seen | The session registry (section 8) |
@@ -276,7 +276,7 @@ from the user and no ids.
 a PR merges, gets a new head, is closed, or its base or a pin moves, the desk itself (the poller,
 no model and no request from the user) sends a notice to every session that depends on it:
 
-- the owners of PRs linked to it by an edge (`merge_before`, `stacked_on`, `pins`);
+- the owners of PRs linked to it by an edge (`merge_before`, `base_of`, `pinned_by`);
 - sessions that declared a dependency for work that has no PR yet (`depends_on(pr)` at
   registration or in a handoff note);
 - sessions that subscribed to the PR (`subscribe(pr)`).
