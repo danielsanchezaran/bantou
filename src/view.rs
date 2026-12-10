@@ -8,7 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::model::PrRef;
 use crate::sessions::TaskMark;
 use crate::status::{self, Light, Waiting};
-use crate::marks::Mark;
+use crate::marks::{Mark, DESK};
 use crate::store::{Activity, EdgeRow, PrRow, Store, FLAG_APPROVED_BY_COMMENT, FLAG_MERGING};
 
 /// Days a merged or closed pull request stays on the board.
@@ -88,6 +88,8 @@ pub enum Row {
         collapsed: bool,
     },
     Pr(PrItem),
+    /// A mark of the agent on the whole desk or on a group.
+    Mark(Mark),
     Event {
         pr: PrRef,
         kind: String,
@@ -258,7 +260,9 @@ impl Board {
         if tab == Tab::Groups {
             sections.push(("Ungrouped".to_string(), "mine".to_string(), store.ungrouped()?));
         }
-        let mut rows = Vec::new();
+        let marks = store.marks()?;
+        let marks_of = |target: &str| marks.get(target).cloned().unwrap_or_default().into_iter().map(Row::Mark);
+        let mut rows: Vec<Row> = if tab == Tab::Groups { marks_of(DESK).collect() } else { Vec::new() };
         for (name, kind, ids) in sections {
             let mut members: Vec<&PrItem> = ids.iter().filter_map(|id| self.items.get(id)).collect();
             if members.is_empty() {
@@ -267,6 +271,7 @@ impl Board {
             // Merge order first; members without an order keep the order they were added in.
             members.sort_by_key(|item| self.order.get(&item.id).copied().unwrap_or(0));
             let is_collapsed = collapsed.contains(&name);
+            let group_marks: Vec<Row> = marks_of(&format!("group:{name}")).collect();
             rows.push(Row::Group {
                 light: members.iter().map(|item| item.light).max().unwrap_or(Light::Unknown),
                 members: members.len(),
@@ -279,6 +284,7 @@ impl Board {
                 kind,
             });
             if !is_collapsed {
+                rows.extend(group_marks);
                 rows.extend(members.into_iter().cloned().map(Row::Pr));
             }
         }

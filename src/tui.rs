@@ -138,6 +138,10 @@ fn row_line(row: &Row) -> Line<'static> {
             Line::from(spans)
         }
         Row::Pr(item) => pr_line(item),
+        Row::Mark(mark) => Line::from(vec![
+            Span::styled(format!("  [{}] ", mark.name), Style::new().fg(mark_colour(mark)).add_modifier(Modifier::BOLD)),
+            Span::raw(mark.text.lines().next().unwrap_or_default().to_string()),
+        ]),
         Row::Event { pr, kind, actor, summary, at, seen } => {
             let mark = if *seen { Span::raw("  ") } else { Span::styled("• ", Style::new().fg(Color::Blue)) };
             let time = local_time(at);
@@ -226,6 +230,10 @@ impl App {
         self.details = match (self.pane, self.rows.get(self.selected), self.items.get(self.item_selected)) {
             (Pane::Inbox, _, Some(item)) => item_details(item),
             (Pane::Board | Pane::Chat, Some(Row::Pr(item)), _) => details(store, item)?,
+            (Pane::Board | Pane::Chat, Some(Row::Mark(mark)), _) => {
+                let title = Line::from(Span::styled(mark.name.clone(), Style::new().fg(mark_colour(mark)).add_modifier(Modifier::BOLD)));
+                std::iter::once(title).chain(mark.text.lines().map(|line| Line::from(line.to_string()))).collect()
+            }
             _ => Vec::new(),
         };
         self.last_poll = store.meta("last_poll")?.unwrap_or_default();

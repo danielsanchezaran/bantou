@@ -107,6 +107,18 @@ fn waiting_line(store: &Store, session: &SessionRow) -> Result<Option<String>> {
     Ok((unread > 0).then(|| format!("bantou: {unread} task message(s) wait for you: run `bantou task list`.")))
 }
 
+/// One line naming the marks made for a commit that is no longer the head.
+fn outdated_marks(store: &Store) -> Result<Option<String>> {
+    let mut outdated = Vec::new();
+    for (target, marks) in store.marks()? {
+        let Ok(pr) = crate::model::PrRef::parse(&target) else { continue };
+        let Some(row) = store.get_pr(&pr)? else { continue };
+        outdated.extend(marks.iter().filter(|mark| row.state == "OPEN" && mark.outdated(&row.head_sha)).map(|mark| format!("{target} [{}]", mark.name)));
+    }
+    outdated.sort();
+    Ok((!outdated.is_empty()).then(|| format!("bantou: these marks were made for an older commit; check them and renew or remove them: {}.", outdated.join(", "))))
+}
+
 /// Handles one hook event and returns what to print, if anything.
 pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -> Result<Option<String>> {
     match event {
@@ -117,7 +129,13 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             if session.role != MONITOR {
                 return Ok(waiting);
             }
-            Ok(Some(format!("{}\n{}", monitor_rules().trim_end(), waiting.unwrap_or_default()).trim_end().to_string()))
+            // After a compaction the chat's memory is a summary; the desk is what is true.
+            let compacted = if input["source"].as_str() == Some("compact") {
+                "\nbantou: your context was compacted. Before you answer, call get_overview and list_items: what stands on the desk is what is true."
+            } else {
+                ""
+            };
+            Ok(Some(format!("{}{compacted}\n{}", monitor_rules().trim_end(), waiting.unwrap_or_default()).trim_end().to_string()))
         }
         // Each prompt tells the monitor when the desk has changed, so it never answers from memory.
         "user-prompt-submit" => {
@@ -137,7 +155,11 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             if input["stop_hook_active"].as_bool() == Some(true) {
                 return Ok(None);
             }
-            Ok(waiting_line(store, &session)?.map(|reason| json!({ "decision": "block", "reason": reason }).to_string()))
+            let mut reasons: Vec<String> = waiting_line(store, &session)?.into_iter().collect();
+            if session.role == MONITOR {
+                reasons.extend(outdated_marks(store)?);
+            }
+            Ok((!reasons.is_empty()).then(|| json!({ "decision": "block", "reason": reasons.join("\n") }).to_string()))
         }
         "pre-tool-use" => {
             let tool = input["tool_name"].as_str().unwrap_or_default();
@@ -167,6 +189,11 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
                     .to_string(),
             ))
         }
+        // What the monitor did outside must also stand on the desk.
+        "post-tool-use" if env.role == MONITOR => Ok(outward(input["tool_name"].as_str().unwrap_or_default(), &input["tool_input"]).map(|done| {
+            let context = format!("bantou: you did `{done}`. Put it on the desk now: close the item or decision it settles, and update or remove the marks it changes.");
+            json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": context } }).to_string()
+        })),
         "post-tool-use" => {
             let command = input["tool_input"]["command"].as_str().unwrap_or_default();
             if !command.contains("gh pr create") {

@@ -148,10 +148,10 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "set_mark",
-            description: "Show something of your own on a pull request or a group: a named, coloured mark on the board with a text in the details. You choose the name and what it means (hold, waiting, evidence, pin, overlap, risk, anything); the desk only shows it. A mark of the same name is replaced; an empty `text` takes it off. Three switches make the desk act on a mark, all off unless you set them: `holds_merge` (not ready to merge while it stands), `turn` (whose move it is, until somebody else writes on the pull request), `excuses_check` (that failed check does not count). `at_head` ties the mark to the current commit, and it shows as outdated once newer commits exist.",
+            description: "Show something of your own on a pull request, a group or the whole desk: a named, coloured mark on the board with a text in the details. You choose the name and what it means (hold, waiting, evidence, pin, overlap, risk, anything); the desk only shows it. A mark of the same name is replaced; an empty `text` takes it off. Three switches make the desk act on a mark, all off unless you set them: `holds_merge` (not ready to merge while it stands), `turn` (whose move it is, until somebody else writes on the pull request), `excuses_check` (that failed check does not count). `at_head` ties the mark to the current commit, and it shows as outdated once newer commits exist.",
             schema: object(
                 json!({
-                    "target": { "type": "string", "description": "owner/name#number or group:<name>" },
+                    "target": { "type": "string", "description": "owner/name#number, group:<name>, or `desk` for what is about no single pull request (an open question to someone, a promise you made, what was done today, the handoff)" },
                     "name": { "type": "string", "description": "Short; it is the tag on the board" },
                     "text": { "type": "string" },
                     "colour": { "type": "string", "enum": crate::marks::COLOURS },
@@ -347,7 +347,7 @@ fn overview(store: &Store, config: &Config) -> Result<Value> {
                         prs.push(pr_json(&item));
                     }
                 }
-                Row::Event { .. } => {}
+                Row::Mark(_) | Row::Event { .. } => {}
             }
         }
     }
@@ -364,7 +364,13 @@ fn overview(store: &Store, config: &Config) -> Result<Value> {
         "slack_posts": ask_before(config.reply.approve_slack),
         "merge_method": config.merge.method,
     });
-    Ok(json!({ "groups": groups, "open_items": items, "policy": policy, "last_poll": store.meta("last_poll")? }))
+    let all_marks = store.marks()?;
+    let shown = |marks: Option<&Vec<crate::marks::Mark>>| marks.into_iter().flatten().map(|mark| json!({ "name": mark.name, "text": mark.text })).collect::<Vec<_>>();
+    for group in &mut groups {
+        let marks = shown(all_marks.get(&format!("group:{}", group["group"].as_str().unwrap_or_default())));
+        group["marks"] = json!(marks);
+    }
+    Ok(json!({ "desk_marks": shown(all_marks.get(crate::marks::DESK)), "groups": groups, "open_items": items, "policy": policy, "last_poll": store.meta("last_poll")? }))
 }
 
 /// Events returned with a pull request unless the caller asks for more.
@@ -536,6 +542,7 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
         "set_mark" => {
             let target = text(args, "target")?;
             let head = match target.strip_prefix("group:") {
+                _ if target == crate::marks::DESK => String::new(),
                 Some(group) => {
                     store.group_by_name(group)?.with_context(|| format!("there is no group `{group}`"))?;
                     String::new()

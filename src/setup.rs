@@ -20,7 +20,7 @@ pub fn hook_settings(exe: &str, dry_run: bool) -> Value {
         "SessionEnd": [{ "hooks": run("session-end") }],
         "Stop": [{ "hooks": run("stop") }],
         "PreToolUse": [{ "matcher": guarded, "hooks": run("pre-tool-use") }],
-        "PostToolUse": [{ "matcher": "Bash", "hooks": run("post-tool-use") }],
+        "PostToolUse": [{ "matcher": "Bash|mcp__.*", "hooks": run("post-tool-use") }],
     } })
 }
 

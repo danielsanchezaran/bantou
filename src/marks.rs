@@ -12,12 +12,14 @@ use serde::Serialize;
 
 use crate::store::Store;
 
+/// The target of a mark about the whole desk, not one pull request or group.
+pub const DESK: &str = "desk";
 /// The colours a mark can have.
 pub const COLOURS: &[&str] = &["red", "orange", "yellow", "green", "blue", "purple", "grey"];
 /// The sides a mark can say the pull request waits on.
 pub const TURNS: &[&str] = &["ours", "theirs"];
 
-/// One mark on a pull request (`owner/name#number`) or a group (`group:<name>`).
+/// One mark on a pull request (`owner/name#number`), a group (`group:<name>`) or the desk (`desk`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Mark {
     pub name: String,
