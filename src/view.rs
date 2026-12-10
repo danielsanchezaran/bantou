@@ -1,0 +1,365 @@
+//! Turns the store into the rows the board shows. No drawing here.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::Result;
+use chrono::{DateTime, Duration, Utc};
+
+use crate::model::PrRef;
+use crate::status::{self, Light, Waiting};
+use crate::store::{Activity, EdgeRow, PrRow, Store};
+
+/// Days a merged or closed pull request stays on the board.
+const KEEP_FINISHED_DAYS: i64 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    /// The user's own groups and the ones they depend on.
+    Groups,
+    /// Pull requests the user is asked to review.
+    Review,
+    /// Everything waiting too long, oldest first.
+    Stale,
+    /// All events in time order.
+    Activity,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 4] = [Tab::Groups, Tab::Review, Tab::Stale, Tab::Activity];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Groups => "Groups",
+            Tab::Review => "To review",
+            Tab::Stale => "Stale",
+            Tab::Activity => "Activity",
+        }
+    }
+}
+
+/// One pull request as the board shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrItem {
+    pub id: i64,
+    pub pr: PrRef,
+    pub title: String,
+    pub url: String,
+    pub author: String,
+    pub light: Light,
+    /// `manual`, `ask` or `auto`.
+    pub merge_mode: String,
+    /// Events the user has not seen.
+    pub news: i64,
+    pub waiting: Option<Waiting>,
+    pub blockers: Vec<String>,
+    /// Pull requests that must merge first and are still open.
+    pub after: Vec<PrRef>,
+}
+
+impl PrItem {
+    pub fn is_stale(&self) -> bool {
+        self.waiting.is_some_and(|waiting| waiting.is_stale())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    Group {
+        name: String,
+        kind: String,
+        /// The worst light among the open members.
+        light: Light,
+        members: usize,
+        news: i64,
+        stale: usize,
+        collapsed: bool,
+    },
+    Pr(PrItem),
+    Event {
+        pr: PrRef,
+        kind: String,
+        actor: String,
+        summary: String,
+        at: String,
+        seen: bool,
+    },
+}
+
+/// Everything about the pull requests that the rows are built from.
+pub struct Board {
+    items: HashMap<i64, PrItem>,
+    order: HashMap<i64, usize>,
+}
+
+impl Board {
+    pub fn load(store: &Store, now: DateTime<Utc>) -> Result<Self> {
+        let me = store.meta("login")?.unwrap_or_default();
+        let rows = store.list_prs()?;
+        let edges = store.edges()?;
+        let unseen = store.unseen_counts()?;
+        let activity = store.activity()?;
+        let open: HashSet<&PrRef> = rows.iter().filter(|row| row.state != "MERGED").map(|row| &row.pr).collect();
+        let no_activity = Activity::default();
+        let mut items = HashMap::new();
+        for row in rows.iter().filter(|row| keep(row, now)) {
+            let after: Vec<PrRef> = edges
+                .iter()
+                .filter(|edge| edge.to == row.pr && edge.kind != "pins" && open.contains(&edge.from))
+                .map(|edge| edge.from.clone())
+                .collect();
+            let names: Vec<String> = after.iter().map(short).collect();
+            let light = status::light(row, &names);
+            items.insert(
+                row.id,
+                PrItem {
+                    id: row.id,
+                    pr: row.pr.clone(),
+                    title: row.title.clone(),
+                    url: row.url.clone(),
+                    author: row.author.clone(),
+                    light,
+                    merge_mode: row.merge_mode.clone(),
+                    news: unseen.get(&row.id).copied().unwrap_or(0),
+                    waiting: status::waiting(row, activity.get(&row.id).unwrap_or(&no_activity), &me, now),
+                    blockers: match light {
+                        Light::Merged | Light::Closed | Light::Unknown | Light::Ready => Vec::new(),
+                        _ => status::blockers(row, &names),
+                    },
+                    after,
+                },
+            );
+        }
+        let order = chain_depths(&rows, &edges).into_iter().map(|(pr, depth)| (pr, depth)).collect();
+        Ok(Self { items, order })
+    }
+
+    #[cfg(test)]
+    pub fn item(&self, id: i64) -> Option<&PrItem> {
+        self.items.get(&id)
+    }
+
+    /// The rows of `tab`; groups named in `collapsed` show only their header.
+    pub fn rows(&self, store: &Store, tab: Tab, collapsed: &HashSet<String>) -> Result<Vec<Row>> {
+        match tab {
+            Tab::Groups | Tab::Review => self.group_rows(store, tab, collapsed),
+            Tab::Stale => {
+                let mut stale: Vec<&PrItem> = self.items.values().filter(|item| item.is_stale()).collect();
+                stale.sort_by_key(|item| (std::cmp::Reverse(item.waiting.map_or(0, |waiting| waiting.hours)), item.id));
+                Ok(stale.into_iter().cloned().map(Row::Pr).collect())
+            }
+            Tab::Activity => Ok(store
+                .events(false, 200)?
+                .into_iter()
+                .map(|event| Row::Event {
+                    pr: event.pr,
+                    kind: event.kind,
+                    actor: event.actor,
+                    summary: event.summary,
+                    at: event.at,
+                    seen: event.seen_by_user || event.own,
+                })
+                .collect()),
+        }
+    }
+
+    fn group_rows(&self, store: &Store, tab: Tab, collapsed: &HashSet<String>) -> Result<Vec<Row>> {
+        let mut sections: Vec<(String, String, Vec<i64>)> = Vec::new();
+        for group in store.groups()? {
+            if (group.kind == "review") == (tab == Tab::Review) {
+                sections.push((group.name, group.kind, store.group_members(group.id)?));
+            }
+        }
+        if tab == Tab::Groups {
+            sections.push(("Ungrouped".to_string(), "mine".to_string(), store.ungrouped()?));
+        }
+        let mut rows = Vec::new();
+        for (name, kind, ids) in sections {
+            let mut members: Vec<&PrItem> = ids.iter().filter_map(|id| self.items.get(id)).collect();
+            if members.is_empty() {
+                continue;
+            }
+            // Merge order first; members without an order keep the order they were added in.
+            members.sort_by_key(|item| self.order.get(&item.id).copied().unwrap_or(0));
+            let is_collapsed = collapsed.contains(&name);
+            rows.push(Row::Group {
+                light: members.iter().map(|item| item.light).max().unwrap_or(Light::Unknown),
+                members: members.len(),
+                news: members.iter().map(|item| item.news).sum(),
+                stale: members.iter().filter(|item| item.is_stale()).count(),
+                collapsed: is_collapsed,
+                name,
+                kind,
+            });
+            if !is_collapsed {
+                rows.extend(members.into_iter().cloned().map(Row::Pr));
+            }
+        }
+        Ok(rows)
+    }
+}
+
+/// Longest repository name shown in full on a row.
+const SHORT_NAME: usize = 12;
+
+/// `widgets#7`: the repository name without its owner; a long name becomes the initials of its words.
+pub fn short(pr: &PrRef) -> String {
+    let name = pr.name();
+    if name.chars().count() <= SHORT_NAME {
+        return format!("{name}#{}", pr.number);
+    }
+    let words: Vec<&str> = name.split(['-', '_', '.']).filter(|word| !word.is_empty()).collect();
+    let brief: String = if words.len() > 1 {
+        words.iter().filter_map(|word| word.chars().next()).flat_map(char::to_uppercase).collect()
+    } else {
+        name.chars().take(SHORT_NAME).collect()
+    };
+    format!("{brief}#{}", pr.number)
+}
+
+/// `01-02 03:04` in local time, from an RFC 3339 time; the text itself when it does not parse.
+pub fn local_time(time: &str) -> String {
+    DateTime::parse_from_rfc3339(time)
+        .map_or_else(|_| time.to_string(), |time| time.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
+}
+
+fn keep(row: &PrRow, now: DateTime<Utc>) -> bool {
+    if row.state == "OPEN" || row.polled_at.is_empty() {
+        return true;
+    }
+    DateTime::parse_from_rfc3339(&row.updated_at).map_or(true, |updated| now - updated.with_timezone(&Utc) < Duration::days(KEEP_FINISHED_DAYS))
+}
+
+/// For each pull request, how many others must merge before it along `merge_before` and `stacked_on` edges.
+fn chain_depths(rows: &[PrRow], edges: &[EdgeRow]) -> HashMap<i64, usize> {
+    let id_of: HashMap<&PrRef, i64> = rows.iter().map(|row| (&row.pr, row.id)).collect();
+    let before: Vec<(i64, i64)> = edges
+        .iter()
+        .filter(|edge| edge.kind != "pins")
+        .filter_map(|edge| Some((*id_of.get(&edge.from)?, *id_of.get(&edge.to)?)))
+        .collect();
+    let mut depth: HashMap<i64, usize> = rows.iter().map(|row| (row.id, 0)).collect();
+    // A chain is at most as long as the number of pull requests; a cycle stops there too.
+    for _ in 0..rows.len() {
+        let mut changed = false;
+        for (from, to) in &before {
+            let wanted = depth[from] + 1;
+            if depth[to] < wanted && wanted <= rows.len() {
+                depth.insert(*to, wanted);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    depth
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::github::tests::snapshot;
+    use crate::poller::apply;
+
+    pub fn now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2030-01-03T12:00:00Z").unwrap().with_timezone(&Utc)
+    }
+
+    /// A store with a chain of three pull requests in one group, one to review, and one ungrouped.
+    pub fn sample_store() -> Store {
+        let mut store = Store::in_memory().unwrap();
+        store.set_meta("login", "dev").unwrap();
+        let mut snapshots = Vec::new();
+        for (number, author) in [(1, "dev"), (2, "dev"), (3, "dev"), (4, "colleague"), (5, "dev")] {
+            let mut snapshot = snapshot("abc", "MERGEABLE", "SUCCESS");
+            snapshot.pr.number = number;
+            snapshot.author = author.to_string();
+            snapshot.title = format!("Change {number}");
+            snapshots.push(snapshot);
+        }
+        snapshots[0].review_decision = "APPROVED".to_string();
+        snapshots[0].merge_state = "CLEAN".to_string();
+        snapshots[0].unresolved_threads = 0;
+        snapshots[2].ci_state = "FAILURE".to_string();
+        apply(&mut store, &snapshots, "dev", "2030-01-02T03:00:00Z").unwrap();
+        let ids: Vec<i64> = snapshots.iter().map(|snapshot| store.pr_id(&snapshot.pr).unwrap().unwrap()).collect();
+        let chain = store.ensure_group("chain", "mine").unwrap();
+        // Added out of merge order on purpose.
+        for id in [ids[2], ids[0], ids[1]] {
+            store.add_to_group(chain, id).unwrap();
+        }
+        store.add_edge(ids[0], ids[1], "merge_before", "").unwrap();
+        store.add_edge(ids[1], ids[2], "stacked_on", "").unwrap();
+        let review = store.ensure_group("To review", "review").unwrap();
+        store.add_to_group(review, ids[3]).unwrap();
+        store
+    }
+
+    fn numbers(rows: &[Row]) -> Vec<i64> {
+        rows.iter().filter_map(|row| if let Row::Pr(item) = row { Some(item.pr.number) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_group_lists_its_members_in_merge_order_with_the_worst_light() {
+        let store = sample_store();
+        let board = Board::load(&store, now()).unwrap();
+        let rows = board.rows(&store, Tab::Groups, &HashSet::new()).unwrap();
+        assert_eq!(numbers(&rows), [1, 2, 3, 5]);
+        let Row::Group { name, light, members, .. } = &rows[0] else { panic!("expected a group header") };
+        assert_eq!((name.as_str(), *light, *members), ("chain", Light::Failing, 3));
+        let Row::Pr(first) = &rows[1] else { panic!("expected a pull request") };
+        assert_eq!(first.light, Light::Ready);
+        let Row::Pr(second) = &rows[2] else { panic!("expected a pull request") };
+        assert_eq!(second.after, [PrRef::parse("acme/widgets#1").unwrap()]);
+        assert!(second.blockers.contains(&"after widgets#1".to_string()));
+    }
+
+    #[test]
+    fn review_groups_have_their_own_tab_and_collapse_hides_members() {
+        let store = sample_store();
+        let board = Board::load(&store, now()).unwrap();
+        assert_eq!(numbers(&board.rows(&store, Tab::Review, &HashSet::new()).unwrap()), [4]);
+        let collapsed = HashSet::from(["chain".to_string()]);
+        assert_eq!(numbers(&board.rows(&store, Tab::Groups, &collapsed).unwrap()), [5]);
+    }
+
+    #[test]
+    fn stale_tab_lists_what_waits_too_long() {
+        let store = sample_store();
+        let board = Board::load(&store, now()).unwrap();
+        let rows = board.rows(&store, Tab::Stale, &HashSet::new()).unwrap();
+        // Every sample pull request has a review from 2030-01-02 that nobody answered.
+        assert_eq!(rows.len(), 5);
+        let Row::Pr(item) = &rows[0] else { panic!("expected a pull request") };
+        assert_eq!(item.waiting.unwrap().turn, status::Turn::Ours);
+    }
+
+    #[test]
+    fn long_merged_pull_requests_leave_the_board() {
+        let mut store = sample_store();
+        let mut merged = snapshot("abc", "MERGEABLE", "SUCCESS");
+        merged.pr.number = 5;
+        merged.author = "dev".to_string();
+        merged.state = "MERGED".to_string();
+        apply(&mut store, &[merged.clone()], "dev", "2030-01-02T04:00:00Z").unwrap();
+        let board = Board::load(&store, now()).unwrap();
+        assert_eq!(board.item(store.pr_id(&merged.pr).unwrap().unwrap()).unwrap().light, Light::Merged);
+        let later = now() + Duration::days(KEEP_FINISHED_DAYS);
+        assert!(Board::load(&store, later).unwrap().item(store.pr_id(&merged.pr).unwrap().unwrap()).is_none());
+    }
+
+    #[test]
+    fn long_repository_names_are_shortened_to_initials() {
+        assert_eq!(short(&PrRef::parse("acme/widgets#7").unwrap()), "widgets#7");
+        assert_eq!(short(&PrRef::parse("acme/big-data_pipeline.tools#7").unwrap()), "BDPT#7");
+        assert_eq!(short(&PrRef::parse("acme/supercalifragilistic#7").unwrap()), "supercalifra#7");
+    }
+
+    #[test]
+    fn a_cycle_of_edges_does_not_hang() {
+        let store = sample_store();
+        let (a, c) = (store.pr_id(&PrRef::parse("acme/widgets#1").unwrap()).unwrap().unwrap(), store.pr_id(&PrRef::parse("acme/widgets#3").unwrap()).unwrap().unwrap());
+        store.add_edge(c, a, "merge_before", "").unwrap();
+        assert!(Board::load(&store, now()).is_ok());
+    }
+}

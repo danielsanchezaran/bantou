@@ -9,13 +9,13 @@ left`.
 | Id | Request | Milestone | Status |
 |---|---|---|---|
 | R1 | A tool usable inside an organization, in a new repository that holds no company content | M0 | done (M0) |
-| R2 | A dashboard in TUI form | M2 | open |
-| R3 | PRs grouped semantically (the sets that sessions handle today) | M1, M2 | partly (M1): groups stored and listed; board in M2 |
-| R4 | A separate tab for PRs the user is asked to review | M2 | open |
+| R2 | A dashboard in TUI form | M2 | done (M2) |
+| R3 | PRs grouped semantically (the sets that sessions handle today) | M1, M2 | partly (M2): groups made by command; Claude proposing groups comes with M3 |
+| R4 | A separate tab for PRs the user is asked to review | M2 | done (M2) |
 | R5 | No webhooks; polling only | M1 | done (M1) |
-| R6 | See quickly whether things changed | M2 | open |
+| R6 | See quickly whether things changed | M2 | done (M2): blue count per PR and per group, cleared on open |
 | R7 | See quickly whether Claude needs the user's input; nothing gets missed | M3 | open |
-| R8 | PR chains and merge order | M1, M2 | partly (M1): edges stored, open predecessors block "ready"; board in M2 |
+| R8 | PR chains and merge order | M1, M2 | partly (M2): members shown in merge order, open predecessors block "ready"; pin checks in M6 |
 | R9 | A space for meta questions across PRs (merge order, cross-PR decisions) | M3 | open |
 | R10 | Embedded Claude conversation; the real Claude Code, no other harness | M7 | open |
 | R11 | Get in context for one PR, or the whole picture | M3 | open |
@@ -27,11 +27,11 @@ left`.
 | R17 | Slack through Claude's connector | M5 | open |
 | R18 | Review rules per project (AGENTS.md and others), with a default ruleset when there are none | M6 | open |
 | R19 | A developer session opens a PR and the monitor takes over the conversation, with as little friction as possible | M4 | open |
-| R20 | Visual communication with colour: green for healthy, a ready-to-merge mark, purple for merging and merged; little text | M2 | open |
+| R20 | Visual communication with colour: green for healthy, a ready-to-merge mark, purple for merging and merged; little text | M2 | partly (M2): lights, ready mark, purple for merged, merge-mode letter; "merging" and the orange needs-you mark come with M3 and M6 |
 | R21 | "Fix it" about a PR goes to that PR's developer session; the monitor is only a middleman | M4 | open |
 | R22 | Replies, on GitHub and on Slack, come from the Claude with the right context | M4, M5 | open |
 | R23 | Information and decisions made in Slack are captured | M5 | open |
-| R24 | Markers for stale PRs or groups, and for points not fully addressed | M2, M6 | open |
+| R24 | Markers for stale PRs or groups, and for points not fully addressed | M2, M6 | partly (M2): whose turn and for how long, stale mark, stale count per group, Stale tab; open threads counted; per-point tracking in M6 |
 | R25 | Named `bantou`, written in Rust | M0 | done (M0) |
 | R26 | Covers what the current monitor sessions do (design section 17) | M1 to M8 | open |
 | R27 | Slack is read cheaply (one search per channel, helper, adaptive interval) | M5 | open |

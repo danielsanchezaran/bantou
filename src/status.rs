@@ -1,6 +1,8 @@
 //! The one overall state the board shows for a pull request.
 
-use crate::store::PrRow;
+use chrono::{DateTime, Utc};
+
+use crate::store::{Activity, PrRow};
 
 /// The colour of a pull request's row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -81,6 +83,68 @@ pub fn light(row: &PrRow, open_predecessors: &[String]) -> Light {
     }
 }
 
+/// Whose move it is on an open pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// Someone answered or pushed and the user's side has not reacted.
+    Ours,
+    /// The user's side acted last and waits for the others.
+    Theirs,
+}
+
+/// Whose turn it is and for how long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiting {
+    pub turn: Turn,
+    pub hours: i64,
+}
+
+/// Hours after which an unanswered pull request is marked stale when it is our turn.
+pub const STALE_OURS_HOURS: i64 = 4;
+/// Hours after which it is marked stale when it is the others' turn.
+pub const STALE_THEIRS_HOURS: i64 = 48;
+
+impl Waiting {
+    pub fn is_stale(&self) -> bool {
+        match self.turn {
+            Turn::Ours => self.hours >= STALE_OURS_HOURS,
+            Turn::Theirs => self.hours >= STALE_THEIRS_HOURS,
+        }
+    }
+
+    /// `5h` below two days, `3d` from there.
+    pub fn age(&self) -> String {
+        if self.hours < 48 {
+            format!("{}h", self.hours)
+        } else {
+            format!("{}d", self.hours / 24)
+        }
+    }
+}
+
+fn parse(time: &Option<String>) -> Option<DateTime<Utc>> {
+    time.as_deref().and_then(|text| DateTime::parse_from_rfc3339(text).ok()).map(|time| time.with_timezone(&Utc))
+}
+
+/// Whose turn it is on `row`, from the last activity of each side.
+///
+/// A push counts for the author's side: ours on the user's own pull request, theirs on one the
+/// user reviews. Closed, merged and draft pull requests wait for nobody.
+pub fn waiting(row: &PrRow, activity: &Activity, me: &str, now: DateTime<Utc>) -> Option<Waiting> {
+    if row.state != "OPEN" || row.is_draft {
+        return None;
+    }
+    let (own, others, head) = (parse(&activity.own), parse(&activity.others), parse(&activity.head));
+    let (ours, theirs) = if row.author == me { (own.max(head), others) } else { (own, others.max(head)) };
+    let (turn, since) = match (ours, theirs) {
+        (None, None) => return None,
+        (ours, Some(theirs)) if ours.map_or(true, |ours| theirs > ours) => (Turn::Ours, theirs),
+        (Some(ours), _) => (Turn::Theirs, ours),
+        (None, Some(theirs)) => (Turn::Ours, theirs),
+    };
+    Some(Waiting { turn, hours: (now - since).num_hours().max(0) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +188,42 @@ mod tests {
         assert_eq!(light(&row(|row| row.ci_state = "PENDING".into()), &[]), Light::Pending);
         assert_eq!(light(&row(|row| row.is_draft = true), &[]), Light::Draft);
         assert_eq!(light(&row(|row| row.state = "MERGED".into()), &[]), Light::Merged);
+    }
+
+    fn at(hour: u32) -> Option<String> {
+        Some(format!("2030-01-02T{hour:02}:00:00Z"))
+    }
+
+    fn noon_next_day() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2030-01-03T12:00:00Z").unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn a_review_after_our_push_makes_it_our_turn() {
+        let mine = row(|row| row.author = "dev".into());
+        let activity = Activity { own: None, others: at(10), head: at(8) };
+        let waiting = waiting(&mine, &activity, "dev", noon_next_day()).unwrap();
+        assert_eq!((waiting.turn, waiting.hours), (Turn::Ours, 26));
+        assert!(waiting.is_stale());
+        assert_eq!(waiting.age(), "26h");
+    }
+
+    #[test]
+    fn our_push_after_a_review_hands_the_turn_back() {
+        let mine = row(|row| row.author = "dev".into());
+        let activity = Activity { own: None, others: at(10), head: at(11) };
+        let waiting = waiting(&mine, &activity, "dev", noon_next_day()).unwrap();
+        assert_eq!(waiting.turn, Turn::Theirs);
+        assert!(!waiting.is_stale());
+    }
+
+    #[test]
+    fn on_a_reviewed_pull_request_their_push_is_our_turn() {
+        let theirs = row(|row| row.author = "colleague".into());
+        let activity = Activity { own: at(9), others: None, head: at(11) };
+        assert_eq!(waiting(&theirs, &activity, "dev", noon_next_day()).unwrap().turn, Turn::Ours);
+        let merged = row(|row| row.state = "MERGED".into());
+        assert_eq!(waiting(&merged, &activity, "dev", noon_next_day()), None);
     }
 
     #[test]

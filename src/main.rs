@@ -5,6 +5,8 @@ mod model;
 mod poller;
 mod status;
 mod store;
+mod tui;
+mod view;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -18,7 +20,7 @@ use store::{PrRow, Store};
 #[command(name = "bantou", version, about = "A terminal desk for monitoring pull requests with Claude Code")]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -53,6 +55,8 @@ enum Command {
         #[arg(long, default_value = "")]
         detail: String,
     },
+    /// Open the desk (the default)
+    Desk,
     /// Print every pull request by group, with its state
     Status,
     /// Print recent events
@@ -111,7 +115,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load()?;
     let mut store = Store::open(&config::store_path()?)?;
-    match cli.command {
+    match cli.command.unwrap_or(Command::Desk) {
         Command::Poll { once: true } => {
             let report = poller::poll_once(&mut store, &config)?;
             println!("polled {}, {} new events", report.polled, report.new_events);
@@ -150,6 +154,7 @@ fn main() -> Result<()> {
         Command::Edge { from, kind, to, detail } => {
             store.add_edge(store.require_pr_id(&from)?, store.require_pr_id(&to)?, &kind, &detail)?;
         }
+        Command::Desk => tui::run(&store)?,
         Command::Status => print_status(&store)?,
         Command::Events { unseen, limit } => {
             for event in store.events(unseen, limit)? {

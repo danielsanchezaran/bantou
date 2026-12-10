@@ -95,6 +95,20 @@ pub const GROUP_KINDS: &[&str] = &["mine", "review", "depends"];
 /// Edge kinds; `from` must merge before `to`, `to` is stacked on `from`, or `to` pins a commit of `from`.
 pub const EDGE_KINDS: &[&str] = &["merge_before", "stacked_on", "pins"];
 
+/// What happens when a pull request becomes ready: the user merges, the monitor asks, or the monitor merges.
+pub const MERGE_MODES: &[&str] = &["manual", "ask", "auto"];
+
+/// Times of the last activity on a pull request, by side.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Activity {
+    /// Last comment or review by the user.
+    pub own: Option<String>,
+    /// Last comment or review by anyone else.
+    pub others: Option<String>,
+    /// Last new head commit.
+    pub head: Option<String>,
+}
+
 /// One row of `pr`: the last stored state of a pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrRow {
@@ -201,6 +215,20 @@ fn pr_from_row(row: &Row<'_>) -> rusqlite::Result<PrRow> {
         watch: row.get(21)?,
         merge_mode: row.get(22)?,
         polled_at: row.get::<_, Option<String>>(23)?.unwrap_or_default(),
+    })
+}
+
+fn event_from_row(row: &Row<'_>) -> rusqlite::Result<EventRow> {
+    Ok(EventRow {
+        id: row.get(0)?,
+        pr: PrRef { repo: row.get(1)?, number: row.get(2)? },
+        kind: row.get(3)?,
+        actor: row.get(4)?,
+        summary: row.get(5)?,
+        url: row.get(6)?,
+        at: row.get(7)?,
+        own: row.get(8)?,
+        seen_by_user: row.get(9)?,
     })
 }
 
@@ -373,21 +401,8 @@ impl Store {
              FROM pr_event e JOIN pr p ON p.id = e.pr_id WHERE (?1 = 0 OR e.seen_by_user = 0) \
              ORDER BY e.at DESC, e.id DESC LIMIT ?2",
         )?;
-        let rows = statement
-            .query_map(params![unseen_only, limit as i64], |row| {
-                Ok(EventRow {
-                    id: row.get(0)?,
-                    pr: PrRef { repo: row.get(1)?, number: row.get(2)? },
-                    kind: row.get(3)?,
-                    actor: row.get(4)?,
-                    summary: row.get(5)?,
-                    url: row.get(6)?,
-                    at: row.get(7)?,
-                    own: row.get(8)?,
-                    seen_by_user: row.get(9)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows =
+            statement.query_map(params![unseen_only, limit as i64], event_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -398,6 +413,37 @@ impl Store {
             .prepare("SELECT pr_id, COUNT(*) FROM pr_event WHERE seen_by_user = 0 AND own = 0 GROUP BY pr_id")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// For each pull request, when its last comment or review by the user, by others, and its last new head were.
+    pub fn activity(&self) -> Result<std::collections::HashMap<i64, Activity>> {
+        let mut statement = self.conn.prepare(
+            "SELECT pr_id, \
+             MAX(CASE WHEN own = 1 AND kind IN ('review', 'comment', 'review_comment') THEN at END), \
+             MAX(CASE WHEN own = 0 AND kind IN ('review', 'comment', 'review_comment') THEN at END), \
+             MAX(CASE WHEN kind = 'new_head' THEN at END) FROM pr_event GROUP BY pr_id",
+        )?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, Activity { own: row.get(1)?, others: row.get(2)?, head: row.get(3)? })))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Events of one pull request, newest first.
+    pub fn pr_events(&self, pr_id: i64, limit: usize) -> Result<Vec<EventRow>> {
+        let mut statement = self.conn.prepare(
+            "SELECT e.id, p.repo, p.number, e.kind, e.actor, e.summary, e.url, e.at, e.own, e.seen_by_user \
+             FROM pr_event e JOIN pr p ON p.id = e.pr_id WHERE e.pr_id = ?1 ORDER BY e.at DESC, e.id DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![pr_id, limit as i64], event_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Sets how a ready pull request is merged: `manual`, `ask` or `auto`.
+    pub fn set_merge_mode(&self, pr_id: i64, mode: &str) -> Result<()> {
+        anyhow::ensure!(MERGE_MODES.contains(&mode), "unknown merge mode `{mode}`; use one of {MERGE_MODES:?}");
+        self.conn.execute("UPDATE pr SET merge_mode = ?2 WHERE id = ?1", params![pr_id, mode])?;
+        Ok(())
     }
 
     /// Marks every event of `pr_id` as seen by the user.
