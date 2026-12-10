@@ -20,7 +20,6 @@ use crate::status::{Light, Turn, Waiting};
 use crate::poller::now;
 use crate::sessions::TaskMark;
 use crate::store::{ItemRow, Store, MERGE_MODES};
-use crate::tools::apply_action;
 use crate::view::{local_time, short, Board, PrItem, Row, Tab};
 
 const ORANGE: Color = Color::Rgb(255, 140, 0);
@@ -247,14 +246,6 @@ impl App {
     fn answer(&mut self, store: &Store, answer: &str) -> Result<()> {
         let Some(item) = self.items.get(self.item_selected).filter(|item| item.status == "open") else { return Ok(()) };
         store.answer_item(item.id, answer, "inbox", &now())?;
-        if item.action.contains("\"do\":\"group\"") {
-            // A proposed group is carried out by the desk itself, so nothing is left for the monitor to do.
-            // Every other answer, a merge go included, goes to the monitor.
-            if answer == "accept" {
-                apply_action(store, &item.action)?;
-            }
-            store.close_item(item.id, if answer == "accept" { "done" } else { "dropped" })?;
-        }
         Ok(())
     }
 
@@ -780,19 +771,6 @@ mod tests {
         }
         // While typing, `q`, digits and `x` are text, not commands.
         assert_eq!(store.item(id).unwrap().unwrap().answer, "q1");
-    }
-
-    #[test]
-    fn accepting_a_proposed_group_creates_it() {
-        let mut store = sample_store();
-        crate::tools::call(&mut store, &crate::config::Config::default(), "monitor","propose_group", &serde_json::json!({ "name": "pair", "prs": ["acme/widgets#5"], "reason": "r" })).unwrap();
-        let mut app = App::new();
-        app.refresh(&store).unwrap();
-        app.on_key(&store, KeyCode::Char('i')).unwrap();
-        app.on_key(&store, KeyCode::Char('1')).unwrap();
-        assert!(store.group_by_name("pair").unwrap().is_some());
-        assert!(app.items.is_empty());
-        assert_eq!(app.pane, Pane::Board);
     }
 
     #[test]

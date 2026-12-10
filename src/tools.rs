@@ -251,19 +251,21 @@ pub fn tools() -> Vec<Tool> {
             schema: object(json!({ "name": { "type": "string" }, "github": { "type": "string" }, "slack": { "type": "string" }, "note": { "type": "string" } }), &[]),
         },
         Tool {
-            name: "propose_group",
-            description: "Propose a group of related pull requests and their merge order. The user confirms it in the inbox; nothing changes before that.",
+            name: "set_groups",
+            description: "Arrange the board: you decide which pull requests belong together, and it takes effect at once. Each group given gets exactly the members listed, in that order; a group with no `prs` is removed. `replace_all` first removes every group, so the board is only what you give (with no groups: every pull request on its own). Regroup whenever the user asks for another arrangement.",
             schema: object(
                 json!({
-                    "name": { "type": "string" },
-                    "kind": { "type": "string", "enum": crate::store::GROUP_KINDS, "description": "mine: the user's own work, also when the chain holds a few pull requests of others; review: pull requests the user reviews; depends: others' work the user's work waits for" },
-                    "prs": { "type": "array", "items": { "type": "string" }, "description": "Members, in merge order" },
-                    "edges": { "type": "array", "description": "`from` is always the one that comes first: from merge_before to; from base_of to (to is stacked on from); from pinned_by to (to pins a commit of from)", "items": { "type": "object", "properties": {
-                        "from": { "type": "string" }, "kind": { "type": "string", "enum": crate::store::EDGE_KINDS }, "to": { "type": "string" }
-                    }, "required": ["from", "kind", "to"] } },
-                    "reason": { "type": "string", "description": "One sentence: why these belong together" }
+                    "groups": { "type": "array", "items": { "type": "object", "properties": {
+                        "name": { "type": "string" },
+                        "kind": { "type": "string", "enum": crate::store::GROUP_KINDS, "description": "mine: the user's own work, also when the chain holds a few pull requests of others; review: pull requests the user reviews; depends: others' work the user's work waits for" },
+                        "prs": { "type": "array", "items": { "type": "string" }, "description": "Members, in the order to show them" },
+                        "edges": { "type": "array", "description": "`from` is always the one that comes first: from merge_before to; from base_of to (to is stacked on from); from pinned_by to (to pins a commit of from)", "items": { "type": "object", "properties": {
+                            "from": { "type": "string" }, "kind": { "type": "string", "enum": crate::store::EDGE_KINDS }, "to": { "type": "string" }
+                        }, "required": ["from", "kind", "to"] } }
+                    }, "required": ["name", "prs"] } },
+                    "replace_all": { "type": "boolean" }
                 }),
-                &["name", "prs", "reason"],
+                &["groups"],
             ),
         },
     ]
@@ -469,7 +471,6 @@ fn pr_details(store: &Store, pr: &PrRef, events: u64) -> Result<Value> {
         "checks_passed": passed,
         "checks_not_passed": not_passed,
         "notes": store.notes(&reference)?.into_iter().map(|(at, by, text)| json!({ "at": at, "by": by, "text": text })).collect::<Vec<_>>(),
-        // A group that is only proposed is the inbox's matter, not a fact about the pull request.
         "open_items": store.items(Some("open"))?.into_iter().filter(|item| item.refs.contains(&reference) && !item.action.contains("\"do\":\"group\""))
             .map(|item| json!({ "id": item.id, "kind": item.kind, "title": item.title })).collect::<Vec<_>>(),
         "recent_events": store.pr_events(id, events as usize)?.iter().map(event_json).collect::<Vec<_>>(),
@@ -511,31 +512,6 @@ fn group_details(store: &Store, name: &str) -> Result<Value> {
     let notes: Vec<Value> =
         store.notes(&format!("group:{name}"))?.into_iter().map(|(at, by, text)| json!({ "at": at, "by": by, "text": text })).collect();
     Ok(json!({ "group": group.name, "kind": group.kind, "prs": members, "edges": edges, "notes": notes }))
-}
-
-/// Applies the stored action of an accepted proposal. Today the only action creates a group.
-pub fn apply_action(store: &Store, action: &str) -> Result<()> {
-    let action: Value = serde_json::from_str(action).context("the item's action is not valid JSON")?;
-    match action["do"].as_str() {
-        Some("group") => {
-            let now = now();
-            let kind = match optional_text(&action, "kind") {
-                "" => "mine",
-                kind => kind,
-            };
-            let group = store.ensure_group(text(&action, "name")?, kind)?;
-            for pr in list(&action, "prs") {
-                store.add_to_group(group, store.add_pr(&PrRef::parse(&pr)?, &now)?)?;
-            }
-            for edge in action["edges"].as_array().cloned().unwrap_or_default() {
-                let from = store.add_pr(&PrRef::parse(text(&edge, "from")?)?, &now)?;
-                let to = store.add_pr(&PrRef::parse(text(&edge, "to")?)?, &now)?;
-                store.add_edge(from, to, text(&edge, "kind")?, "")?;
-            }
-            Ok(())
-        }
-        other => bail!("unknown action {other:?}"),
-    }
 }
 
 /// Runs the tool `name` with `args`; `session` names the caller in what it writes.
@@ -821,24 +797,34 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             }
             Ok(json!({ "watching": pr.to_string() }))
         }
-        "propose_group" => {
-            let prs = list(args, "prs");
-            anyhow::ensure!(!prs.is_empty(), "a group needs at least one pull request");
-            for pr in &prs {
-                PrRef::parse(pr)?;
+        "set_groups" => {
+            let now = now();
+            if args.get("replace_all").and_then(Value::as_bool) == Some(true) {
+                store.delete_groups(None)?;
             }
-            let name = text(args, "name")?;
-            let action = json!({ "do": "group", "name": name, "kind": optional_text(args, "kind"), "prs": prs, "edges": args.get("edges").cloned().unwrap_or(json!([])) });
-            let item = NewItem {
-                kind: "decide".to_string(),
-                title: format!("Group `{name}`: {} pull requests", prs.len()),
-                body: format!("{}\n\n{}", text(args, "reason")?, prs.join("\n")),
-                options: vec!["accept".to_string(), "reject".to_string()],
-                refs: prs,
-                action: action.to_string(),
-                created_by: session.to_string(),
-            };
-            Ok(json!({ "id": store.add_item(&item, &now())?, "note": "waiting for the user to accept in the inbox" }))
+            let groups = args["groups"].as_array().context("`groups` is a list")?;
+            for group in groups {
+                let name = text(group, "name")?;
+                store.delete_groups(Some(name))?;
+                let prs = list(group, "prs");
+                if prs.is_empty() {
+                    continue;
+                }
+                let kind = match optional_text(group, "kind") {
+                    "" => "mine",
+                    kind => kind,
+                };
+                let id = store.ensure_group(name, kind)?;
+                for pr in prs {
+                    store.add_to_group(id, store.add_pr(&PrRef::parse(&pr)?, &now)?)?;
+                }
+                for edge in group["edges"].as_array().cloned().unwrap_or_default() {
+                    let from = store.add_pr(&PrRef::parse(text(&edge, "from")?)?, &now)?;
+                    let to = store.add_pr(&PrRef::parse(text(&edge, "to")?)?, &now)?;
+                    store.add_edge(from, to, text(&edge, "kind")?, "")?;
+                }
+            }
+            Ok(json!({ "groups": store.groups()?.into_iter().map(|group| group.name).collect::<Vec<_>>() }))
         }
         _ => bail!("unknown tool `{name}`"),
     }
@@ -1021,20 +1007,19 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
     }
 
     #[test]
-    fn a_proposed_group_exists_only_after_the_user_accepts() {
+    fn the_agent_arranges_the_groups_and_can_take_them_all_apart() {
         let mut store = sample_store();
-        let id = run(
-            &mut store,
-            "propose_group",
-            json!({ "name": "new", "prs": ["acme/widgets#5", "acme/gears#9"], "reason": "same feature",
-                    "edges": [{ "from": "acme/gears#9", "kind": "merge_before", "to": "acme/widgets#5" }] }),
-        )["id"].as_i64().unwrap();
-        assert!(store.group_by_name("new").unwrap().is_none());
-        let item = store.item(id).unwrap().unwrap();
-        apply_action(&store, &item.action).unwrap();
+        let new = json!({ "name": "new", "prs": ["acme/widgets#5", "acme/gears#9"],
+                          "edges": [{ "from": "acme/gears#9", "kind": "merge_before", "to": "acme/widgets#5" }] });
+        run(&mut store, "set_groups", json!({ "groups": [new] }));
         let group = run(&mut store, "get_group", json!({ "name": "new" }));
         assert_eq!(group["edges"][0]["from"], "acme/gears#9");
         assert_eq!(group["prs"].as_array().unwrap().len(), 2);
+        // The same name again sets the members anew; no groups with `replace_all` leaves every pull request alone.
+        run(&mut store, "set_groups", json!({ "groups": [{ "name": "new", "prs": ["acme/widgets#5"] }] }));
+        assert_eq!(run(&mut store, "get_group", json!({ "name": "new" }))["prs"].as_array().unwrap().len(), 1);
+        run(&mut store, "set_groups", json!({ "groups": [], "replace_all": true }));
+        assert!(store.groups().unwrap().is_empty());
     }
 
     #[test]

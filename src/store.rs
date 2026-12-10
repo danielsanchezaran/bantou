@@ -715,6 +715,15 @@ impl Store {
         Ok(self.conn.query_row("SELECT id FROM grp WHERE name = ?1", params![name], |row| row.get(0))?)
     }
 
+    /// Removes the group `name`, or every group; the pull requests stay watched.
+    pub fn delete_groups(&self, name: Option<&str>) -> Result<()> {
+        match name {
+            Some(name) => self.conn.execute("DELETE FROM grp WHERE name = ?1", params![name])?,
+            None => self.conn.execute("DELETE FROM grp", [])?,
+        };
+        Ok(())
+    }
+
     pub fn groups(&self) -> Result<Vec<GroupRow>> {
         let mut statement = self.conn.prepare("SELECT id, name, kind, description FROM grp ORDER BY position, id")?;
         let rows = statement

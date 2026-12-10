@@ -10,7 +10,7 @@ left`.
 |---|---|---|---|
 | R1 | A tool usable inside an organization, in a new repository that holds no company content | M0 | done (M0) |
 | R2 | A dashboard in TUI form | M2 | done (M2) |
-| R3 | PRs grouped semantically (the sets that sessions handle today) | M1, M2 | done (M3): groups made by command, or proposed by Claude and accepted in the inbox |
+| R3 | PRs grouped semantically (the sets that sessions handle today) | M1, M2 | done (M3): groups made by command or arranged by the agent with `set_groups`, at once, and rearranged whenever the user asks |
 | R4 | A separate tab for PRs the user is asked to review | M2 | done (M2) |
 | R5 | No webhooks; polling only | M1 | done (M1) |
 | R6 | See quickly whether things changed | M2 | done (M2): blue count per PR and per group, cleared on open |

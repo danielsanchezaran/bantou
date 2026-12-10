@@ -568,7 +568,7 @@ Read: `get_focus`, `list_groups`, `get_group`, `get_pr` (state, events since las
 threads, owner, tasks, checks), `get_overview` (everything changed since a time), `list_items`,
 `list_sessions`, `get_policy`, `wait_for_changes` (returns when events, answers or tasks arrive).
 
-Write: `add_item`, `close_item`, `add_note`, `propose_group`, `set_edge`, `link_thread`,
+Write: `add_item`, `close_item`, `add_note`, `set_groups`, `set_edge`, `link_thread`,
 `record_thread_replies`, `mark_seen`, `register_session`, `assign_owner`, `send_task`,
 `handoff_pr`, `ack_task`, `finish_task`, `set_merge_mode`, `record_review` (findings against a head), `propose_policy_change`.
 
