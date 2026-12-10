@@ -88,7 +88,104 @@ CREATE TABLE edge (
   PRIMARY KEY (from_pr, to_pr, kind)
 );
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"#, r#"
+CREATE TABLE item (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  options TEXT NOT NULL DEFAULT '[]',
+  refs TEXT NOT NULL DEFAULT '[]',
+  action TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  answer TEXT NOT NULL DEFAULT '',
+  answer_source TEXT NOT NULL DEFAULT '',
+  answered_at TEXT NOT NULL DEFAULT '',
+  delivered INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE note (
+  id INTEGER PRIMARY KEY,
+  target TEXT NOT NULL,
+  text TEXT NOT NULL,
+  by TEXT NOT NULL DEFAULT '',
+  at TEXT NOT NULL
+);
 "#];
+
+/// Inbox item kinds: a decision, a post to approve, a merge go, a question across pull requests,
+/// something to know, and something that stops the monitor.
+pub const ITEM_KINDS: &[&str] = &["decide", "approve_post", "merge_go", "meta", "fyi", "blocked"];
+
+/// One inbox item.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ItemRow {
+    pub id: i64,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    /// Answers offered to the user; empty means free text.
+    pub options: Vec<String>,
+    /// What the item is about: `owner/name#number` or `group:<name>`.
+    pub refs: Vec<String>,
+    /// JSON the desk applies when the user accepts, or empty.
+    pub action: String,
+    pub created_by: String,
+    pub created_at: String,
+    /// `open`, `answered`, `done` or `dropped`.
+    pub status: String,
+    /// The user's words, verbatim.
+    pub answer: String,
+    /// `inbox` or `chat`.
+    pub answer_source: String,
+    pub answered_at: String,
+}
+
+/// An inbox item to create.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewItem {
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub options: Vec<String>,
+    pub refs: Vec<String>,
+    pub action: String,
+    pub created_by: String,
+}
+
+/// The answers the desk offers when an item brings none.
+pub fn default_options(kind: &str) -> Vec<String> {
+    let options: &[&str] = match kind {
+        "approve_post" => &["post", "drop"],
+        "merge_go" => &["go", "hold"],
+        "fyi" => &["ok"],
+        _ => &[],
+    };
+    options.iter().map(|option| option.to_string()).collect()
+}
+
+fn item_from_row(row: &Row<'_>) -> rusqlite::Result<ItemRow> {
+    let list = |text: String| serde_json::from_str::<Vec<String>>(&text).unwrap_or_default();
+    Ok(ItemRow {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        title: row.get(2)?,
+        body: row.get(3)?,
+        options: list(row.get(4)?),
+        refs: list(row.get(5)?),
+        action: row.get(6)?,
+        created_by: row.get(7)?,
+        created_at: row.get(8)?,
+        status: row.get(9)?,
+        answer: row.get(10)?,
+        answer_source: row.get(11)?,
+        answered_at: row.get(12)?,
+    })
+}
+
+const ITEM_COLUMNS: &str =
+    "id, kind, title, body, options, refs, action, created_by, created_at, status, answer, answer_source, answered_at";
 
 /// Group kinds: the user's own work, pull requests to review, and others' work a chain depends on.
 pub const GROUP_KINDS: &[&str] = &["mine", "review", "depends"];
@@ -525,6 +622,129 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Adds an inbox item; an item without options gets the defaults of its kind.
+    pub fn add_item(&self, item: &NewItem, now: &str) -> Result<i64> {
+        anyhow::ensure!(ITEM_KINDS.contains(&item.kind.as_str()), "unknown item kind `{}`; use one of {ITEM_KINDS:?}", item.kind);
+        anyhow::ensure!(!item.title.trim().is_empty(), "an item needs a title");
+        let options = if item.options.is_empty() { default_options(&item.kind) } else { item.options.clone() };
+        self.conn.execute(
+            "INSERT INTO item (kind, title, body, options, refs, action, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                item.kind,
+                item.title,
+                item.body,
+                serde_json::to_string(&options)?,
+                serde_json::to_string(&item.refs)?,
+                item.action,
+                item.created_by,
+                now
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Inbox items, oldest first; with a status, only those in it.
+    pub fn items(&self, status: Option<&str>) -> Result<Vec<ItemRow>> {
+        let mut statement = self
+            .conn
+            .prepare(&format!("SELECT {ITEM_COLUMNS} FROM item WHERE (?1 IS NULL OR status = ?1) ORDER BY created_at, id"))?;
+        let rows = statement.query_map(params![status], item_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn item(&self, id: i64) -> Result<Option<ItemRow>> {
+        Ok(self.conn.query_row(&format!("SELECT {ITEM_COLUMNS} FROM item WHERE id = ?1"), params![id], item_from_row).optional()?)
+    }
+
+    /// Records the user's answer to an open item, word for word. `source` is `inbox` or `chat`.
+    pub fn answer_item(&self, id: i64, answer: &str, source: &str, now: &str) -> Result<()> {
+        anyhow::ensure!(matches!(source, "inbox" | "chat"), "an answer comes from `inbox` or `chat`, not `{source}`");
+        // An answer the monitor recorded from the chat is already known to it.
+        let changed = self.conn.execute(
+            "UPDATE item SET status = 'answered', answer = ?2, answer_source = ?3, answered_at = ?4, delivered = ?5 \
+             WHERE id = ?1 AND status = 'open'",
+            params![id, answer, source, now, source == "chat"],
+        )?;
+        anyhow::ensure!(changed == 1, "item {id} is not open");
+        Ok(())
+    }
+
+    /// Closes an item as `done` (the monitor acted on the answer) or `dropped` (no longer needed).
+    pub fn close_item(&self, id: i64, status: &str) -> Result<()> {
+        anyhow::ensure!(matches!(status, "done" | "dropped"), "an item closes as `done` or `dropped`, not `{status}`");
+        let changed = self.conn.execute(
+            "UPDATE item SET status = ?2, delivered = 1 WHERE id = ?1 AND status IN ('open', 'answered')",
+            params![id, status],
+        )?;
+        anyhow::ensure!(changed == 1, "item {id} is already closed or does not exist");
+        Ok(())
+    }
+
+    /// Answers the monitor has not received yet; they count as received from now on.
+    pub fn take_answers(&mut self) -> Result<Vec<ItemRow>> {
+        let tx = self.conn.transaction()?;
+        let rows = {
+            let mut statement = tx.prepare(&format!(
+                "SELECT {ITEM_COLUMNS} FROM item WHERE status = 'answered' AND delivered = 0 ORDER BY answered_at, id"
+            ))?;
+            let rows = statement.query_map([], item_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        tx.execute("UPDATE item SET delivered = 1 WHERE status = 'answered' AND delivered = 0", [])?;
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    /// Events the monitor has not received yet, oldest first, own actions left out; they count as received from now on.
+    pub fn take_events(&mut self) -> Result<Vec<EventRow>> {
+        let tx = self.conn.transaction()?;
+        let rows = {
+            let mut statement = tx.prepare(
+                "SELECT e.id, p.repo, p.number, e.kind, e.actor, e.summary, e.url, e.at, e.own, e.seen_by_user \
+                 FROM pr_event e JOIN pr p ON p.id = e.pr_id WHERE e.seen_by_monitor = 0 AND e.own = 0 ORDER BY e.at, e.id",
+            )?;
+            let rows = statement.query_map([], event_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        tx.execute("UPDATE pr_event SET seen_by_monitor = 1 WHERE seen_by_monitor = 0", [])?;
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    /// Whether anything waits for the monitor: an event by others or an answer of the user.
+    pub fn monitor_has_news(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pr_event WHERE seen_by_monitor = 0 AND own = 0) \
+             OR EXISTS (SELECT 1 FROM item WHERE status = 'answered' AND delivered = 0)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Keeps a short fact about a pull request (`owner/name#number`) or a group (`group:<name>`).
+    pub fn add_note(&self, target: &str, text: &str, by: &str, now: &str) -> Result<()> {
+        self.conn.execute("INSERT INTO note (target, text, by, at) VALUES (?1, ?2, ?3, ?4)", params![target, text, by, now])?;
+        Ok(())
+    }
+
+    /// Notes about `target`, oldest first, as (time, author, text).
+    pub fn notes(&self, target: &str) -> Result<Vec<(String, String, String)>> {
+        let mut statement = self.conn.prepare("SELECT at, by, text FROM note WHERE target = ?1 ORDER BY at, id")?;
+        let rows = statement
+            .query_map(params![target], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn group_by_name(&self, name: &str) -> Result<Option<GroupRow>> {
+        Ok(self
+            .conn
+            .query_row("SELECT id, name, kind, description FROM grp WHERE name = ?1", params![name], |row| {
+                Ok(GroupRow { id: row.get(0)?, name: row.get(1)?, kind: row.get(2)?, description: row.get(3)? })
+            })
+            .optional()?)
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {

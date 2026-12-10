@@ -1,10 +1,12 @@
 mod config;
 mod diff;
 mod github;
+mod mcp;
 mod model;
 mod poller;
 mod status;
 mod store;
+mod tools;
 mod tui;
 mod view;
 
@@ -33,6 +35,18 @@ enum Command {
     },
     /// Search GitHub for pull requests to watch, as configured
     Discover,
+    /// Serve the desk's tools to a Claude Code session over standard input and output
+    Mcp {
+        /// How this session is named in what it writes
+        #[arg(long, default_value = "monitor")]
+        session: String,
+    },
+    /// Return when something waits for the monitor: an event by others or an answer of the user
+    Wait {
+        /// Give up after this many seconds
+        #[arg(long, default_value_t = 3600)]
+        timeout: u64,
+    },
     /// Watch or forget pull requests
     Pr {
         #[command(subcommand)]
@@ -153,6 +167,18 @@ fn main() -> Result<()> {
         }
         Command::Edge { from, kind, to, detail } => {
             store.add_edge(store.require_pr_id(&from)?, store.require_pr_id(&to)?, &kind, &detail)?;
+        }
+        Command::Mcp { session } => mcp::serve(&mut store, &session)?,
+        Command::Wait { timeout } => {
+            let started = std::time::Instant::now();
+            while !store.monitor_has_news()? {
+                if started.elapsed().as_secs() >= timeout {
+                    println!("nothing new");
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            println!("changes are waiting: call get_changes");
         }
         Command::Desk => tui::run(&store)?,
         Command::Status => print_status(&store)?,
