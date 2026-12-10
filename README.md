@@ -110,18 +110,22 @@ bantou edge owner/name#12 merge_before owner/name#13
 
 ## Codex and other agents
 
-An agent without Claude Code's hooks joins under a name it chooses and then uses the same commands
-as a developer session. It is not told when a task arrives, so it keeps `bantou wait` running in
-the background, or runs `bantou task list` before and after each piece of work. A few lines for its
-AGENTS.md:
+Codex reads the same hook format as Claude Code. `bantou install --codex` adds the desk's hooks to
+`~/.codex/hooks.json` (`bantou uninstall --codex` removes them); Codex runs them only after you
+trust them in `/hooks`. A Codex session is then told its name on the desk when it starts, and its
+turn does not end while a task waits for it. It uses the commands of a developer session, with
+`BANTOU_SESSION=<its name>` in their environment. A line for the project's AGENTS.md:
 
 ```text
-You work with a bantou desk. Once per session: `bantou join <your name>`, then
-`export BANTOU_SESSION=<your name>`. Take your pull request with `bantou pr own owner/name#12`.
-Keep `bantou wait` running in the background; when it returns, run `bantou task list`.
-Answer with `bantou task reply <id> "<text>"` (--done closes the task). Never post on GitHub
-or Slack yourself: replies go back as task replies, and the monitor posts them.
+You work with a bantou desk. Its hooks tell you your name on the desk and when a task waits for
+you; follow what they say. Never post on GitHub or Slack yourself: replies go back with
+`bantou task reply`, and the monitor posts them.
 ```
+
+An agent without hooks joins by hand with `bantou join <name>` and sets `BANTOU_SESSION=<name>`.
+Nothing tells it when a task arrives, so it runs `bantou task list` before and after each piece of
+work. An idle session, with or without hooks, reads nothing until it is given work; a task with no
+answer for 15 minutes is named to the monitor.
 
 ## In a developer session
 
