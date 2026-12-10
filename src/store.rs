@@ -654,6 +654,7 @@ impl Store {
         Ok(rows)
     }
 
+    #[cfg(test)]
     pub fn item(&self, id: i64) -> Result<Option<ItemRow>> {
         Ok(self.conn.query_row(&format!("SELECT {ITEM_COLUMNS} FROM item WHERE id = ?1"), params![id], item_from_row).optional()?)
     }

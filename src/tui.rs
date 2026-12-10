@@ -13,9 +13,12 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tab
 use ratatui::Frame;
 
 use crate::status::{Light, Turn, Waiting};
-use crate::store::{Store, MERGE_MODES};
+use crate::poller::now;
+use crate::store::{ItemRow, Store, MERGE_MODES};
+use crate::tools::apply_action;
 use crate::view::{local_time, short, Board, PrItem, Row, Tab};
 
+const ORANGE: Color = Color::Rgb(255, 140, 0);
 const PURPLE: Color = Color::Rgb(163, 113, 247);
 /// How often the screen re-reads the store.
 const REFRESH: Duration = Duration::from_secs(2);
@@ -65,9 +68,19 @@ fn news_span(news: i64) -> Span<'static> {
     }
 }
 
+/// The orange mark of something waiting for the user.
+fn needs_span(count: usize) -> Span<'static> {
+    if count > 0 {
+        Span::styled(format!(" ◆{count}"), Style::new().fg(ORANGE).add_modifier(Modifier::BOLD))
+    } else {
+        Span::raw("")
+    }
+}
+
 fn pr_line(item: &PrItem) -> Line<'static> {
     let mut spans = vec![Span::raw("  "), light_span(item.light), Span::raw(" "), mode_span(&item.merge_mode), Span::raw(" ")];
     spans.push(Span::styled(format!("{:<14}", short(&item.pr)), Style::new().add_modifier(Modifier::BOLD)));
+    spans.push(needs_span(item.needs_you));
     spans.push(news_span(item.news));
     if let Some(waiting) = item.waiting.filter(|waiting| waiting.is_stale() && item.light != Light::Ready) {
         spans.push(waiting_span(waiting));
@@ -78,12 +91,13 @@ fn pr_line(item: &PrItem) -> Line<'static> {
 
 fn row_line(row: &Row) -> Line<'static> {
     match row {
-        Row::Group { name, light, members, news, stale, collapsed, .. } => {
+        Row::Group { name, light, members, news, needs_you, stale, collapsed, .. } => {
             let mut spans = vec![
                 Span::raw(if *collapsed { "▸ " } else { "▾ " }),
                 light_span(*light),
                 Span::styled(format!(" {name}"), Style::new().add_modifier(Modifier::BOLD)),
                 Span::styled(format!(" {members}"), Style::new().fg(Color::DarkGray)),
+                needs_span(*needs_you),
                 news_span(*news),
             ];
             if *stale > 0 {
@@ -116,32 +130,129 @@ fn event_color(kind: &str) -> Color {
     }
 }
 
+/// Which pane the keys go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Board,
+    Inbox,
+}
+
 /// What the user is looking at.
 pub struct App {
     pub tab: Tab,
+    pub pane: Pane,
     pub selected: usize,
     pub collapsed: HashSet<String>,
     pub rows: Vec<Row>,
-    /// Lines of the details pane for the selected row.
+    /// Inbox items still open, then the answered ones the monitor has not closed.
+    pub items: Vec<ItemRow>,
+    pub item_selected: usize,
+    /// The answer being typed, while the user types one.
+    pub input: Option<String>,
+    /// Lines of the details pane for the selection.
     pub details: Vec<Line<'static>>,
     pub last_poll: String,
+    /// What the board last told the store is selected.
+    focus: String,
 }
 
 impl App {
     pub fn new() -> Self {
-        Self { tab: Tab::Groups, selected: 0, collapsed: HashSet::new(), rows: Vec::new(), details: Vec::new(), last_poll: String::new() }
+        Self {
+            tab: Tab::Groups,
+            pane: Pane::Board,
+            selected: 0,
+            collapsed: HashSet::new(),
+            rows: Vec::new(),
+            items: Vec::new(),
+            item_selected: 0,
+            input: None,
+            details: Vec::new(),
+            last_poll: String::new(),
+            focus: String::new(),
+        }
     }
 
-    /// Reads the store again and keeps the selection on a valid row.
+    /// Reads the store again and keeps the selections on valid rows.
     pub fn refresh(&mut self, store: &Store) -> Result<()> {
         let board = Board::load(store, Utc::now())?;
         self.rows = board.rows(store, self.tab, &self.collapsed)?;
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
-        self.details = match self.rows.get(self.selected) {
-            Some(Row::Pr(item)) => details(store, item)?,
+        self.items = store.items(Some("open"))?;
+        self.items.extend(store.items(Some("answered"))?);
+        self.item_selected = self.item_selected.min(self.items.len().saturating_sub(1));
+        if self.items.is_empty() {
+            self.pane = Pane::Board;
+        }
+        self.details = match (self.pane, self.rows.get(self.selected), self.items.get(self.item_selected)) {
+            (Pane::Inbox, _, Some(item)) => item_details(item),
+            (Pane::Board, Some(Row::Pr(item)), _) => details(store, item)?,
             _ => Vec::new(),
         };
         self.last_poll = store.meta("last_poll")?.unwrap_or_default();
+        // The chat asks the store what "this" is, so the selection is written when it changes.
+        let focus = match self.rows.get(self.selected) {
+            Some(Row::Pr(item)) => item.pr.to_string(),
+            Some(Row::Group { name, .. }) => format!("group:{name}"),
+            _ => String::new(),
+        };
+        if focus != self.focus {
+            store.set_meta("focus", &focus)?;
+            self.focus = focus;
+        }
+        Ok(())
+    }
+
+    /// Stores the user's answer to the selected item, and applies an accepted proposal.
+    fn answer(&mut self, store: &Store, answer: &str) -> Result<()> {
+        let Some(item) = self.items.get(self.item_selected).filter(|item| item.status == "open") else { return Ok(()) };
+        store.answer_item(item.id, answer, "inbox", &now())?;
+        if !item.action.is_empty() {
+            // A proposal is carried out by the desk itself, so nothing is left for the monitor to do.
+            if answer == "accept" {
+                apply_action(store, &item.action)?;
+            }
+            store.close_item(item.id, if answer == "accept" { "done" } else { "dropped" })?;
+        }
+        Ok(())
+    }
+
+    fn on_inbox_key(&mut self, store: &Store, key: KeyCode) -> Result<()> {
+        if let Some(text) = &mut self.input {
+            match key {
+                KeyCode::Enter => {
+                    let answer = self.input.take().unwrap_or_default();
+                    if !answer.trim().is_empty() {
+                        self.answer(store, answer.trim())?;
+                    }
+                }
+                KeyCode::Esc => self.input = None,
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Char(character) => text.push(character),
+                _ => {}
+            }
+            return Ok(());
+        }
+        match key {
+            KeyCode::Down | KeyCode::Char('j') => self.item_selected = (self.item_selected + 1).min(self.items.len().saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') => self.item_selected = self.item_selected.saturating_sub(1),
+            KeyCode::Char('i') | KeyCode::Esc => self.pane = Pane::Board,
+            KeyCode::Char('t') => self.input = Some(String::new()),
+            KeyCode::Char('x') => {
+                if let Some(item) = self.items.get(self.item_selected) {
+                    store.close_item(item.id, "dropped")?;
+                }
+            }
+            KeyCode::Char(digit @ '1'..='9') => {
+                let option = self.items.get(self.item_selected).and_then(|item| item.options.get(digit as usize - '1' as usize)).cloned();
+                if let Some(option) = option {
+                    self.answer(store, &option)?;
+                }
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -154,8 +265,14 @@ impl App {
 
     /// Applies one key; returns false when the desk should close.
     pub fn on_key(&mut self, store: &Store, key: KeyCode) -> Result<bool> {
+        if self.pane == Pane::Inbox && (self.input.is_some() || key != KeyCode::Char('q')) {
+            self.on_inbox_key(store, key)?;
+            self.refresh(store)?;
+            return Ok(true);
+        }
         match key {
             KeyCode::Char('q') => return Ok(false),
+            KeyCode::Char('i') if !self.items.is_empty() => self.pane = Pane::Inbox,
             KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1)),
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => self.switch(1),
@@ -222,19 +339,87 @@ fn details(store: &Store, item: &PrItem) -> Result<Vec<Line<'static>>> {
     Ok(lines)
 }
 
+fn item_color(kind: &str) -> Color {
+    match kind {
+        "merge_go" => PURPLE,
+        "approve_post" => Color::Cyan,
+        "blocked" => Color::Red,
+        "fyi" => Color::DarkGray,
+        _ => ORANGE,
+    }
+}
+
+fn item_line(item: &ItemRow) -> Line<'static> {
+    if item.status == "answered" {
+        let text = format!("  ✓ {}  → {}", item.title, item.answer);
+        return Line::from(Span::styled(text, Style::new().fg(Color::DarkGray)));
+    }
+    Line::from(vec![
+        Span::styled("◆ ", Style::new().fg(ORANGE).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{:<8}", item.kind.split('_').next().unwrap_or_default().to_uppercase()), Style::new().fg(item_color(&item.kind))),
+        Span::raw(item.title.clone()),
+    ])
+}
+
+fn item_details(item: &ItemRow) -> Vec<Line<'static>> {
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut lines = vec![Line::from(Span::styled(item.title.clone(), Style::new().add_modifier(Modifier::BOLD)))];
+    if !item.refs.is_empty() {
+        lines.push(Line::from(Span::styled(item.refs.join("  "), dim)));
+    }
+    lines.push(Line::from(""));
+    lines.extend(item.body.lines().map(|line| Line::from(line.to_string())));
+    lines.push(Line::from(""));
+    if item.status == "open" {
+        let mut keys: Vec<Span> = Vec::new();
+        for (index, option) in item.options.iter().enumerate() {
+            keys.push(Span::styled(format!("[{}] {option}  ", index + 1), Style::new().fg(Color::LightGreen)));
+        }
+        keys.push(Span::styled("[t] type an answer  [x] drop", dim));
+        lines.push(Line::from(keys));
+    } else {
+        lines.push(Line::from(vec![Span::styled("answered: ", dim), Span::raw(item.answer.clone())]));
+    }
+    lines
+}
+
 pub fn draw(frame: &mut Frame, app: &App) {
     let [body, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
     let [left, right] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(body);
     draw_board(frame, app, left);
-    let title = match app.rows.get(app.selected) {
-        Some(Row::Pr(item)) => format!(" {} ", short(&item.pr)),
+    // The inbox takes the lines it needs, at most half of the column.
+    let inbox_height = if app.items.is_empty() { 3 } else { (app.items.len() as u16 + 2).min(right.height / 2) };
+    let [inbox_area, details_area] = Layout::vertical([Constraint::Length(inbox_height), Constraint::Min(1)]).areas(right);
+    let open = app.items.iter().filter(|item| item.status == "open").count();
+    let border = if app.pane == Pane::Inbox { Style::new().fg(ORANGE) } else { Style::new() };
+    let title_style = if open > 0 { Style::new().fg(ORANGE).add_modifier(Modifier::BOLD) } else { Style::new().fg(Color::DarkGray) };
+    let inbox_block =
+        Block::new().borders(Borders::ALL).border_style(border).title(Span::styled(format!(" Needs you ({open}) "), title_style));
+    let inbox = List::new(app.items.iter().map(|item| ListItem::new(item_line(item))))
+        .block(inbox_block)
+        .highlight_style(Style::new().bg(Color::Rgb(40, 44, 52)))
+        .highlight_symbol("▌");
+    let selected = (app.pane == Pane::Inbox && !app.items.is_empty()).then_some(app.item_selected);
+    frame.render_stateful_widget(inbox, inbox_area, &mut ListState::default().with_selected(selected));
+
+    let title = match (app.pane, app.rows.get(app.selected)) {
+        (Pane::Inbox, _) => " Item ".to_string(),
+        (Pane::Board, Some(Row::Pr(item))) => format!(" {} ", short(&item.pr)),
         _ => " Details ".to_string(),
     };
     let details = Paragraph::new(app.details.clone()).wrap(Wrap { trim: false }).block(Block::new().borders(Borders::ALL).title(title));
-    frame.render_widget(details, right);
-    let poll = if app.last_poll.is_empty() { "never".to_string() } else { local_time(&app.last_poll) };
-    let help = format!(" ↑↓ move  ←→ tab  ⏎ open/seen  m merge mode  q quit    last poll {poll}");
-    frame.render_widget(Paragraph::new(help).style(Style::new().fg(Color::DarkGray)), footer);
+    frame.render_widget(details, details_area);
+
+    let footer_line = match (&app.input, app.pane) {
+        (Some(text), _) => Line::from(vec![Span::styled(" answer: ", Style::new().fg(ORANGE)), Span::raw(format!("{text}▏")), Span::styled("   ⏎ send  esc cancel", Style::new().fg(Color::DarkGray))]),
+        (None, Pane::Inbox) => Line::from(Span::styled(" ↑↓ move  1-9 choose  t type  x drop  i back to board", Style::new().fg(Color::DarkGray))),
+        (None, Pane::Board) => {
+            let poll = if app.last_poll.is_empty() { "never".to_string() } else { local_time(&app.last_poll) };
+            let help = format!(" ↑↓ move  ←→ tab  ⏎ open/seen  m merge mode  i inbox  q quit    last poll {poll}");
+            Line::from(Span::styled(help, Style::new().fg(Color::DarkGray)))
+        }
+    };
+    frame.render_widget(Paragraph::new(footer_line), footer);
 }
 
 fn draw_board(frame: &mut Frame, app: &App, area: Rect) {
@@ -339,6 +524,72 @@ mod tests {
         assert_eq!(app.tab, Tab::Review);
         assert!(screen(&app).contains("widgets#4"));
         assert!(!app.on_key(&store, KeyCode::Char('q')).unwrap());
+    }
+
+    fn add_item(store: &Store, kind: &str, title: &str, refs: &[&str]) -> i64 {
+        let item = crate::store::NewItem {
+            kind: kind.to_string(),
+            title: title.to_string(),
+            refs: refs.iter().map(|reference| reference.to_string()).collect(),
+            ..Default::default()
+        };
+        store.add_item(&item, "2030-01-02T06:00:00Z").unwrap()
+    }
+
+    #[test]
+    fn an_open_item_marks_its_pull_request_and_group_and_is_answered_with_a_key() {
+        let store = sample_store();
+        let id = add_item(&store, "merge_go", "Merge widgets#1?", &["acme/widgets#1"]);
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        let text = screen(&app);
+        assert!(text.contains("Needs you (1)"), "{text}");
+        assert!(text.contains("chain 3 ◆1"), "{text}");
+        assert!(text.contains("widgets#1      ◆1"), "{text}");
+        app.on_key(&store, KeyCode::Char('i')).unwrap();
+        assert!(screen(&app).contains("[1] go  [2] hold"));
+        app.on_key(&store, KeyCode::Char('1')).unwrap();
+        let item = store.item(id).unwrap().unwrap();
+        assert_eq!((item.status.as_str(), item.answer.as_str(), item.answer_source.as_str()), ("answered", "go", "inbox"));
+        let text = screen(&app);
+        assert!(text.contains("Needs you (0)") && text.contains("✓ Merge widgets#1?  → go"), "{text}");
+        assert!(!text.contains("◆1"));
+    }
+
+    #[test]
+    fn a_typed_answer_is_stored_word_for_word() {
+        let store = sample_store();
+        let id = add_item(&store, "decide", "Which first?", &["group:chain"]);
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        for key in [KeyCode::Char('i'), KeyCode::Char('t'), KeyCode::Char('q'), KeyCode::Char('1'), KeyCode::Char('x'), KeyCode::Backspace, KeyCode::Enter] {
+            assert!(app.on_key(&store, key).unwrap());
+        }
+        // While typing, `q`, digits and `x` are text, not commands.
+        assert_eq!(store.item(id).unwrap().unwrap().answer, "q1");
+    }
+
+    #[test]
+    fn accepting_a_proposed_group_creates_it() {
+        let mut store = sample_store();
+        crate::tools::call(&mut store, "monitor", "propose_group", &serde_json::json!({ "name": "pair", "prs": ["acme/widgets#5"], "reason": "r" })).unwrap();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        app.on_key(&store, KeyCode::Char('i')).unwrap();
+        app.on_key(&store, KeyCode::Char('1')).unwrap();
+        assert!(store.group_by_name("pair").unwrap().is_some());
+        assert!(app.items.is_empty());
+        assert_eq!(app.pane, Pane::Board);
+    }
+
+    #[test]
+    fn the_selection_is_shared_with_the_chat() {
+        let store = sample_store();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        assert_eq!(store.meta("focus").unwrap().as_deref(), Some("group:chain"));
+        app.on_key(&store, KeyCode::Down).unwrap();
+        assert_eq!(store.meta("focus").unwrap().as_deref(), Some("acme/widgets#1"));
     }
 
     #[test]

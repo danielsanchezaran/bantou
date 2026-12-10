@@ -107,12 +107,25 @@ Stack: Rust, one binary with subcommands, so a colleague installs one file.
 | Embedded Claude pane | `portable-pty` + a terminal-emulator widget (`tui-term`) | Runs the real `claude` inside a pane |
 | Store | SQLite through `rusqlite` | One file, no server |
 | GitHub | calls to the user's `gh` (`gh api graphql`) | Reuses the user's login; no token handling in the tool |
-| MCP server | the official Rust MCP SDK (`rmcp`), stdio | Lets Claude sessions read and write the store |
-| Async, config | `tokio`, `serde` + TOML | Poller and server in one process |
+| MCP server | written in the crate, stdio, synchronous | A tool server needs four requests (`initialize`, `ping`, `tools/list`, `tools/call`), one JSON message per line; no protocol library or async runtime is needed |
+| Config | `serde` + TOML | The Rust YAML crates are deprecated |
 
 Subcommands: `bantou` (the desk), `bantou poll` (poller alone), `bantou mcp` (MCP server started
-by Claude Code), `bantou hook <event>` (called by the plugin's hooks). Crate versions and the
-state of `rmcp` and `tui-term` are to be checked before the first slice (section 15).
+by Claude Code), `bantou hook <event>` (called by the plugin's hooks). The state of `tui-term` is checked before the embedded pane is built
+(section 15).
+
+**Token economy.** The desk exists to save the model's attention, so its own cost is a design
+rule:
+
+- The poller, the board, readiness, staleness, notices to dependent sessions and the change queue
+  use no model.
+- The monitor is woken only when something by someone else happened, and gets the changes of one
+  wake in one batch.
+- Tool results are compact JSON with empty fields left out, long texts cut with a link to the
+  rest, and lists capped with a count of what was left out. Nothing is returned twice: changes and
+  answers are delivered once.
+- The monitor reads one pull request or group at a time; the store, not its context, holds the
+  state.
 
 ## 5. Store
 
@@ -208,6 +221,15 @@ session owns the PR. The task is stored with a status. Delivery has two routes:
 The developer session acknowledges, works, and closes the task with a report; the report becomes a
 `pr_event` and, if it needs the user, an inbox item. Tasks that stay unacknowledged show on the
 board, so a dead session is noticed.
+
+**Questions and answers during a review.** A review often needs some back and forth: the reviewer
+does not understand a choice, or the author needs the reviewer to explain a point. Every task is
+therefore a thread, not a single message: either side adds messages (`task_reply`) until the task
+is closed. A reviewer asks the session that owns the pull request with a task of kind `question`
+and waits for the reply before it finalises its findings; a developer session asks back the same
+way. A question nobody but the user can answer becomes an inbox item linked to the thread, and the
+user's answer is added to it. The thread is stored with the review, so the final findings show
+which questions were asked and how they were answered.
 
 **Reviews.** Small reviews run as subagents of the monitor. For a large one the monitor creates a
 task for a session with role `reviewer`. In both cases the findings are stored against the reviewed

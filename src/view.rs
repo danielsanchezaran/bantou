@@ -50,6 +50,8 @@ pub struct PrItem {
     pub merge_mode: String,
     /// Events the user has not seen.
     pub news: i64,
+    /// Open inbox items about this pull request.
+    pub needs_you: usize,
     pub waiting: Option<Waiting>,
     pub blockers: Vec<String>,
     /// Pull requests that must merge first and are still open.
@@ -71,6 +73,8 @@ pub enum Row {
         light: Light,
         members: usize,
         news: i64,
+        /// Open inbox items about the group or its members.
+        needs_you: usize,
         stale: usize,
         collapsed: bool,
     },
@@ -89,6 +93,8 @@ pub enum Row {
 pub struct Board {
     items: HashMap<i64, PrItem>,
     order: HashMap<i64, usize>,
+    /// Open inbox items per reference (`owner/name#number` or `group:<name>`).
+    needs: HashMap<String, usize>,
 }
 
 impl Board {
@@ -100,6 +106,12 @@ impl Board {
         let activity = store.activity()?;
         let open: HashSet<&PrRef> = rows.iter().filter(|row| row.state != "MERGED").map(|row| &row.pr).collect();
         let no_activity = Activity::default();
+        let mut needs: HashMap<String, usize> = HashMap::new();
+        for item in store.items(Some("open"))? {
+            for reference in item.refs {
+                *needs.entry(reference).or_default() += 1;
+            }
+        }
         let mut items = HashMap::new();
         for row in rows.iter().filter(|row| keep(row, now)) {
             let after: Vec<PrRef> = edges
@@ -120,6 +132,7 @@ impl Board {
                     light,
                     merge_mode: row.merge_mode.clone(),
                     news: unseen.get(&row.id).copied().unwrap_or(0),
+                    needs_you: needs.get(&row.pr.to_string()).copied().unwrap_or(0),
                     waiting: status::waiting(row, activity.get(&row.id).unwrap_or(&no_activity), &me, now),
                     blockers: match light {
                         Light::Merged | Light::Closed | Light::Unknown | Light::Ready => Vec::new(),
@@ -129,8 +142,7 @@ impl Board {
                 },
             );
         }
-        let order = chain_depths(&rows, &edges).into_iter().map(|(pr, depth)| (pr, depth)).collect();
-        Ok(Self { items, order })
+        Ok(Self { items, order: chain_depths(&rows, &edges), needs })
     }
 
     #[cfg(test)]
@@ -185,6 +197,8 @@ impl Board {
                 light: members.iter().map(|item| item.light).max().unwrap_or(Light::Unknown),
                 members: members.len(),
                 news: members.iter().map(|item| item.news).sum(),
+                needs_you: members.iter().map(|item| item.needs_you).sum::<usize>()
+                    + self.needs.get(&format!("group:{name}")).copied().unwrap_or(0),
                 stale: members.iter().filter(|item| item.is_stale()).count(),
                 collapsed: is_collapsed,
                 name,

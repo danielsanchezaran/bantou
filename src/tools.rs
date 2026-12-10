@@ -41,7 +41,11 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "get_pr",
             description: "Everything the desk knows about one pull request: state, checks, what blocks it, merge order, whose turn, notes, open inbox items and recent events.",
-            schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT } }), &["pr"]),
+            schema: object(
+                json!({ "pr": { "type": "string", "description": PR_FORMAT },
+                        "events": { "type": "integer", "description": "How many recent events to return; 10 unless more are needed, at most 50" } }),
+                &["pr"],
+            ),
         },
         Tool {
             name: "get_group",
@@ -50,8 +54,8 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "get_changes",
-            description: "What happened since you last asked: events by other people on watched pull requests, and the user's answers to inbox items. Each is returned once. Call it when `bantou wait` returns.",
-            schema: object(json!({}), &[]),
+            description: "What happened since you last asked: events by other people on watched pull requests, and the user's answers to inbox items. Each is returned once; `answered_items_not_closed` lists the items whose answer you still have to act on and close. Call it when `bantou wait` returns, and with `again` when you start or resume a session.",
+            schema: object(json!({ "again": { "type": "boolean", "description": "Return the last batch once more instead of new changes" } }), &[]),
         },
         Tool {
             name: "list_items",
@@ -164,7 +168,11 @@ fn pr_json(item: &PrItem) -> Value {
 }
 
 fn event_json(event: &crate::store::EventRow) -> Value {
-    json!({ "pr": event.pr.to_string(), "kind": event.kind, "by": event.actor, "summary": event.summary, "url": event.url, "at": event.at })
+    let summary = match event.summary.char_indices().nth(EVENT_TEXT) {
+        Some((cut, _)) => format!("{}…", &event.summary[..cut]),
+        None => event.summary.clone(),
+    };
+    json!({ "pr": event.pr.to_string(), "kind": event.kind, "by": event.actor, "summary": summary, "url": event.url, "at": event.at })
 }
 
 fn overview(store: &Store) -> Result<Value> {
@@ -183,10 +191,41 @@ fn overview(store: &Store) -> Result<Value> {
             }
         }
     }
-    Ok(json!({ "groups": groups, "open_items": store.items(Some("open"))?, "last_poll": store.meta("last_poll")? }))
+    // Titles only: the body of an item is read with list_items when it is needed.
+    let items: Vec<Value> = store
+        .items(Some("open"))?
+        .into_iter()
+        .map(|item| json!({ "id": item.id, "kind": item.kind, "title": item.title, "refs": item.refs }))
+        .collect();
+    Ok(json!({ "groups": groups, "open_items": items, "last_poll": store.meta("last_poll")? }))
 }
 
-fn pr_details(store: &Store, pr: &PrRef) -> Result<Value> {
+/// Events returned with a pull request unless the caller asks for more.
+const DEFAULT_EVENTS: u64 = 10;
+/// Characters of an event's text kept in tool results; its link leads to the rest.
+const EVENT_TEXT: usize = 240;
+
+/// Drops what carries no information: nulls, empty texts, empty lists and empty objects.
+fn compact(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, compact(value)))
+                .filter(|(_, value)| match value {
+                    Value::Null => false,
+                    Value::String(text) => !text.is_empty(),
+                    Value::Array(list) => !list.is_empty(),
+                    Value::Object(map) => !map.is_empty(),
+                    _ => true,
+                })
+                .collect(),
+        ),
+        Value::Array(list) => Value::Array(list.into_iter().map(compact).collect()),
+        other => other,
+    }
+}
+
+fn pr_details(store: &Store, pr: &PrRef, events: u64) -> Result<Value> {
     let id = store.require_pr_id(pr)?;
     let board = Board::load(store, Utc::now())?;
     let rows = board.rows(store, Tab::Groups, &HashSet::new())?.into_iter().chain(board.rows(store, Tab::Review, &HashSet::new())?);
@@ -197,6 +236,14 @@ fn pr_details(store: &Store, pr: &PrRef) -> Result<Value> {
     let row = store.get_pr(pr)?.context("pull request row missing")?;
     let mut details = pr_json(&item);
     let reference = pr.to_string();
+    // Passed checks are only counted; the ones that need attention are named with their link.
+    let checks = store.checks(id)?;
+    let passed = checks.iter().filter(|check| matches!(check.conclusion.as_str(), "SUCCESS" | "SKIPPED" | "NEUTRAL")).count();
+    let not_passed: Vec<Value> = checks
+        .iter()
+        .filter(|check| !matches!(check.conclusion.as_str(), "SUCCESS" | "SKIPPED" | "NEUTRAL"))
+        .map(|check| json!({ "name": check.name, "result": check.conclusion, "url": check.url }))
+        .collect();
     let extra = json!({
         "url": row.url,
         "head": row.head_sha,
@@ -205,10 +252,11 @@ fn pr_details(store: &Store, pr: &PrRef) -> Result<Value> {
         "diff": format!("+{}/−{} in {} files", row.additions, row.deletions, row.changed_files),
         "review_decision": row.review_decision,
         "unresolved_threads": row.unresolved_threads,
-        "checks": store.checks(id)?.iter().map(|check| json!({ "name": check.name, "result": check.conclusion, "url": check.url })).collect::<Vec<_>>(),
+        "checks_passed": passed,
+        "checks_not_passed": not_passed,
         "notes": store.notes(&reference)?.into_iter().map(|(at, by, text)| json!({ "at": at, "by": by, "text": text })).collect::<Vec<_>>(),
         "open_items": store.items(Some("open"))?.into_iter().filter(|item| item.refs.contains(&reference)).collect::<Vec<_>>(),
-        "recent_events": store.pr_events(id, 30)?.iter().map(event_json).collect::<Vec<_>>(),
+        "recent_events": store.pr_events(id, events as usize)?.iter().map(event_json).collect::<Vec<_>>(),
     });
     if let (Some(details), Some(extra)) = (details.as_object_mut(), extra.as_object()) {
         details.extend(extra.clone());
@@ -268,21 +316,43 @@ pub fn apply_action(store: &Store, action: &str) -> Result<()> {
 
 /// Runs the tool `name` with `args`; `session` names the caller in what it writes.
 pub fn call(store: &mut Store, session: &str, name: &str, args: &Value) -> Result<Value> {
+    dispatch(store, session, name, args).map(compact)
+}
+
+fn dispatch(store: &mut Store, session: &str, name: &str, args: &Value) -> Result<Value> {
     match name {
         "get_overview" => overview(store),
         "get_focus" => match store.meta("focus")? {
             Some(focus) if focus.starts_with("group:") => {
                 Ok(json!({ "focus": focus, "group": group_details(store, focus.trim_start_matches("group:"))? }))
             }
-            Some(focus) if !focus.is_empty() => Ok(json!({ "focus": focus, "pr": pr_details(store, &PrRef::parse(&focus)?)? })),
-            _ => Ok(json!({ "focus": null })),
+            Some(focus) if !focus.is_empty() => {
+                Ok(json!({ "focus": focus, "pr": pr_details(store, &PrRef::parse(&focus)?, DEFAULT_EVENTS)? }))
+            }
+            _ => Ok(json!({ "focus": "nothing selected" })),
         },
-        "get_pr" => pr_details(store, &PrRef::parse(text(args, "pr")?)?),
+        "get_pr" => {
+            let events = args.get("events").and_then(Value::as_u64).unwrap_or(DEFAULT_EVENTS).min(50);
+            pr_details(store, &PrRef::parse(text(args, "pr")?)?, events)
+        }
         "get_group" => group_details(store, text(args, "name")?),
         "get_changes" => {
+            if args.get("again").and_then(Value::as_bool) == Some(true) {
+                let last = store.meta("last_changes")?.unwrap_or_default();
+                return Ok(serde_json::from_str(&last).unwrap_or(json!({ "note": "no earlier batch" })));
+            }
             let events = store.take_events()?;
             let answers = store.take_answers()?;
-            Ok(json!({ "events": events.iter().map(event_json).collect::<Vec<_>>(), "answers": answers }))
+            let batch = json!({ "events": events.iter().map(event_json).collect::<Vec<_>>(), "answers": answers });
+            if !events.is_empty() || !answers.is_empty() {
+                // Kept so that a session that stopped before acting can read the batch again.
+                store.set_meta("last_changes", &batch.to_string())?;
+            }
+            // Answers stay listed until the monitor closes their item, so none is lost.
+            let waiting: Vec<i64> = store.items(Some("answered"))?.iter().map(|item| item.id).collect();
+            let mut result = batch;
+            result["answered_items_not_closed"] = json!(waiting);
+            Ok(result)
         }
         "list_items" => {
             let status = match optional_text(args, "status") {
@@ -385,7 +455,9 @@ mod tests {
         assert_eq!(overview["groups"][0]["prs"][0]["state"], "ready to merge");
         let pr = run(&mut store, "get_pr", json!({ "pr": "acme/widgets#2" }));
         assert_eq!(pr["must_merge_after"][0], "acme/widgets#1");
-        assert_eq!(pr["checks"].as_array().unwrap().len(), 3);
+        // Two checks passed; the one still running is the only one named.
+        assert_eq!(pr["checks_passed"], 2);
+        assert_eq!(pr["checks_not_passed"], json!([{ "name": "lint", "result": "PENDING" }]));
         assert!(call(&mut store, "monitor", "get_pr", &json!({ "pr": "acme/widgets#99" })).is_err());
     }
 
@@ -400,7 +472,8 @@ mod tests {
         store.answer_item(id, "go", "inbox", "t").unwrap();
         let changes = run(&mut store, "get_changes", json!({}));
         assert_eq!(changes["answers"][0]["answer"], "go");
-        assert_eq!(run(&mut store, "get_changes", json!({}))["answers"], json!([]));
+        assert_eq!(changes["answered_items_not_closed"], json!([id]));
+        assert!(run(&mut store, "get_changes", json!({}))["answers"].is_null());
         run(&mut store, "close_item", json!({ "id": id, "status": "done" }));
         assert!(call(&mut store, "monitor", "close_item", &json!({ "id": id, "status": "done" })).is_err());
     }
@@ -413,7 +486,7 @@ mod tests {
         let item = store.item(id).unwrap().unwrap();
         assert_eq!((item.answer.as_str(), item.answer_source.as_str()), ("widgets#1 first", "chat"));
         // The monitor recorded it itself, so it is not delivered back as news.
-        assert_eq!(run(&mut store, "get_changes", json!({}))["answers"], json!([]));
+        assert!(run(&mut store, "get_changes", json!({}))["answers"].is_null());
     }
 
     #[test]
@@ -427,6 +500,9 @@ mod tests {
         let changes = run(&mut store, "get_changes", json!({}));
         assert_eq!(changes["events"].as_array().unwrap().len(), 2);
         assert!(!store.monitor_has_news().unwrap());
+        // A session that stopped before acting reads the same batch again.
+        assert!(run(&mut store, "get_changes", json!({}))["events"].is_null());
+        assert_eq!(run(&mut store, "get_changes", json!({ "again": true }))["events"], changes["events"]);
     }
 
     #[test]
@@ -452,7 +528,7 @@ mod tests {
         run(&mut store, "add_note", json!({ "target": "group:chain", "text": "lands this week" }));
         assert_eq!(run(&mut store, "get_group", json!({ "name": "chain" }))["notes"][0]["text"], "lands this week");
         assert!(call(&mut store, "monitor", "add_note", &json!({ "target": "group:none", "text": "x" })).is_err());
-        assert_eq!(run(&mut store, "get_focus", json!({}))["focus"], Value::Null);
+        assert_eq!(run(&mut store, "get_focus", json!({}))["focus"], "nothing selected");
         store.set_meta("focus", "acme/widgets#3").unwrap();
         assert_eq!(run(&mut store, "get_focus", json!({}))["pr"]["state"], "failing or blocked");
     }

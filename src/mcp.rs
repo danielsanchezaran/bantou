@@ -57,7 +57,7 @@ pub fn handle(store: &mut Store, session: &str, message: &Value) -> Option<Value
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
             // A failed tool is a result the model reads, not a protocol error.
             let (text, is_error) = match tools::call(store, session, name, &arguments) {
-                Ok(value) => (serde_json::to_string_pretty(&value).unwrap_or_default(), false),
+                Ok(value) => (value.to_string(), false),
                 Err(error) => (format!("{error:#}"), true),
             };
             reply(id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))

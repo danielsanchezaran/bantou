@@ -10,15 +10,15 @@ left`.
 |---|---|---|---|
 | R1 | A tool usable inside an organization, in a new repository that holds no company content | M0 | done (M0) |
 | R2 | A dashboard in TUI form | M2 | done (M2) |
-| R3 | PRs grouped semantically (the sets that sessions handle today) | M1, M2 | partly (M2): groups made by command; Claude proposing groups comes with M3 |
+| R3 | PRs grouped semantically (the sets that sessions handle today) | M1, M2 | done (M3): groups made by command, or proposed by Claude and accepted in the inbox |
 | R4 | A separate tab for PRs the user is asked to review | M2 | done (M2) |
 | R5 | No webhooks; polling only | M1 | done (M1) |
 | R6 | See quickly whether things changed | M2 | done (M2): blue count per PR and per group, cleared on open |
-| R7 | See quickly whether Claude needs the user's input; nothing gets missed | M3 | open |
+| R7 | See quickly whether Claude needs the user's input; nothing gets missed | M3 | done (M3): "Needs you" pane, orange mark on the pull request and its group, answered by key; an answer stays listed until its item is closed |
 | R8 | PR chains and merge order | M1, M2 | partly (M2): members shown in merge order, open predecessors block "ready"; pin checks in M6 |
-| R9 | A space for meta questions across PRs (merge order, cross-PR decisions) | M3 | open |
+| R9 | A space for meta questions across PRs (merge order, cross-PR decisions) | M3 | done (M3): inbox items of kind `meta` and `decide`, attached to a group or to several pull requests |
 | R10 | Embedded Claude conversation; the real Claude Code, no other harness | M7 | open |
-| R11 | Get in context for one PR, or the whole picture | M3 | open |
+| R11 | Get in context for one PR, or the whole picture | M3 | done (M3): `get_pr`, `get_group`, `get_overview`, and `get_focus` for the board's selection; checked with a real Claude Code session |
 | R12 | Accept merge, review, schedule and reply policies, or interview the user to create them | M6 | open |
 | R13 | The tool is for one monitor Claude; code and large reviews go to developer sessions or subagents | M4 | open |
 | R14 | Slack threads are tracked; associate an existing thread or create a new one | M5 | open |
@@ -35,9 +35,12 @@ left`.
 | R25 | Named `bantou`, written in Rust | M0 | done (M0) |
 | R26 | Covers what the current monitor sessions do (design section 17) | M1 to M8 | open |
 | R27 | Slack is read cheaply (one search per channel, helper, adaptive interval) | M5 | open |
-| R28 | One monitor for everything; topics separated visually | M2, M3 | open |
+| R28 | One monitor for everything; topics separated visually | M2, M3 | partly (M3): one store, one board and one inbox for every group; one registered monitor per desk in M4 |
 | R29 | Milestones, a commit after each, checked against this list | all | open |
 | R30 | When a PR merges or changes, the sessions whose work depends on it are notified automatically, so they can adjust | M4 | open |
+| R31 | Reviews allow back and forth: reviewer and author (or the user) ask and answer questions before the review is final | M4 | open |
+| R32 | The tool does not waste tokens: no model where code suffices, compact tool results, each change delivered once | all | partly (M3): poller, board and change queue use no model; tool results compact and capped |
+| R33 | No protocol library where a few lines do: the tool server is written in the crate | M3 | done (M3) |
 
 ## Milestones
 
