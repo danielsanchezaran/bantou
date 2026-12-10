@@ -4,8 +4,10 @@ mod diff;
 mod github;
 mod hook;
 mod mcp;
+mod merge;
 mod model;
 mod poller;
+mod review;
 mod sessions;
 mod slack;
 mod status;
@@ -20,7 +22,7 @@ use clap::{Parser, Subcommand};
 use config::Config;
 use model::PrRef;
 use status::Light;
-use store::{PrRow, Store};
+use store::Store;
 
 #[derive(Parser)]
 #[command(name = "bantou", version, about = "A terminal desk for monitoring pull requests with Claude Code")]
@@ -263,7 +265,7 @@ fn main() -> Result<()> {
                 store.follow(pr, &session)?;
             }
         }
-        Command::Mcp { session } => mcp::serve(&mut store, &config.slack, &session)?,
+        Command::Mcp { session } => mcp::serve(&mut store, &config, &session)?,
         Command::Monitor { args } => {
             use std::os::unix::process::CommandExt;
             let exe = std::env::current_exe()?.to_string_lossy().to_string();
@@ -374,40 +376,27 @@ fn paint(light: Light) -> &'static str {
         Light::Draft => "\x1b[90m○\x1b[0m",
         Light::Healthy => "\x1b[32m●\x1b[0m",
         Light::Ready => "\x1b[1;92m✔\x1b[0m",
+        Light::Merging => "\x1b[35m◐\x1b[0m",
         Light::Pending => "\x1b[33m●\x1b[0m",
         Light::Failing => "\x1b[31m●\x1b[0m",
     }
 }
 
+/// Prints the board's rows as plain coloured lines.
 fn print_status(store: &Store) -> Result<()> {
-    let rows = store.list_prs()?;
-    let by_id: std::collections::HashMap<i64, &PrRow> = rows.iter().map(|row| (row.id, row)).collect();
-    let unseen = store.unseen_counts()?;
-    let edges = store.edges()?;
-    let line = |id: &i64| {
-        let Some(row) = by_id.get(id) else { return };
-        let open_predecessors: Vec<String> = edges
-            .iter()
-            .filter(|edge| edge.to == row.pr && edge.kind != "pins")
-            .filter(|edge| rows.iter().any(|other| other.pr == edge.from && other.state != "MERGED"))
-            .map(|edge| edge.from.to_string())
-            .collect();
-        let light = status::light(row, &open_predecessors);
-        let news = unseen.get(id).map(|count| format!(" \x1b[34m•{count}\x1b[0m")).unwrap_or_default();
-        let why = match light {
-            Light::Merged | Light::Closed | Light::Ready | Light::Unknown => String::new(),
-            _ => format!("  \x1b[2m{}\x1b[0m", status::blockers(row, &open_predecessors).join(", ")),
-        };
-        println!("  {} {} {}{news}{why}", paint(light), row.pr, row.title);
-    };
-    for group in store.groups()? {
-        println!("\x1b[1m{}\x1b[0m \x1b[2m({})\x1b[0m", group.name, group.kind);
-        store.group_members(group.id)?.iter().for_each(line);
-    }
-    let ungrouped = store.ungrouped()?;
-    if !ungrouped.is_empty() {
-        println!("\x1b[1mUngrouped\x1b[0m");
-        ungrouped.iter().for_each(line);
+    let board = view::Board::load(store, chrono::Utc::now())?;
+    for tab in [view::Tab::Groups, view::Tab::Review] {
+        for row in board.rows(store, tab, &std::collections::HashSet::new())? {
+            match row {
+                view::Row::Group { name, kind, .. } => println!("\x1b[1m{name}\x1b[0m \x1b[2m({kind})\x1b[0m"),
+                view::Row::Pr(item) => {
+                    let news = if item.news > 0 { format!(" \x1b[34m•{}\x1b[0m", item.news) } else { String::new() };
+                    let why = if item.blockers.is_empty() { String::new() } else { format!("  \x1b[2m{}\x1b[0m", item.blockers.join(", ")) };
+                    println!("  {} {} {}{news}{why}", paint(item.light), item.pr, item.title);
+                }
+                view::Row::Event { .. } => {}
+            }
+        }
     }
     if let Some(at) = store.meta("last_poll")? {
         println!("\x1b[2mlast poll {at}\x1b[0m");

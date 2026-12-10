@@ -1,5 +1,6 @@
 //! The desk's single SQLite file: the only place state lives.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -199,7 +200,32 @@ CREATE TABLE ping (
   place TEXT NOT NULL DEFAULT '',
   at TEXT NOT NULL
 );
+"#, r#"
+CREATE TABLE pr_flag (
+  pr_id INTEGER NOT NULL REFERENCES pr(id) ON DELETE CASCADE,
+  flag TEXT NOT NULL,
+  value TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (pr_id, flag)
+);
+CREATE TABLE review_point (
+  id INTEGER PRIMARY KEY,
+  pr_id INTEGER NOT NULL REFERENCES pr(id) ON DELETE CASCADE,
+  head TEXT NOT NULL,
+  text TEXT NOT NULL,
+  place TEXT NOT NULL DEFAULT '',
+  by TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open',
+  checked_head TEXT NOT NULL DEFAULT '',
+  at TEXT NOT NULL
+);
 "#];
+
+/// Flag: a comment after the last push counts as the approval, as the merge policy allows.
+pub const FLAG_APPROVED_BY_COMMENT: &str = "approved_by_comment";
+/// Flag: the monitor is merging the pull request; the value is the head it merges.
+pub const FLAG_MERGING: &str = "merging";
+/// Flag: the head at which the pull request was first seen ready; the value is `head time`.
+pub const FLAG_READY: &str = "ready";
 
 /// Inbox item kinds: a decision, a post to approve, a merge go, a question across pull requests,
 /// something to know, and something that stops the monitor.
@@ -799,6 +825,71 @@ impl Store {
         tx.execute("UPDATE pr_event SET seen_by_monitor = 1 WHERE seen_by_monitor = 0", [])?;
         tx.commit()?;
         Ok(rows)
+    }
+
+    /// Sets a flag on a pull request, or clears it with `None`.
+    pub fn set_flag(&self, pr_id: i64, flag: &str, value: Option<&str>) -> Result<()> {
+        match value {
+            Some(value) => self.conn.execute(
+                "INSERT INTO pr_flag (pr_id, flag, value) VALUES (?1, ?2, ?3) ON CONFLICT (pr_id, flag) DO UPDATE SET value = ?3",
+                params![pr_id, flag, value],
+            )?,
+            None => self.conn.execute("DELETE FROM pr_flag WHERE pr_id = ?1 AND flag = ?2", params![pr_id, flag])?,
+        };
+        Ok(())
+    }
+
+    /// Makes `ids` the exact set of pull requests that carry a flag without a value.
+    pub fn replace_flags(&self, flag: &str, ids: &HashSet<i64>) -> Result<()> {
+        self.conn.execute("DELETE FROM pr_flag WHERE flag = ?1", params![flag])?;
+        for id in ids {
+            self.set_flag(*id, flag, Some(""))?;
+        }
+        Ok(())
+    }
+
+    /// Whether an item with this stored action exists, in any status.
+    pub fn has_item_with_action(&self, action: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM item WHERE action = ?1)", params![action], |row| row.get(0))?)
+    }
+
+    /// Withdraws the desk's open merge questions about a pull request, except the one with the action `keep`.
+    pub fn drop_merge_questions(&self, pr: &str, keep: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE item SET status = 'dropped', delivered = 1 WHERE status = 'open' AND kind = 'merge_go' AND created_by = 'desk' \
+             AND refs = ?1 AND action != COALESCE(?2, '')",
+            params![serde_json::to_string(&[pr])?, keep],
+        )?;
+        Ok(())
+    }
+
+    /// The value of a flag for every pull request that has it.
+    pub fn flags(&self, flag: &str) -> Result<std::collections::HashMap<i64, String>> {
+        let mut statement = self.conn.prepare("SELECT pr_id, value FROM pr_flag WHERE flag = ?1")?;
+        let rows = statement.query_map(params![flag], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// The pull requests where somebody else wrote "LGTM" or "looks good" after the last push.
+    pub fn lgtm_after_head(&self) -> Result<HashSet<i64>> {
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT e.pr_id FROM pr_event e WHERE e.own = 0 AND e.kind IN ('review', 'comment') \
+             AND (lower(e.summary) LIKE '%lgtm%' OR lower(e.summary) LIKE '%looks good%') \
+             AND e.at > COALESCE((SELECT MAX(h.at) FROM pr_event h WHERE h.pr_id = e.pr_id AND h.kind = 'new_head'), '')",
+        )?;
+        let rows = statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Records something the desk itself noticed about a pull request; returns whether it was new.
+    /// With `for_monitor` the monitor receives it as a change.
+    pub fn add_desk_event(&self, pr_id: i64, kind: &str, summary: &str, external_id: &str, now: &str, for_monitor: bool) -> Result<bool> {
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO pr_event (pr_id, kind, actor, summary, url, external_id, at, own, seen_by_user, seen_by_monitor) \
+             VALUES (?1, ?2, 'desk', ?3, '', ?4, ?5, 0, 0, ?6)",
+            params![pr_id, kind, summary, external_id, now, !for_monitor],
+        )?;
+        Ok(inserted == 1)
     }
 
     /// Whether anything waits for the monitor: an event by others, an answer of the user or a message of a session.

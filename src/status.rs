@@ -19,6 +19,8 @@ pub enum Light {
     Healthy,
     /// GitHub reports it mergeable and it is approved: bright green.
     Ready,
+    /// The monitor is merging it: purple, half filled.
+    Merging,
     /// Checks running: yellow.
     Pending,
     /// A check failed, it conflicts, or changes are requested: red.
@@ -26,7 +28,9 @@ pub enum Light {
 }
 
 /// Why an open pull request is not ready to merge, in the order a reader should fix them.
-pub fn blockers(row: &PrRow, open_predecessors: &[String]) -> Vec<String> {
+///
+/// `approved_by_comment` says that a comment after the last push counts as the approval.
+pub fn blockers(row: &PrRow, open_predecessors: &[String], approved_by_comment: bool) -> Vec<String> {
     let mut reasons = Vec::new();
     if row.is_draft {
         reasons.push("draft".to_string());
@@ -43,7 +47,7 @@ pub fn blockers(row: &PrRow, open_predecessors: &[String]) -> Vec<String> {
     if row.ci_state == "PENDING" {
         reasons.push("checks running".to_string());
     }
-    if row.review_decision != "APPROVED" && row.review_decision != "CHANGES_REQUESTED" {
+    if row.review_decision != "APPROVED" && row.review_decision != "CHANGES_REQUESTED" && !approved_by_comment {
         reasons.push("not approved".to_string());
     }
     if row.merge_state == "BEHIND" {
@@ -55,14 +59,16 @@ pub fn blockers(row: &PrRow, open_predecessors: &[String]) -> Vec<String> {
     for predecessor in open_predecessors {
         reasons.push(format!("after {predecessor}"));
     }
-    if reasons.is_empty() && row.merge_state != "CLEAN" {
+    // GitHub calls a pull request blocked while its own approval is missing; a counted comment stands in for it.
+    let waived = approved_by_comment && row.merge_state == "BLOCKED";
+    if reasons.is_empty() && row.merge_state != "CLEAN" && !waived {
         reasons.push(format!("GitHub: {}", row.merge_state.to_lowercase()));
     }
     reasons
 }
 
 /// The light of `row`; `open_predecessors` are pull requests that must merge before it and have not.
-pub fn light(row: &PrRow, open_predecessors: &[String]) -> Light {
+pub fn light(row: &PrRow, open_predecessors: &[String], approved_by_comment: bool) -> Light {
     match row.state.as_str() {
         "MERGED" => return Light::Merged,
         "CLOSED" => return Light::Closed,
@@ -74,7 +80,7 @@ pub fn light(row: &PrRow, open_predecessors: &[String]) -> Light {
         Light::Draft
     } else if row.ci_state == "FAILURE" || row.mergeable == "CONFLICTING" || row.review_decision == "CHANGES_REQUESTED" {
         Light::Failing
-    } else if blockers(row, open_predecessors).is_empty() {
+    } else if blockers(row, open_predecessors, approved_by_comment).is_empty() {
         Light::Ready
     } else if row.ci_state == "PENDING" {
         Light::Pending
@@ -166,8 +172,8 @@ mod tests {
     #[test]
     fn green_checks_without_approval_are_healthy_not_ready() {
         let row = row(|_| {});
-        assert_eq!(light(&row, &[]), Light::Healthy);
-        assert_eq!(blockers(&row, &[]), ["not approved"]);
+        assert_eq!(light(&row, &[], false), Light::Healthy);
+        assert_eq!(blockers(&row, &[], false), ["not approved"]);
     }
 
     #[test]
@@ -176,18 +182,18 @@ mod tests {
             row.review_decision = "APPROVED".into();
             row.merge_state = "CLEAN".into();
         });
-        assert_eq!(light(&row, &[]), Light::Ready);
-        assert_eq!(light(&row, &["acme/gears#2".to_string()]), Light::Healthy);
+        assert_eq!(light(&row, &[], false), Light::Ready);
+        assert_eq!(light(&row, &["acme/gears#2".to_string()], false), Light::Healthy);
     }
 
     #[test]
     fn failing_wins_over_everything_open() {
-        assert_eq!(light(&row(|row| row.ci_state = "FAILURE".into()), &[]), Light::Failing);
-        assert_eq!(light(&row(|row| row.mergeable = "CONFLICTING".into()), &[]), Light::Failing);
-        assert_eq!(light(&row(|row| row.review_decision = "CHANGES_REQUESTED".into()), &[]), Light::Failing);
-        assert_eq!(light(&row(|row| row.ci_state = "PENDING".into()), &[]), Light::Pending);
-        assert_eq!(light(&row(|row| row.is_draft = true), &[]), Light::Draft);
-        assert_eq!(light(&row(|row| row.state = "MERGED".into()), &[]), Light::Merged);
+        assert_eq!(light(&row(|row| row.ci_state = "FAILURE".into()), &[], false), Light::Failing);
+        assert_eq!(light(&row(|row| row.mergeable = "CONFLICTING".into()), &[], false), Light::Failing);
+        assert_eq!(light(&row(|row| row.review_decision = "CHANGES_REQUESTED".into()), &[], false), Light::Failing);
+        assert_eq!(light(&row(|row| row.ci_state = "PENDING".into()), &[], false), Light::Pending);
+        assert_eq!(light(&row(|row| row.is_draft = true), &[], false), Light::Draft);
+        assert_eq!(light(&row(|row| row.state = "MERGED".into()), &[], false), Light::Merged);
     }
 
     fn at(hour: u32) -> Option<String> {
@@ -229,6 +235,17 @@ mod tests {
     #[test]
     fn approved_but_blocked_by_github_says_so() {
         let row = row(|row| row.review_decision = "APPROVED".into());
-        assert_eq!(blockers(&row, &[]), ["GitHub: blocked"]);
+        assert_eq!(blockers(&row, &[], false), ["GitHub: blocked"]);
+    }
+
+    #[test]
+    fn a_counted_comment_stands_in_for_the_approval() {
+        // No GitHub approval, so GitHub reports the pull request as blocked.
+        let row = row(|_| {});
+        assert_eq!(blockers(&row, &[], false), ["not approved"]);
+        assert_eq!(light(&row, &[], true), Light::Ready);
+        // It stands in for the approval only: a requested change still blocks.
+        let refused = super::tests::row(|row| row.review_decision = "CHANGES_REQUESTED".into());
+        assert_eq!(light(&refused, &[], true), Light::Failing);
     }
 }

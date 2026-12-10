@@ -8,7 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::model::PrRef;
 use crate::sessions::TaskMark;
 use crate::status::{self, Light, Waiting};
-use crate::store::{Activity, EdgeRow, PrRow, Store};
+use crate::store::{Activity, EdgeRow, PrRow, Store, FLAG_APPROVED_BY_COMMENT, FLAG_MERGING};
 
 /// Days a merged or closed pull request stays on the board.
 const KEEP_FINISHED_DAYS: i64 = 3;
@@ -57,6 +57,9 @@ pub struct PrItem {
     pub task: Option<TaskMark>,
     pub waiting: Option<Waiting>,
     pub blockers: Vec<String>,
+    pub head_sha: String,
+    /// Review points not yet addressed, or addressed but not checked again on the current head.
+    pub open_points: usize,
     /// Pull requests that must merge first and are still open.
     pub after: Vec<PrRef>,
 }
@@ -110,6 +113,9 @@ impl Board {
         let open: HashSet<&PrRef> = rows.iter().filter(|row| row.state != "MERGED").map(|row| &row.pr).collect();
         let no_activity = Activity::default();
         let tasks = store.task_marks()?;
+        let approved_by_comment = store.flags(FLAG_APPROVED_BY_COMMENT)?;
+        let merging = store.flags(FLAG_MERGING)?;
+        let points = store.open_point_counts()?;
         let mut needs: HashMap<String, usize> = HashMap::new();
         for item in store.items(Some("open"))? {
             for reference in item.refs {
@@ -124,7 +130,10 @@ impl Board {
                 .map(|edge| edge.from.clone())
                 .collect();
             let names: Vec<String> = after.iter().map(short).collect();
-            let light = status::light(row, &names);
+            let by_comment = approved_by_comment.contains_key(&row.id);
+            // The monitor's merge counts only for the head it started on.
+            let merging_now = row.state == "OPEN" && merging.get(&row.id).is_some_and(|head| *head == row.head_sha);
+            let light = if merging_now { Light::Merging } else { status::light(row, &names, by_comment) };
             items.insert(
                 row.id,
                 PrItem {
@@ -140,9 +149,11 @@ impl Board {
                     task: tasks.get(&row.pr.to_string()).copied(),
                     waiting: status::waiting(row, activity.get(&row.id).unwrap_or(&no_activity), &me, now),
                     blockers: match light {
-                        Light::Merged | Light::Closed | Light::Unknown | Light::Ready => Vec::new(),
-                        _ => status::blockers(row, &names),
+                        Light::Merged | Light::Closed | Light::Unknown | Light::Ready | Light::Merging => Vec::new(),
+                        _ => status::blockers(row, &names, by_comment),
                     },
+                    head_sha: row.head_sha.clone(),
+                    open_points: points.get(&row.id).copied().unwrap_or(0),
                     after,
                 },
             );
@@ -153,6 +164,11 @@ impl Board {
     #[cfg(test)]
     pub fn item(&self, id: i64) -> Option<&PrItem> {
         self.items.get(&id)
+    }
+
+    /// Every pull request on the board, in no particular order.
+    pub fn items(&self) -> impl Iterator<Item = &PrItem> {
+        self.items.values()
     }
 
     /// The rows of `tab`; groups named in `collapsed` show only their header.

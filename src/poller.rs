@@ -82,6 +82,7 @@ pub fn poll_once(store: &mut Store, config: &Config) -> Result<Report> {
     }
     let now = now();
     report.new_events = apply(store, &snapshots, &me, &now)?;
+    crate::merge::after_poll(store, &config.merge, Utc::now(), Local::now())?;
     store.set_meta("last_poll", &now)?;
     Ok(report)
 }

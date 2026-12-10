@@ -8,7 +8,7 @@ use std::io::{BufRead, Write};
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use crate::config::Slack;
+use crate::config::Config;
 use crate::store::Store;
 use crate::tools;
 
@@ -29,7 +29,7 @@ fn failure(id: &Value, code: i64, message: &str) -> Value {
 }
 
 /// Answers one message; a notification gets no answer.
-pub fn handle(store: &mut Store, slack: &Slack, session: &str, message: &Value) -> Option<Value> {
+pub fn handle(store: &mut Store, config: &Config, session: &str, message: &Value) -> Option<Value> {
     let id = message.get("id")?;
     let params = message.get("params").cloned().unwrap_or(json!({}));
     Some(match message.get("method").and_then(Value::as_str) {
@@ -54,7 +54,7 @@ pub fn handle(store: &mut Store, slack: &Slack, session: &str, message: &Value) 
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
             // A failed tool is a result the model reads, not a protocol error.
-            let (text, is_error) = match tools::call(store, slack, session, name, &arguments) {
+            let (text, is_error) = match tools::call(store, config, session, name, &arguments) {
                 Ok(value) => (value.to_string(), false),
                 Err(error) => (format!("{error:#}"), true),
             };
@@ -66,7 +66,7 @@ pub fn handle(store: &mut Store, slack: &Slack, session: &str, message: &Value) 
 }
 
 /// Serves until standard input closes.
-pub fn serve(store: &mut Store, slack: &Slack, session: &str) -> Result<()> {
+pub fn serve(store: &mut Store, config: &Config, session: &str) -> Result<()> {
     let mut output = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let line = line?;
@@ -74,7 +74,7 @@ pub fn serve(store: &mut Store, slack: &Slack, session: &str) -> Result<()> {
             continue;
         }
         let answer = match serde_json::from_str::<Value>(&line) {
-            Ok(message) => handle(store, slack, session, &message),
+            Ok(message) => handle(store, config, session, &message),
             Err(error) => Some(failure(&Value::Null, -32700, &format!("not JSON: {error}"))),
         };
         if let Some(answer) = answer {
@@ -91,7 +91,7 @@ mod tests {
     use crate::view::tests::sample_store;
 
     fn ask(store: &mut Store, message: Value) -> Value {
-        handle(store, &Slack::default(), "monitor", &message).unwrap()
+        handle(store, &Config::default(), "monitor", &message).unwrap()
     }
 
     #[test]
@@ -100,7 +100,7 @@ mod tests {
         let hello = ask(&mut store, json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2024-11-05" } }));
         assert_eq!(hello["result"]["protocolVersion"], "2024-11-05");
         assert!(hello["result"]["instructions"].as_str().unwrap().contains("never write code"));
-        assert!(handle(&mut store, &Slack::default(), "monitor", &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_none());
+        assert!(handle(&mut store, &Config::default(), "monitor", &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_none());
         let listed = ask(&mut store, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
         assert!(listed["result"]["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "get_overview"));
         let called = ask(&mut store, json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "get_overview", "arguments": {} } }));

@@ -33,6 +33,7 @@ pub fn light_span(light: Light) -> Span<'static> {
         Light::Draft => ("○", Style::new().fg(Color::Gray)),
         Light::Healthy => ("●", Style::new().fg(Color::Green)),
         Light::Ready => ("✔", Style::new().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+        Light::Merging => ("◐", Style::new().fg(PURPLE).add_modifier(Modifier::BOLD)),
         Light::Pending => ("●", Style::new().fg(Color::Yellow)),
         Light::Failing => ("●", Style::new().fg(Color::Red)),
     };
@@ -82,6 +83,10 @@ fn pr_line(item: &PrItem) -> Line<'static> {
     let mut spans = vec![Span::raw("  "), light_span(item.light), Span::raw(" "), mode_span(&item.merge_mode), Span::raw(" ")];
     spans.push(Span::styled(format!("{:<14}", short(&item.pr)), Style::new().add_modifier(Modifier::BOLD)));
     spans.push(needs_span(item.needs_you));
+    if item.open_points > 0 {
+        // Review points raised and not settled yet.
+        spans.push(Span::styled(format!(" ▲{}", item.open_points), Style::new().fg(Color::Yellow)));
+    }
     // A task with a session: yellow until that session has read it, cyan while it works on it.
     match item.task {
         Some(TaskMark::Sent) => spans.push(Span::styled(" ⇢", Style::new().fg(Color::Yellow))),
@@ -214,8 +219,9 @@ impl App {
     fn answer(&mut self, store: &Store, answer: &str) -> Result<()> {
         let Some(item) = self.items.get(self.item_selected).filter(|item| item.status == "open") else { return Ok(()) };
         store.answer_item(item.id, answer, "inbox", &now())?;
-        if !item.action.is_empty() {
-            // A proposal is carried out by the desk itself, so nothing is left for the monitor to do.
+        if item.action.contains("\"do\":\"group\"") {
+            // A proposed group is carried out by the desk itself, so nothing is left for the monitor to do.
+            // Every other answer, a merge go included, goes to the monitor.
             if answer == "accept" {
                 apply_action(store, &item.action)?;
             }
@@ -621,6 +627,28 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_go_reaches_the_monitor_and_the_merge_shows_in_purple() {
+        let mut store = sample_store();
+        let noon = chrono::DateTime::parse_from_rfc3339("2030-01-02T04:00:00Z").unwrap();
+        crate::merge::after_poll(&store, &crate::config::Merge::default(), noon.with_timezone(&Utc), noon.with_timezone(&chrono::Local)).unwrap();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        assert!(screen(&app).contains("MERGE   Merge widgets#1?"), "{}", screen(&app));
+        app.on_key(&store, KeyCode::Char('i')).unwrap();
+        app.on_key(&store, KeyCode::Char('1')).unwrap();
+        // The answer is for the monitor: it is not closed by the desk.
+        let answers = store.take_answers().unwrap();
+        assert_eq!((answers[0].answer.as_str(), answers[0].action.contains("\"head\":\"abc\"")), ("go", true));
+        let config = crate::config::Config::default();
+        crate::tools::call(&mut store, &config, "monitor", "mark_merging", &serde_json::json!({ "pr": "acme/widgets#1" })).unwrap();
+        crate::tools::call(&mut store, &config, "monitor", "review_points", &serde_json::json!({ "pr": "acme/widgets#3", "add": [{ "text": "No test." }] })).unwrap();
+        app.refresh(&store).unwrap();
+        let text = screen(&app);
+        assert!(text.contains("◐ ? widgets#1"), "{text}");
+        assert!(text.contains("widgets#3      ▲1"), "{text}");
+    }
+
+    #[test]
     fn a_typed_answer_is_stored_word_for_word() {
         let store = sample_store();
         let id = add_item(&store, "decide", "Which first?", &["group:chain"]);
@@ -636,7 +664,7 @@ mod tests {
     #[test]
     fn accepting_a_proposed_group_creates_it() {
         let mut store = sample_store();
-        crate::tools::call(&mut store, &crate::config::Slack::default(), "monitor","propose_group", &serde_json::json!({ "name": "pair", "prs": ["acme/widgets#5"], "reason": "r" })).unwrap();
+        crate::tools::call(&mut store, &crate::config::Config::default(), "monitor","propose_group", &serde_json::json!({ "name": "pair", "prs": ["acme/widgets#5"], "reason": "r" })).unwrap();
         let mut app = App::new();
         app.refresh(&store).unwrap();
         app.on_key(&store, KeyCode::Char('i')).unwrap();

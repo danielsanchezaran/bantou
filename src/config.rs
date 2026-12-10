@@ -63,6 +63,59 @@ impl Default for Slack {
     }
 }
 
+/// When a pull request counts as ready to merge, and how a merge is made.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Merge {
+    /// `merge`, `squash` or `rebase`: what the monitor passes to `gh pr merge`.
+    pub method: String,
+    /// Whether a comment such as "LGTM" by someone else, made after the last push, counts as an approval.
+    pub lgtm_counts: bool,
+    /// Minutes a pull request must stay ready before a merge in mode `auto` or a question in mode `ask`.
+    pub wait_minutes: i64,
+    /// When merges may happen.
+    pub window: Schedule,
+}
+
+impl Default for Merge {
+    fn default() -> Self {
+        Self { method: "squash".to_string(), lgtm_counts: false, wait_minutes: 0, window: Schedule::default() }
+    }
+}
+
+/// Where a review finds the rules of a repository.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Review {
+    /// Files looked for at the base of the pull request, in this order.
+    pub rules_files: Vec<String>,
+    /// A file with the rules used when a repository has none of them; empty means the built-in rules.
+    pub default_rules: String,
+}
+
+impl Default for Review {
+    fn default() -> Self {
+        Self {
+            rules_files: ["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md", "CONTRIBUTING.md"].map(String::from).to_vec(),
+            default_rules: String::new(),
+        }
+    }
+}
+
+/// Which posts wait for the user's approval in the inbox.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Reply {
+    pub approve_github: bool,
+    pub approve_slack: bool,
+}
+
+impl Default for Reply {
+    fn default() -> Self {
+        Self { approve_github: true, approve_slack: true }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
@@ -71,6 +124,9 @@ pub struct Config {
     pub discover: Vec<Discover>,
     pub schedule: Schedule,
     pub slack: Slack,
+    pub merge: Merge,
+    pub review: Review,
+    pub reply: Reply,
 }
 
 impl Default for Config {
@@ -88,6 +144,9 @@ impl Default for Config {
             ],
             schedule: Schedule::default(),
             slack: Slack::default(),
+            merge: Merge::default(),
+            review: Review::default(),
+            reply: Reply::default(),
         }
     }
 }

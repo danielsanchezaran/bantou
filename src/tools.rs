@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 use crate::model::PrRef;
 use crate::poller::now;
 use crate::status::{Light, Turn};
-use crate::config::Slack;
+use crate::config::Config;
+use crate::review;
+use crate::store::FLAG_MERGING;
 use crate::sessions::{MsgRow, SessionRow, TaskRow, MONITOR, TASK_KINDS};
 use crate::slack::parse_results;
 use crate::store::{NewItem, Store};
@@ -145,6 +147,34 @@ pub fn tools() -> Vec<Tool> {
             ),
         },
         Tool {
+            name: "set_merge_mode",
+            description: "How a pull request is merged once it is ready: `manual` (the user merges), `ask` (the desk asks the user in the inbox, the default) or `auto` (you are told to merge it). Set `auto` when the user says to merge it once it is ready.",
+            schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT }, "mode": { "type": "string", "enum": crate::store::MERGE_MODES } }), &["pr", "mode"]),
+        },
+        Tool {
+            name: "mark_merging",
+            description: "Call it right after you started the merge of a pull request, so the board shows it as being merged. Merge only on the user's go for that head or a `merge_now` change, and always with the command given there.",
+            schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT } }), &["pr"]),
+        },
+        Tool {
+            name: "review_rules",
+            description: "The rules a review of this pull request must follow: the repository's own rule files at the base branch, or the default rules when it has none. Give the result to whoever reviews.",
+            schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT } }), &["pr"]),
+        },
+        Tool {
+            name: "review_points",
+            description: "The points a review raised on a pull request. `add` records new ones; `set` changes a state: `addressed` when the author says it is fixed, `verified` when the fix was checked on the new commits, `wontfix` when it was decided not to act. Returns the points not settled (`all` for every point).",
+            schema: object(
+                json!({
+                    "pr": { "type": "string", "description": PR_FORMAT },
+                    "add": { "type": "array", "items": { "type": "object", "properties": { "text": { "type": "string" }, "place": { "type": "string", "description": "file:line or a link" } }, "required": ["text"] } },
+                    "set": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "integer" }, "status": { "type": "string", "enum": review::POINT_STATES } }, "required": ["id", "status"] } },
+                    "all": { "type": "boolean" }
+                }),
+                &["pr"],
+            ),
+        },
+        Tool {
             name: "slack_due",
             description: "The one Slack search that reads every watched channel for what is new, with its exact arguments. Call it when `bantou wait` says Slack is due or the user asks about Slack. `watch` adds channels; `force` gives the search whatever the interval.",
             schema: object(
@@ -241,6 +271,7 @@ fn light_name(light: Light) -> &'static str {
         Light::Draft => "draft",
         Light::Healthy => "open, checks green",
         Light::Ready => "ready to merge",
+        Light::Merging => "being merged",
         Light::Pending => "checks running",
         Light::Failing => "failing or blocked",
     }
@@ -275,7 +306,7 @@ fn event_json(event: &crate::store::EventRow) -> Value {
     json!({ "pr": event.pr.to_string(), "kind": event.kind, "by": event.actor, "summary": summary, "url": event.url, "at": event.at })
 }
 
-fn overview(store: &Store) -> Result<Value> {
+fn overview(store: &Store, config: &Config) -> Result<Value> {
     let board = Board::load(store, Utc::now())?;
     let mut groups: Vec<Value> = Vec::new();
     for tab in [Tab::Groups, Tab::Review] {
@@ -297,7 +328,14 @@ fn overview(store: &Store) -> Result<Value> {
         .into_iter()
         .map(|item| json!({ "id": item.id, "kind": item.kind, "title": item.title, "refs": item.refs }))
         .collect();
-    Ok(json!({ "groups": groups, "open_items": items, "last_poll": store.meta("last_poll")? }))
+    // The user's rules for what may be posted or merged without asking them first.
+    let ask_before = |needed: bool| if needed { "the user approves each one in the inbox (approve_post)" } else { "post without asking" };
+    let policy = json!({
+        "github_replies": ask_before(config.reply.approve_github),
+        "slack_posts": ask_before(config.reply.approve_slack),
+        "merge_method": config.merge.method,
+    });
+    Ok(json!({ "groups": groups, "open_items": items, "policy": policy, "last_poll": store.meta("last_poll")? }))
 }
 
 /// Events returned with a pull request unless the caller asks for more.
@@ -402,6 +440,7 @@ fn pr_details(store: &Store, pr: &PrRef, events: u64) -> Result<Value> {
         "open_items": store.items(Some("open"))?.into_iter().filter(|item| item.refs.contains(&reference)).collect::<Vec<_>>(),
         "recent_events": store.pr_events(id, events as usize)?.iter().map(event_json).collect::<Vec<_>>(),
         "owner_session": owner_json(store, pr)?,
+        "review_points_not_settled": item.open_points,
         "slack_threads": store.threads_of(&reference)?.into_iter()
             .map(|(url, title, channel, thread_ts)| json!({ "url": url, "title": title, "channel": channel, "thread_ts": thread_ts })).collect::<Vec<_>>(),
         "decisions": store.decisions(Some(&reference))?,
@@ -465,8 +504,8 @@ pub fn apply_action(store: &Store, action: &str) -> Result<()> {
 }
 
 /// Runs the tool `name` with `args`; `session` names the caller in what it writes.
-pub fn call(store: &mut Store, slack: &Slack, session: &str, name: &str, args: &Value) -> Result<Value> {
-    dispatch(store, slack, session, name, args).map(compact)
+pub fn call(store: &mut Store, config: &Config, session: &str, name: &str, args: &Value) -> Result<Value> {
+    dispatch(store, config, session, name, args).map(compact)
 }
 
 /// How the monitor reads Slack: said with every `slack_due` result.
@@ -480,8 +519,33 @@ search gives a cursor for a next page, search again with that cursor.";
 /// Characters of an unlinked message returned to the monitor.
 const UNLINKED_TEXT: usize = 160;
 
-fn dispatch(store: &mut Store, slack: &Slack, session: &str, name: &str, args: &Value) -> Result<Value> {
+fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args: &Value) -> Result<Value> {
+    let slack = &config.slack;
     match name {
+        "set_merge_mode" => {
+            let pr = PrRef::parse(text(args, "pr")?)?;
+            store.set_merge_mode(store.require_pr_id(&pr)?, text(args, "mode")?)?;
+            Ok(json!({ "pr": pr.to_string(), "merge_mode": text(args, "mode")? }))
+        }
+        "mark_merging" => {
+            let pr = PrRef::parse(text(args, "pr")?)?;
+            let row = store.get_pr(&pr)?.with_context(|| format!("{pr} is not watched"))?;
+            store.set_flag(row.id, FLAG_MERGING, Some(&row.head_sha))?;
+            Ok(json!({ "pr": pr.to_string(), "merging_head": row.head_sha }))
+        }
+        "review_rules" => review::rules(store, &config.gh, &config.review, &PrRef::parse(text(args, "pr")?)?),
+        "review_points" => {
+            let pr = PrRef::parse(text(args, "pr")?)?;
+            for point in args.get("add").and_then(Value::as_array).cloned().unwrap_or_default() {
+                store.add_point(&pr, text(&point, "text")?, optional_text(&point, "place"), session, &now())?;
+            }
+            for change in args.get("set").and_then(Value::as_array).cloned().unwrap_or_default() {
+                store.set_point(change.get("id").and_then(Value::as_i64).context("`id` is required")?, text(&change, "status")?)?;
+            }
+            let all = args.get("all").and_then(Value::as_bool) == Some(true);
+            let points: Vec<_> = store.points(&pr)?.into_iter().filter(|point| all || matches!(point.status.as_str(), "open" | "addressed")).collect();
+            Ok(json!({ "points": points }))
+        }
         "slack_due" => {
             for channel in args.get("watch").and_then(Value::as_array).cloned().unwrap_or_default() {
                 store.watch_channel(text(&channel, "id")?, optional_text(&channel, "name"))?;
@@ -534,7 +598,7 @@ fn dispatch(store: &mut Store, slack: &Slack, session: &str, name: &str, args: &
                 store.people()?.into_iter().map(|(name, github, slack)| json!({ "name": name, "github": github, "slack": slack })).collect();
             Ok(json!({ "people": people }))
         }
-        "get_overview" => overview(store),
+        "get_overview" => overview(store, config),
         "get_focus" => match store.meta("focus")? {
             Some(focus) if focus.starts_with("group:") => {
                 Ok(json!({ "focus": focus, "group": group_details(store, focus.trim_start_matches("group:"))? }))
@@ -716,7 +780,7 @@ mod tests {
     use crate::view::tests::sample_store;
 
     fn run(store: &mut Store, name: &str, args: Value) -> Value {
-        call(store, &Slack::default(), "monitor", name, &args).unwrap()
+        call(store, &Config::default(), "monitor", name, &args).unwrap()
     }
 
     #[test]
@@ -732,13 +796,13 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
         let recorded = run(&mut store, "slack_record", json!({ "results": results }));
         assert_eq!((recorded["new"].as_i64(), recorded["not_linked"][0]["text"].as_str()), (Some(2), Some("anyone for lunch")));
         // A result the desk cannot read is refused, not counted as "nothing new".
-        assert!(call(&mut store, &Slack::default(), "monitor", "slack_record", &json!({ "results": "### Result 1 of 1\n1. #team - Lead: hi" })).is_err());
+        assert!(call(&mut store, &Config::default(), "monitor", "slack_record", &json!({ "results": "### Result 1 of 1\n1. #team - Lead: hi" })).is_err());
         // Just read, so nothing is due; the user asking overrides the interval.
         assert!(run(&mut store, "slack_due", json!({}))["search"].is_null());
         assert_eq!(run(&mut store, "slack_due", json!({ "force": true }))["latest"], "4070908900.000100");
         run(&mut store, "record_decision", json!({ "text": "merge it after the release", "by": "lead", "refs": ["acme/widgets#1"] }));
         run(&mut store, "record_ping", json!({ "pr": "acme/widgets#1", "person": "reviewer", "place": "github" }));
-        let refused = call(&mut store, &Slack::default(), "monitor", "record_ping", &json!({ "pr": "acme/widgets#1", "person": "reviewer" }));
+        let refused = call(&mut store, &Config::default(), "monitor", "record_ping", &json!({ "pr": "acme/widgets#1", "person": "reviewer" }));
         assert!(refused.unwrap_err().to_string().contains("Do not ping again"));
         let pr = run(&mut store, "get_pr", json!({ "pr": "acme/widgets#1" }));
         assert_eq!(pr["decisions"][0]["text"], "merge it after the release");
@@ -751,12 +815,12 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
     fn every_tool_listed_can_be_called() {
         let mut store = sample_store();
         for tool in tools() {
-            let result = call(&mut store, &Slack::default(), "monitor",tool.name, &json!({}));
+            let result = call(&mut store, &Config::default(), "monitor",tool.name, &json!({}));
             if let Err(error) = result {
                 assert!(!error.to_string().contains("unknown tool"), "{} is listed but not handled", tool.name);
             }
         }
-        assert!(call(&mut store, &Slack::default(), "monitor","nope", &json!({})).is_err());
+        assert!(call(&mut store, &Config::default(), "monitor","nope", &json!({})).is_err());
     }
 
     #[test]
@@ -770,7 +834,7 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
         // Two checks passed; the one still running is the only one named.
         assert_eq!(pr["checks_passed"], 2);
         assert_eq!(pr["checks_not_passed"], json!([{ "name": "lint", "result": "PENDING" }]));
-        assert!(call(&mut store, &Slack::default(), "monitor","get_pr", &json!({ "pr": "acme/widgets#99" })).is_err());
+        assert!(call(&mut store, &Config::default(), "monitor","get_pr", &json!({ "pr": "acme/widgets#99" })).is_err());
     }
 
     #[test]
@@ -787,7 +851,7 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
         assert_eq!(changes["answered_items_not_closed"], json!([id]));
         assert!(run(&mut store, "get_changes", json!({}))["answers"].is_null());
         run(&mut store, "close_item", json!({ "id": id, "status": "done" }));
-        assert!(call(&mut store, &Slack::default(), "monitor","close_item", &json!({ "id": id, "status": "done" })).is_err());
+        assert!(call(&mut store, &Config::default(), "monitor","close_item", &json!({ "id": id, "status": "done" })).is_err());
     }
 
     #[test]
@@ -821,7 +885,7 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
     fn fix_it_goes_to_the_owner_and_the_answer_comes_back_as_a_change() {
         let mut store = sample_store();
         // Nobody owns the pull request yet: the monitor is told to ask, not to act.
-        let refused = call(&mut store, &Slack::default(), "monitor","send_task", &json!({ "pr": "acme/widgets#3", "kind": "fix", "text": "Fix the lint check." }));
+        let refused = call(&mut store, &Config::default(), "monitor","send_task", &json!({ "pr": "acme/widgets#3", "kind": "fix", "text": "Fix the lint check." }));
         assert!(refused.unwrap_err().to_string().contains("no session owns acme/widgets#3"));
         store.register_session("dev-id", "developer", "/work/widgets", "", "t").unwrap();
         run(&mut store, "assign_pr", json!({ "pr": "acme/widgets#3", "session": "widgets-dev" }));
@@ -881,7 +945,7 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
         let mut store = sample_store();
         run(&mut store, "add_note", json!({ "target": "group:chain", "text": "lands this week" }));
         assert_eq!(run(&mut store, "get_group", json!({ "name": "chain" }))["notes"][0]["text"], "lands this week");
-        assert!(call(&mut store, &Slack::default(), "monitor","add_note", &json!({ "target": "group:none", "text": "x" })).is_err());
+        assert!(call(&mut store, &Config::default(), "monitor","add_note", &json!({ "target": "group:none", "text": "x" })).is_err());
         assert_eq!(run(&mut store, "get_focus", json!({}))["focus"], "nothing selected");
         store.set_meta("focus", "acme/widgets#3").unwrap();
         assert_eq!(run(&mut store, "get_focus", json!({}))["pr"]["state"], "failing or blocked");
