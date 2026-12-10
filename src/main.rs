@@ -1,3 +1,4 @@
+mod chat;
 mod cli;
 mod config;
 mod diff;
@@ -122,8 +123,15 @@ enum Command {
         #[arg(long, default_value = "")]
         detail: String,
     },
-    /// Open the desk (the default)
-    Desk,
+    /// Open the desk (the default); with --chat, the monitor's Claude Code and the poller in the same window
+    Desk {
+        /// Run the monitor's Claude Code in a pane of the desk, and the poller beside it
+        #[arg(long)]
+        chat: bool,
+        /// Arguments for the monitor's `claude`
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, requires = "chat")]
+        args: Vec<String>,
+    },
     /// Print every pull request by group, with its state
     Status,
     /// Print recent events
@@ -224,7 +232,7 @@ fn main() -> Result<()> {
     let config = Config::load()?;
     let mut store = Store::open(&config::store_path()?)?;
     let named = cli.as_session.as_deref();
-    match cli.command.unwrap_or(Command::Desk) {
+    match cli.command.unwrap_or(Command::Desk { chat: false, args: Vec::new() }) {
         Command::Poll { once: true } => {
             let report = poller::poll_once(&mut store, &config)?;
             println!("polled {}, {} new events", report.polled, report.new_events);
@@ -282,13 +290,8 @@ fn main() -> Result<()> {
         Command::Mcp { session } => mcp::serve(&mut store, &config, &session)?,
         Command::Monitor { args } => {
             use std::os::unix::process::CommandExt;
-            let exe = std::env::current_exe()?.to_string_lossy().to_string();
-            let servers = serde_json::json!({ "mcpServers": { "bantou": { "command": exe, "args": ["mcp"] } } });
-            let error = std::process::Command::new("claude")
-                .env("BANTOU_ROLE", sessions::MONITOR)
-                .args(["--mcp-config", &servers.to_string(), "--settings", &setup::hook_settings(&exe).to_string()])
-                .args(args)
-                .exec();
+            let argv = monitor_command(&args)?;
+            let error = std::process::Command::new(&argv[0]).env("BANTOU_ROLE", sessions::MONITOR).args(&argv[1..]).exec();
             return Err(error).context("could not start `claude`");
         }
         Command::Up { detached, args } => {
@@ -342,7 +345,21 @@ fn main() -> Result<()> {
             std::fs::write(&path, toml::to_string_pretty(&chosen)?).with_context(|| format!("could not write {}", path.display()))?;
             println!("\nwritten to {}", path.display());
         }
-        Command::Desk => tui::run(&store)?,
+        Command::Desk { chat: false, .. } => tui::run(&store, None)?,
+        Command::Desk { chat: true, args } => {
+            // One window holds everything: the poller runs beside the desk and stops with it.
+            let mut poller = std::process::Command::new(std::env::current_exe()?)
+                .arg("poll")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .context("could not start the poller")?;
+            let result = tui::run(&store, Some(&monitor_command(&args)?));
+            let _ = poller.kill();
+            let _ = poller.wait();
+            result?;
+        }
         Command::Status => print_status(&store)?,
         Command::Events { unseen, limit } => {
             for event in store.events(unseen, limit)? {
@@ -385,6 +402,15 @@ fn up(detached: bool, monitor_args: &[String]) -> Result<()> {
     // Inside tmux a client switches to the session; outside, it attaches.
     let verb = if std::env::var_os("TMUX").is_some() { "switch-client" } else { "attach-session" };
     tmux(&[verb, "-t", TMUX_SESSION])
+}
+
+/// The command of the monitor: the unmodified `claude` with the desk's tools and hooks, then `args`.
+fn monitor_command(args: &[String]) -> Result<Vec<String>> {
+    let exe = std::env::current_exe()?.to_string_lossy().to_string();
+    let servers = serde_json::json!({ "mcpServers": { "bantou": { "command": exe, "args": ["mcp"] } } });
+    let mut argv = vec!["claude".to_string(), "--mcp-config".to_string(), servers.to_string(), "--settings".to_string(), setup::hook_settings(&exe).to_string()];
+    argv.extend(args.iter().cloned());
+    Ok(argv)
 }
 
 /// The symbol and ANSI colour of a light, for plain terminal output.

@@ -5,7 +5,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Utc;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::execute;
+use tui_term::widget::{Cursor, PseudoTerminal};
+
+use crate::chat::Chat;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -147,6 +151,8 @@ fn event_color(kind: &str) -> Color {
 pub enum Pane {
     Board,
     Inbox,
+    /// The monitor's Claude Code, when the desk runs it.
+    Chat,
 }
 
 /// What the user is looking at.
@@ -166,6 +172,9 @@ pub struct App {
     pub last_poll: String,
     /// What the board last told the store is selected.
     focus: String,
+    /// The monitor's Claude Code, when the desk runs it in its own window.
+    pub chat: Option<Chat>,
+    chat_ended: bool,
 }
 
 impl App {
@@ -182,6 +191,8 @@ impl App {
             details: Vec::new(),
             last_poll: String::new(),
             focus: String::new(),
+            chat: None,
+            chat_ended: false,
         }
     }
 
@@ -193,12 +204,12 @@ impl App {
         self.items = store.items(Some("open"))?;
         self.items.extend(store.items(Some("answered"))?);
         self.item_selected = self.item_selected.min(self.items.len().saturating_sub(1));
-        if self.items.is_empty() {
+        if self.items.is_empty() && self.pane == Pane::Inbox {
             self.pane = Pane::Board;
         }
         self.details = match (self.pane, self.rows.get(self.selected), self.items.get(self.item_selected)) {
             (Pane::Inbox, _, Some(item)) => item_details(item),
-            (Pane::Board, Some(Row::Pr(item)), _) => details(store, item)?,
+            (Pane::Board | Pane::Chat, Some(Row::Pr(item)), _) => details(store, item)?,
             _ => Vec::new(),
         };
         self.last_poll = store.meta("last_poll")?.unwrap_or_default();
@@ -422,10 +433,32 @@ fn item_details(item: &ItemRow) -> Vec<Line<'static>> {
     lines
 }
 
+/// The areas of the board, of the inbox with the details, of the chat when there is one, and of the footer.
+fn areas(whole: Rect, with_chat: bool) -> (Rect, Rect, Option<Rect>, Rect) {
+    let [body, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(whole);
+    if with_chat {
+        let [left, right, chat] =
+            Layout::horizontal([Constraint::Percentage(33), Constraint::Percentage(22), Constraint::Percentage(45)]).areas(body);
+        (left, right, Some(chat), footer)
+    } else {
+        let [left, right] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(body);
+        (left, right, None, footer)
+    }
+}
+
 pub fn draw(frame: &mut Frame, app: &App) {
-    let [body, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
-    let [left, right] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(body);
+    let (left, right, chat_area, footer) = areas(frame.area(), app.chat.is_some());
     draw_board(frame, app, left);
+    if let (Some(chat), Some(area)) = (&app.chat, chat_area) {
+        let focused = app.pane == Pane::Chat;
+        let title = if app.chat_ended { " claude (ended) " } else { " claude " };
+        let block = Block::new().borders(Borders::ALL).border_style(if focused { Style::new().fg(Color::Cyan) } else { Style::new() }).title(title);
+        let mut cursor = Cursor::default();
+        if !focused {
+            cursor.hide();
+        }
+        chat.with_screen(|screen| frame.render_widget(PseudoTerminal::new(screen).block(block).cursor(cursor), area));
+    }
     // The inbox takes the lines it needs, at most half of the column.
     let inbox_height = if app.items.is_empty() { 3 } else { (app.items.len() as u16 + 2).min(right.height / 2) };
     let [inbox_area, details_area] = Layout::vertical([Constraint::Length(inbox_height), Constraint::Min(1)]).areas(right);
@@ -443,7 +476,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     let title = match (app.pane, app.rows.get(app.selected)) {
         (Pane::Inbox, _) => " Item ".to_string(),
-        (Pane::Board, Some(Row::Pr(item))) => format!(" {} ", short(&item.pr)),
+        (Pane::Board | Pane::Chat, Some(Row::Pr(item))) => format!(" {} ", short(&item.pr)),
         _ => " Details ".to_string(),
     };
     let details = Paragraph::new(app.details.clone()).wrap(Wrap { trim: false }).block(Block::new().borders(Borders::ALL).title(title));
@@ -452,9 +485,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let footer_line = match (&app.input, app.pane) {
         (Some(text), _) => Line::from(vec![Span::styled(" answer: ", Style::new().fg(ORANGE)), Span::raw(format!("{text}▏")), Span::styled("   ⏎ send  esc cancel", Style::new().fg(Color::DarkGray))]),
         (None, Pane::Inbox) => Line::from(Span::styled(" ↑↓ move  1-9 choose  t type  x drop  i back to board", Style::new().fg(Color::DarkGray))),
+        (None, Pane::Chat) => Line::from(Span::styled(" F2 back to the board  shift+PgUp/PgDn scroll  every other key goes to claude", Style::new().fg(Color::DarkGray))),
         (None, Pane::Board) => {
             let poll = if app.last_poll.is_empty() { "never".to_string() } else { local_time(&app.last_poll) };
-            let help = format!(" ↑↓ move  ←→ tab  ⏎ open/seen  m merge mode  i inbox  q quit    last poll {poll}");
+            let chat = if app.chat.is_some() { "F2 claude  " } else { "" };
+            let help = format!(" ↑↓ move  ←→ tab  ⏎ open/seen  m merge mode  i inbox  {chat}q quit    last poll {poll}");
             Line::from(Span::styled(help, Style::new().fg(Color::DarkGray)))
         }
     };
@@ -478,29 +513,90 @@ fn draw_board(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// Runs the desk until the user quits.
-pub fn run(store: &Store) -> Result<()> {
+///
+/// With `monitor`, the command of the monitor's Claude Code, that program runs in a pane of the desk.
+pub fn run(store: &Store, monitor: Option<&[String]>) -> Result<()> {
     let mut terminal = ratatui::init();
-    let result = run_loop(&mut terminal, store);
+    if monitor.is_some() {
+        let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    }
+    let result = run_loop(&mut terminal, store, monitor);
+    if monitor.is_some() {
+        let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    }
     ratatui::restore();
     result
 }
 
-fn run_loop(terminal: &mut ratatui::DefaultTerminal, store: &Store) -> Result<()> {
+/// The size of the screen inside the chat pane's border.
+fn chat_size(whole: Rect) -> (u16, u16) {
+    let area = areas(whole, true).2.unwrap_or_default();
+    (area.height.saturating_sub(2).max(1), area.width.saturating_sub(2).max(1))
+}
+
+/// Handles a key while the chat has the keys; false when the key is not for the chat.
+fn on_chat_key(app: &mut App, key: KeyEvent, page: isize) -> Result<bool> {
+    let Some(chat) = app.chat.as_mut() else { return Ok(false) };
+    let board_free = app.pane == Pane::Board && app.input.is_none();
+    match (app.pane, key.code) {
+        (Pane::Chat, KeyCode::F(2)) => app.pane = Pane::Board,
+        (_, KeyCode::F(2)) if !app.chat_ended => app.pane = Pane::Chat,
+        (_, KeyCode::Char('c')) if board_free && !app.chat_ended && key.modifiers.is_empty() => app.pane = Pane::Chat,
+        (Pane::Chat, KeyCode::PageUp) if key.modifiers.contains(KeyModifiers::SHIFT) => chat.scroll(page),
+        (Pane::Chat, KeyCode::PageDown) if key.modifiers.contains(KeyModifiers::SHIFT) => chat.scroll(-page),
+        (Pane::Chat, _) => chat.key(key)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn run_loop(terminal: &mut ratatui::DefaultTerminal, store: &Store, monitor: Option<&[String]>) -> Result<()> {
     let mut app = App::new();
+    if let Some(argv) = monitor {
+        let (rows, cols) = chat_size(terminal.size()?.into());
+        app.chat = Some(Chat::spawn(argv, &[("BANTOU_ROLE", crate::sessions::MONITOR)], rows, cols)?);
+        app.pane = Pane::Chat;
+    }
     app.refresh(store)?;
     let mut refreshed = Instant::now();
+    // With a chat the screen is drawn when something changed, and looked at often; without, four times a second.
+    let wait = Duration::from_millis(if app.chat.is_some() { 16 } else { 250 });
+    let mut redraw = true;
     loop {
-        terminal.draw(|frame| draw(frame, &app))?;
-        if event::poll(Duration::from_millis(250))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press && !app.on_key(store, key.code)? {
-                    return Ok(());
+        let (rows, cols) = chat_size(terminal.size()?.into());
+        if let Some(chat) = app.chat.as_mut() {
+            chat.resize(rows, cols)?;
+            redraw |= chat.take_changed();
+            if !app.chat_ended && chat.ended() {
+                app.chat_ended = true;
+                app.pane = if app.pane == Pane::Chat { Pane::Board } else { app.pane };
+                redraw = true;
+            }
+        }
+        if redraw || app.chat.is_none() {
+            terminal.draw(|frame| draw(frame, &app))?;
+            redraw = false;
+        }
+        if event::poll(wait)? {
+            redraw = true;
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if !on_chat_key(&mut app, key, (rows / 2) as isize)? && !app.on_key(store, key.code)? {
+                        return Ok(());
+                    }
                 }
+                Event::Paste(text) if app.pane == Pane::Chat => {
+                    if let Some(chat) = app.chat.as_mut() {
+                        chat.paste(&text)?;
+                    }
+                }
+                _ => {}
             }
         }
         if refreshed.elapsed() >= REFRESH {
             app.refresh(store)?;
             refreshed = Instant::now();
+            redraw = true;
         }
     }
 }

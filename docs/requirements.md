@@ -17,7 +17,7 @@ left`.
 | R7 | See quickly whether Claude needs the user's input; nothing gets missed | M3 | done (M3): "Needs you" pane, orange mark on the pull request and its group, answered by key; an answer stays listed until its item is closed |
 | R8 | PR chains and merge order | M1, M2 | partly (M2): members shown in merge order, open predecessors block "ready"; a check that a pinned commit contains the base's pin is not built |
 | R9 | A space for meta questions across PRs (merge order, cross-PR decisions) | M3 | done (M3): inbox items of kind `meta` and `decide`, attached to a group or to several pull requests |
-| R10 | Embedded Claude conversation; the real Claude Code, no other harness | M4, M7 | partly (M4): `bantou up` opens the desk and the unmodified `claude` side by side in tmux, with the poller in a second window; one window without tmux in M7 |
+| R10 | Embedded Claude conversation; the real Claude Code, no other harness | M4, M7 | done (M7): `bantou desk --chat` runs the unmodified `claude` in a pane of the desk, as its terminal, with the poller beside it; `bantou up` does the same with tmux panes. Checked with a real session using the desk's tools from inside the pane |
 | R11 | Get in context for one PR, or the whole picture | M3 | done (M3): `get_pr`, `get_group`, `get_overview`, and `get_focus` for the board's selection; checked with a real Claude Code session |
 | R12 | Accept merge, review, schedule and reply policies, or interview the user to create them | M6, M8 | done (M8): `config.toml` holds the schedule, the merge rules (method, whether an LGTM comment counts, wait, window), the review rule files and which posts need approval; `bantou init` asks for them in the terminal and writes the file |
 | R13 | The tool is for one monitor Claude; code and large reviews go to developer sessions or subagents | M4 | done (M4): `send_task` to the owning session; the monitor's edit tools are denied by hook; review storage per head in M6 |
@@ -36,7 +36,7 @@ left`.
 | R26 | Covers what the current monitor sessions do (design section 17) | M1 to M8 | partly: see "Not built yet" below |
 | R27 | Slack is read cheaply (one search per channel, helper, adaptive interval) | M5 | done (M5): one search for all channels after one watermark, only relevant messages handed over, the desk parses them, interval 10 min after a message and 60 min when quiet; measured about 460 output tokens for a read with nothing new |
 | R28 | One monitor for everything; topics separated visually | M2, M3 | done (M4): one store, one board and one inbox for every group; whichever session holds the monitor role receives what is addressed to `monitor` |
-| R29 | Milestones, a commit after each, checked against this list | all | done for M0 to M6 and M8; M7 not started |
+| R29 | Milestones, a commit after each, checked against this list | all | done for M0 to M8 |
 | R30 | When a PR merges or changes, the sessions whose work depends on it are notified automatically, so they can adjust | M4 | done (M4): the poller itself tells owners of dependent pull requests and followers, without a model |
 | R31 | Reviews allow back and forth: reviewer and author (or the user) ask and answer questions before the review is final | M4 | done (M4): every task is a thread either side can add to; a reviewer's question goes to the pull request's owner |
 | R32 | The tool does not waste tokens: no model where code suffices, compact tool results, each change delivered once | all | done (M6): poller, board, merge questions, notices and task delivery use no model; tool results compact and capped; developer sessions carry no tool descriptions; Slack reads hand over only relevant messages |
@@ -56,15 +56,14 @@ left`.
 | M7 | Embedded Claude Code pane inside the desk | manual run; render check |
 | M8 | Plugin packaging, install instructions, first-run interview | install on a clean config folder |
 
-M0 to M6 and M8 are built. For M8 the hooks are installed by `bantou install` into Claude Code's
-settings instead of a plugin package. M7 is not started: `bantou up` puts the desk and the
-unmodified `claude` side by side in tmux instead.
+M0 to M8 are built. For M8 the hooks are installed by `bantou install` into Claude Code's
+settings instead of a plugin package.
 
 ## Not built yet
 
 From design section 17 and the requests above:
 
-- A single window without tmux (M7).
+- In the chat pane: mouse selection and wheel scrolling (scrolling is Shift+PageUp / PageDown).
 - Events of the base branch: "the base moved", "a merged pull request touches files of an open one".
 - The branch rules of a repository (required approvals, required checks, up-to-date rule) read
   from GitHub; today what counts as an approval is one setting for all repositories.

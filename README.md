@@ -60,14 +60,18 @@ reasons, is in [docs/design.md](docs/design.md); what was asked for and where it
 
 ## Start
 
-Needs: Rust, the GitHub CLI `gh` (logged in), `tmux`, and Claude Code.
+Needs: Rust, the GitHub CLI `gh` (logged in) and Claude Code.
 
 ```sh
 cargo install --path .
-bantou init        # a few questions: schedule, merge rules, approvals, Slack
-bantou install     # adds the hooks to Claude Code's user settings (bantou uninstall removes them)
-bantou up          # the desk, the monitor and the poller, side by side in tmux
+bantou init          # a few questions: schedule, merge rules, approvals, Slack
+bantou install       # adds the hooks to Claude Code's user settings (bantou uninstall removes them)
+bantou desk --chat   # one window: the board, the inbox, the monitor's Claude Code, and the poller
 ```
+
+`F2` moves the keys between the board and Claude Code. Arguments after `--` go to `claude`, for
+example `bantou desk --chat -- --resume`. `bantou up` opens the same three parts as tmux panes
+instead, for those who prefer tmux.
 
 `bantou init` writes `~/.config/bantou/config.toml`; the store is
 `~/.local/share/bantou/bantou.db`. Pull requests you opened and reviews requested from you are
@@ -87,6 +91,7 @@ bantou edge owner/name#12 merge_before owner/name#13
 | `Enter` | fold a group, or mark a pull request's events as seen |
 | `m` | change the merge mode of the selected pull request |
 | `i` | go to the inbox and back |
+| `F2` | go to Claude Code and back (`c` also goes there); there, Shift+PageUp / PageDown scroll |
 | `1`–`9`, `t`, `x` | in the inbox: choose an answer, type one, drop the item |
 | `q` | quit |
 
