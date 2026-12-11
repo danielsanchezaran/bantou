@@ -170,6 +170,38 @@ fn outdated_marks(store: &Store) -> Result<Option<String>> {
     Ok((!outdated.is_empty()).then(|| format!("bantou: these marks were made for an older commit; check them and renew or remove them: {}.", outdated.join(", "))))
 }
 
+/// One line naming the summaries that an update after them has made old: a group's summary older than
+/// a member's, and the desk's `today` older than any summary.
+fn stale_summaries(store: &Store) -> Result<Option<String>> {
+    let marks = store.marks()?;
+    let summary_at = |target: &str| marks.get(target).and_then(|list| list.iter().find(|mark| mark.name == crate::marks::SUMMARY)).map(|mark| mark.at.clone());
+    let mut stale = Vec::new();
+    let mut newest = String::new();
+    for row in store.list_prs()? {
+        if let Some(at) = summary_at(&row.pr.to_string()) {
+            newest = newest.max(at);
+        }
+    }
+    for group in store.groups()? {
+        let target = format!("group:{}", group.name);
+        let Some(own) = summary_at(&target) else { continue };
+        let mut newer = false;
+        for id in store.group_members(group.id)? {
+            let Some(row) = store.list_prs()?.into_iter().find(|row| row.id == id) else { continue };
+            newer |= summary_at(&row.pr.to_string()).is_some_and(|at| at > own);
+        }
+        if newer {
+            stale.push(format!("{target} [summary]"));
+        }
+        newest = newest.max(own);
+    }
+    let today = marks.get(crate::marks::DESK).and_then(|list| list.iter().find(|mark| mark.name == "today"));
+    if today.is_some_and(|mark| mark.at < newest) {
+        stale.push("desk [today]".to_string());
+    }
+    Ok((!stale.is_empty()).then(|| format!("bantou: these were written before a summary they rest on changed; renew them: {}.", stale.join(", "))))
+}
+
 /// Seconds within which a second copy of the same hook event is a duplicate.
 const CLAIM_SECONDS: i64 = 5;
 
@@ -258,6 +290,7 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             reasons.extend(wait_reminder(store, &session, now)?);
             if session.role == MONITOR {
                 reasons.extend(outdated_marks(store)?);
+                reasons.extend(stale_summaries(store)?);
                 reasons.extend(silent_tasks(store, now)?);
             }
             Ok((!reasons.is_empty()).then(|| json!({ "decision": "block", "reason": reasons.join("\n") }).to_string()))
@@ -330,6 +363,31 @@ mod tests {
 
     fn monitor() -> Env {
         Env { role: MONITOR.to_string(), ..Env::default() }
+    }
+
+    #[test]
+    fn a_summary_older_than_what_it_rests_on_is_named_to_the_monitor() {
+        let store = sample_store();
+        let set = |target: &str, name: &str, at: &str| {
+            let mark = crate::marks::Mark { name: name.into(), text: "x".into(), at: at.into(), ..Default::default() };
+            store.set_mark(target, &mark).unwrap();
+        };
+        let stale = || stale_summaries(&store).unwrap();
+        set("group:chain", "summary", "2030-01-02T10:00:00Z");
+        set("desk", "today", "2030-01-02T11:00:00Z");
+        set("acme/widgets#1", "summary", "2030-01-02T09:00:00Z");
+        assert_eq!(stale(), None);
+        set("acme/widgets#2", "summary", "2030-01-02T12:00:00Z");
+        let line = stale().unwrap();
+        assert!(line.contains("group:chain [summary]") && line.contains("desk [today]"), "{line}");
+        set("group:chain", "summary", "2030-01-02T12:30:00Z");
+        let line = stale().unwrap();
+        assert!(!line.contains("group:chain") && line.contains("desk [today]"), "{line}");
+        set("desk", "today", "2030-01-02T13:00:00Z");
+        assert_eq!(stale(), None);
+        // A pull request outside the group does not make the group's summary old.
+        set("acme/widgets#5", "summary", "2030-01-02T14:00:00Z");
+        assert!(!stale().unwrap().contains("group:chain"));
     }
 
     #[test]
