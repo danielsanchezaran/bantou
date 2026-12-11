@@ -95,7 +95,15 @@ pub fn wait(store: &mut Store, config: &Config, caller: &Caller, timeout: u64) -
 pub fn task_list(store: &mut Store, caller: &Caller, all: bool) -> Result<String> {
     let unread = store.take_messages(&caller.address, &now())?;
     let mut out = String::new();
-    for task in store.tasks_of(&caller.address)? {
+    // Tasks the reading itself closed (a notice) are still shown once, with their reason.
+    let mut tasks = store.tasks_of(&caller.address)?;
+    for message in &unread {
+        if !tasks.iter().any(|task| task.id == message.task_id) {
+            tasks.extend(store.task(message.task_id)?);
+        }
+    }
+    tasks.sort_by_key(|task| task.id);
+    for task in tasks {
         let messages = if all {
             store.messages(task.id)?
         } else {
@@ -108,6 +116,9 @@ pub fn task_list(store: &mut Store, caller: &Caller, all: bool) -> Result<String
         out.push_str(&format!("#{} {}{}\n", task.id, task.kind, about));
         for message in messages {
             out.push_str(&format!("  {}: {}\n", store.address_name(&message.from)?, message.text));
+        }
+        if !task.closed_reason.is_empty() {
+            out.push_str(&format!("  closed: {}\n", task.closed_reason));
         }
     }
     // A notice needs no answer; everything else is a thread.
@@ -147,8 +158,12 @@ pub fn task_reply(store: &Store, caller: &Caller, id: i64, text: &str, done: boo
     if task.from != crate::sessions::DESK && !text.trim().is_empty() {
         store.reply_task(id, &caller.address, text, &now())?;
     }
-    if done {
+    // The rule of the task's kind may have closed it with this reply already.
+    if done && store.task(id)?.is_some_and(|task| task.status == "open") {
         store.close_task(id, "done", &now())?;
+    }
+    if let Some(task) = store.task(id)?.filter(|task| !task.closed_reason.is_empty()) {
+        println!("task {id} closed: {}", task.closed_reason);
     }
     Ok(())
 }

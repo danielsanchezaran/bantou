@@ -40,6 +40,8 @@ pub fn apply(store: &mut Store, snapshots: &[PrSnapshot], me: &str, now: &str) -
         let recorded =
             store.record_poll(snapshot, &outcome.mergeable, outcome.mergeable_pending.as_deref(), &outcome.events, first_poll, now)?;
         new_events += recorded;
+        // A work task whose reply named this commit is done once the commit is the head.
+        store.close_pushed_tasks(&snapshot.pr, &snapshot.head_sha, now)?;
         // The first poll only records the state; a repeated poll records nothing new.
         if first_poll || recorded == 0 {
             continue;

@@ -262,6 +262,9 @@ CREATE TABLE desk_msg (
 ALTER TABLE desk_msg ADD COLUMN by TEXT NOT NULL DEFAULT 'user';
 "#, r#"
 ALTER TABLE item ADD COLUMN closed_at TEXT NOT NULL DEFAULT '';
+"#, r#"
+ALTER TABLE task ADD COLUMN closed_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE task ADD COLUMN commit_sha TEXT NOT NULL DEFAULT '';
 "#];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.
@@ -524,7 +527,13 @@ impl Store {
             conn.execute_batch(&format!("BEGIN;\n{migration}\nPRAGMA user_version = {};\nCOMMIT;", index + 1))
                 .with_context(|| format!("schema change {} failed", index + 1))?;
         }
-        Ok(Self { conn })
+        let store = Self { conn };
+        // Once, when the closing rules arrived: tasks left open by the old way are closed by them.
+        if store.meta("zombie_tasks_closed")?.is_none() {
+            store.close_zombie_tasks(&chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))?;
+            store.set_meta("zombie_tasks_closed", "1")?;
+        }
+        Ok(store)
     }
 
     /// Starts watching `pr`, also one forgotten before; returns its row id. Adding a watched pull request again changes nothing.

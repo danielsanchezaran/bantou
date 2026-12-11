@@ -56,6 +56,8 @@ pub struct TaskRow {
     /// `open`, `done` or `dropped`.
     pub status: String,
     pub created_at: String,
+    /// Why the desk closed it by its own rule (`answered`, `delivered`, `pushed abc1234`, `PR merged`), or empty.
+    pub closed_reason: String,
 }
 
 /// One message of a thread.
@@ -101,10 +103,11 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<TaskRow> {
         to: row.get(4)?,
         status: row.get(5)?,
         created_at: row.get(6)?,
+        closed_reason: row.get(7)?,
     })
 }
 
-const TASK_COLUMNS: &str = "id, kind, pr, from_session, to_session, status, created_at";
+const TASK_COLUMNS: &str = "id, kind, pr, from_session, to_session, status, created_at, closed_reason";
 
 impl Store {
     /// Records that a session started or is still alive, and returns it.
@@ -261,13 +264,86 @@ impl Store {
     /// Adds a message to an open thread; it goes to the other side.
     pub fn reply_task(&self, id: i64, from: &str, text: &str, now: &str) -> Result<()> {
         let task = self.task(id)?.with_context(|| format!("there is no task {id}"))?;
-        anyhow::ensure!(task.status == "open", "task {id} is closed; start a new one");
+        // A task the desk closed because it was answered is opened again by a further word of either side.
+        let reopen = task.status == "done" && task.closed_reason == "answered";
+        anyhow::ensure!(task.status == "open" || reopen, "task {id} is closed; start a new one");
         anyhow::ensure!(from == task.from || from == task.to, "task {id} is between other sessions");
         let to = if from == task.from { &task.to } else { &task.from };
         self.conn.execute(
             "INSERT INTO task_msg (task_id, from_session, to_session, text, at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, from, to, text, now],
         )?;
+        if reopen {
+            self.conn.execute("UPDATE task SET status = 'open', closed_at = '', closed_reason = '' WHERE id = ?1", params![id])?;
+        }
+        if from == task.to {
+            self.close_by_rule_after_reply(&task, text, now)?;
+        }
+        Ok(())
+    }
+
+    /// The rule that closes a task by its kind when the receiving side has answered: a question (or any
+    /// other word that wants only an answer) with the first reply; work (fix, rebase, reply) when the
+    /// reply names a commit that is, or becomes, the head of the pull request.
+    fn close_by_rule_after_reply(&self, task: &TaskRow, text: &str, now: &str) -> Result<()> {
+        match task.kind.as_str() {
+            "question" | "other" | "review" => self.close_by_rule(task.id, "answered", now),
+            "fix" | "rebase" | "reply" if task.to != MONITOR && task.to != DESK => {
+                let Some(sha) = commit_in(text) else { return Ok(()) };
+                self.conn.execute("UPDATE task SET commit_sha = ?2 WHERE id = ?1", params![task.id, sha])?;
+                if let Some(row) = PrRef::parse(&task.pr).ok().map(|pr| self.get_pr(&pr)).transpose()?.flatten() {
+                    self.close_pushed_tasks(&row.pr, &row.head_sha, now)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Closes an open task because a rule says so, and keeps the reason with it.
+    pub fn close_by_rule(&self, id: i64, reason: &str, now: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE task SET status = 'done', closed_at = ?2, closed_reason = ?3 WHERE id = ?1 AND status = 'open'",
+            params![id, now, reason],
+        )?;
+        Ok(())
+    }
+
+    /// Closes the open work tasks of `pr` whose reply named a commit that is now the head.
+    pub fn close_pushed_tasks(&self, pr: &PrRef, head: &str, now: &str) -> Result<()> {
+        let mut statement = self.conn.prepare("SELECT id, commit_sha FROM task WHERE pr = ?1 AND status = 'open' AND commit_sha != ''")?;
+        let named = statement
+            .query_map(params![pr.to_string()], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, sha) in named {
+            if head.to_lowercase().starts_with(&sha) {
+                self.close_by_rule(id, &format!("pushed {}", &sha[..7]), now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Once, on upgrade: closes the tasks the old way left open, by the same rules.
+    pub fn close_zombie_tasks(&self, now: &str) -> Result<()> {
+        for task in self.tasks(None, false)? {
+            let messages = self.messages(task.id)?;
+            let Some(last) = messages.last() else { continue };
+            if task.kind == "notice" {
+                if messages.iter().all(|message| message.read) {
+                    self.close_by_rule(task.id, "delivered", now)?;
+                }
+                continue;
+            }
+            if let Some(row) = PrRef::parse(&task.pr).ok().map(|pr| self.get_pr(&pr)).transpose()?.flatten() {
+                if row.state != "OPEN" {
+                    self.close_by_rule(task.id, &format!("PR {}", if row.state == "MERGED" { "merged" } else { "closed" }), now)?;
+                    continue;
+                }
+            }
+            if last.from == task.to {
+                self.close_by_rule_after_reply(&task, &last.text, now)?;
+            }
+        }
         Ok(())
     }
 
@@ -322,6 +398,13 @@ impl Store {
             rows
         };
         tx.execute("UPDATE task_msg SET read_at = ?2 WHERE to_session = ?1 AND read_at = ''", params![address, now])?;
+        // A notice asks nothing: it is done once it has been read.
+        tx.execute(
+            "UPDATE task SET status = 'done', closed_at = ?2, closed_reason = 'delivered' WHERE kind = 'notice' AND status = 'open' \
+             AND id IN (SELECT task_id FROM task_msg WHERE to_session = ?1 AND read_at = ?2) \
+             AND NOT EXISTS (SELECT 1 FROM task_msg m WHERE m.task_id = task.id AND m.read_at = '')",
+            params![address, now],
+        )?;
         tx.commit()?;
         Ok(rows)
     }
@@ -366,7 +449,7 @@ impl Store {
         let target = pr.to_string();
         let open: Vec<TaskRow> = self.tasks(Some(&target), false)?.into_iter().filter(|task| task.kind != "notice").collect();
         for task in &open {
-            self.close_task(task.id, "done", now)?;
+            self.close_by_rule(task.id, &format!("PR {state}"), now)?;
             // The monitor and the desk are told by the board; a session is told by a notice.
             for session in [&task.to, &task.from] {
                 if session != MONITOR && session != DESK {
@@ -428,6 +511,14 @@ impl Store {
     }
 }
 
+/// The last commit id (7 to 40 hex characters, with a digit in it) a text names, in lower case.
+pub fn commit_in(text: &str) -> Option<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| (7..=40).contains(&word.len()) && word.chars().all(|c| c.is_ascii_hexdigit()) && word.chars().any(|c| c.is_ascii_digit()))
+        .last()
+        .map(str::to_lowercase)
+}
+
 fn msg_from_row(row: &Row<'_>) -> rusqlite::Result<MsgRow> {
     Ok(MsgRow { task_id: row.get(0)?, from: row.get(1)?, to: row.get(2)?, text: row.get(3)?, at: row.get(4)?, read: row.get(5)? })
 }
@@ -439,6 +530,88 @@ mod tests {
 
     fn pr(text: &str) -> PrRef {
         PrRef::parse(text).unwrap()
+    }
+
+    fn with_dev() -> Store {
+        let store = sample_store();
+        store.register_session("dev", "developer", "/w", "", "t").unwrap();
+        store
+    }
+
+    fn state(store: &Store, id: i64) -> (String, String) {
+        let task = store.task(id).unwrap().unwrap();
+        (task.status, task.closed_reason)
+    }
+
+    #[test]
+    fn a_question_closes_with_the_first_reply_and_a_further_word_reopens_it() {
+        let store = with_dev();
+        let id = store.add_task("question", "acme/widgets#1", MONITOR, "dev", "Why?", "t1").unwrap();
+        assert_eq!(state(&store, id).0, "open");
+        store.reply_task(id, "dev", "Because.", "t2").unwrap();
+        assert_eq!(state(&store, id), ("done".into(), "answered".into()));
+        store.reply_task(id, MONITOR, "And then?", "t3").unwrap();
+        assert_eq!(state(&store, id).0, "open");
+        store.reply_task(id, "dev", "Then this.", "t4").unwrap();
+        assert_eq!(state(&store, id).1, "answered");
+        // Closed for another reason, a task stays closed.
+        let other = store.add_task("other", "", MONITOR, "dev", "FYI the decision.", "t5").unwrap();
+        store.close_task(other, "done", "t6").unwrap();
+        assert!(store.reply_task(other, "dev", "late", "t7").is_err());
+    }
+
+    #[test]
+    fn a_notice_closes_when_it_is_read() {
+        let mut store = with_dev();
+        store.add_task("notice", "acme/widgets#1", DESK, "dev", "merged.", "t1").unwrap();
+        let id = store.tasks(None, false).unwrap()[0].id;
+        assert_eq!(state(&store, id).0, "open");
+        store.take_messages("dev", "t2").unwrap();
+        assert_eq!(state(&store, id), ("done".into(), "delivered".into()));
+    }
+
+    #[test]
+    fn work_closes_when_its_reply_names_a_commit_that_is_the_head() {
+        let store = with_dev();
+        let head = store.get_pr(&pr("acme/widgets#1")).unwrap().unwrap().head_sha;
+        assert!(head.len() >= 3, "the sample has a head");
+        let id = store.add_task("fix", "acme/widgets#1", MONITOR, "dev", "Fix it.", "t1").unwrap();
+        // No commit named: it stays open, for the 30 minute reminder.
+        store.reply_task(id, "dev", "Working on it, see the failing check.", "t2").unwrap();
+        assert_eq!(state(&store, id).0, "open");
+        // A commit that is not the head yet: open until the poller sees it as the head.
+        store.reply_task(id, "dev", "Pushed 1234abc to the branch.", "t3").unwrap();
+        assert_eq!(state(&store, id).0, "open");
+        store.close_pushed_tasks(&pr("acme/widgets#1"), "1234abcdeffedcba00112233445566778899aabb", "t4").unwrap();
+        assert_eq!(state(&store, id), ("done".into(), "pushed 1234abc".into()));
+        // A word that looks like a commit but has no digit is not one.
+        assert_eq!(commit_in("a defaced facade"), None);
+        assert_eq!(commit_in("fixed in ABC1234 and later 0123456789abcdef"), Some("0123456789abcdef".into()));
+    }
+
+    #[test]
+    fn a_closed_pull_request_closes_its_tasks_with_the_reason() {
+        let store = with_dev();
+        let id = store.add_task("fix", "acme/widgets#1", MONITOR, "dev", "Fix it.", "t1").unwrap();
+        store.close_tasks_of(&pr("acme/widgets#1"), "merged", "t2").unwrap();
+        assert_eq!(state(&store, id), ("done".into(), "PR merged".into()));
+    }
+
+    #[test]
+    fn tasks_left_open_by_the_old_way_are_closed_once_by_the_rules() {
+        let store = with_dev();
+        let answered = store.add_task("question", "", MONITOR, "dev", "Why?", "t1").unwrap();
+        store.conn.execute("INSERT INTO task_msg (task_id, from_session, to_session, text, at) VALUES (?1, 'dev', 'monitor', 'Because.', 't2')", params![answered]).unwrap();
+        let waiting = store.add_task("question", "", MONITOR, "dev", "And?", "t1").unwrap();
+        let notice = store.add_task("notice", "acme/widgets#1", DESK, "dev", "merged.", "t1").unwrap();
+        store.conn.execute("UPDATE task_msg SET read_at = 't2' WHERE task_id = ?1", params![notice]).unwrap();
+        let fix = store.add_task("fix", "acme/widgets#2", MONITOR, "dev", "Fix.", "t1").unwrap();
+        store.conn.execute("INSERT INTO task_msg (task_id, from_session, to_session, text, at) VALUES (?1, 'dev', 'monitor', 'No commit yet.', 't2')", params![fix]).unwrap();
+        store.close_zombie_tasks("t9").unwrap();
+        assert_eq!(state(&store, answered).1, "answered");
+        assert_eq!(state(&store, waiting).0, "open");
+        assert_eq!(state(&store, notice).1, "delivered");
+        assert_eq!(state(&store, fix).0, "open");
     }
 
     #[test]

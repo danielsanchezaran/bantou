@@ -407,8 +407,14 @@ fn task_json(store: &Store, task: &TaskRow, thread: bool) -> Result<Value> {
         "status": task.status,
         "messages": messages.len(),
     });
+    if !task.closed_reason.is_empty() {
+        value["closed"] = json!(task.closed_reason);
+    }
     if thread {
         value["thread"] = Value::Array(messages.iter().map(line).collect::<Result<Vec<_>>>()?);
+        if !task.closed_reason.is_empty() {
+            value["thread"].as_array_mut().expect("a thread is a list").push(json!({ "from": "desk", "text": format!("closed: {}", task.closed_reason) }));
+        }
     } else if let Some(last) = messages.last() {
         value["last"] = line(last)?;
     }
