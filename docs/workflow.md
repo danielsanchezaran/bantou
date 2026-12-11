@@ -92,13 +92,21 @@ watched pull request are tied to it, and what people decide there is kept with t
 
 ## Standing words
 
-Tell the monitor once and it keeps the rule, on the desk as a mark you can see:
+By default the monitor drafts and asks before every post and every merge: a post waits in the inbox
+for your go, and a merge waits for your go on that exact commit.
 
-- "Reply to reviewers on this pull request without asking" (posting, per pull request, group or
-  everything).
-- "Merge this when it is approved and the checks pass" (a go with a condition).
-- "Drive this set of pull requests": the monitor sends the fixes, answers reviewers and re-requests
-  review until each is ready, and asks you only for what is yours.
+You can grant more, in your own words. A grant holds only for what you name: one pull request, one
+group, or a set of pull requests for a goal. It lasts until you take it back, and it does not spread
+to anything else. The monitor keeps each grant on the desk as a mark on that pull request or group
+(a mark named `posting`, for example), so the board always shows what is allowed where; the narrowest
+grant wins. A "post it" in the chat is a go for that one post only.
+
+Examples a user might give (not recommended behaviour, only what the wording can look like):
+
+- "On this pull request, reply to reviewers without asking."
+- "Merge this one when it is approved and the checks pass."
+- "For these three pull requests, until the release is out: send the fixes, answer reviewers and ask
+  them to review again, and come to me only for what is mine."
 
 Your own long-lived rules (when to merge, whom to ask, how to write) go in `monitor.md` in your
 config folder (`~/.config/bantou/monitor.md`). The monitor reads it after the built-in rules, and it
