@@ -445,6 +445,12 @@ mod tests {
         store.add_desk_msg("acme/widgets#1", "user", "and now?", "2030-06-02T00:00:00Z").unwrap();
         let line = stale_summaries(&store).unwrap().unwrap();
         assert!(line.contains("renew the summary of acme/widgets#1: desk line by user"), "{line}");
+        // What the monitor itself sends changes nothing in the summary; a developer's reply does.
+        store.register_session("dev-id", "developer", "/w", "", "t").unwrap();
+        let task = store.add_task("fix", "acme/widgets#1", MONITOR, "dev-id", "Fix it.", "2030-06-03T00:00:00Z").unwrap();
+        assert!(!stale_summaries(&store).unwrap().unwrap().contains("task message"));
+        store.reply_task(task, "dev-id", "Done.", "2030-06-04T00:00:00Z").unwrap();
+        assert!(stale_summaries(&store).unwrap().unwrap().contains("task message from dev-id"));
         // The same cause on another pull request that has no summary says nothing.
         store.add_desk_msg("acme/widgets#2", "user", "hm", "2030-06-02T00:00:00Z").unwrap();
         assert!(!stale_summaries(&store).unwrap().unwrap().contains("widgets#2"));

@@ -1006,11 +1006,11 @@ impl Store {
     }
 
     /// Everything that happened to a pull request that its summary should show, as (target, time, what):
-    /// events of any kind, task messages, answered or closed inbox items and desk conversation lines.
+    /// events of any kind, task messages of other sessions (the monitor's own change nothing), answered or closed inbox items and desk conversation lines.
     pub fn summary_causes(&self) -> Result<Vec<(String, String, String)>> {
         let mut statement = self.conn.prepare(
             "SELECT p.repo || '#' || p.number, e.at, e.kind || ' by ' || e.actor FROM pr_event e JOIN pr p ON p.id = e.pr_id \
-             UNION ALL SELECT t.pr, m.at, 'task message from ' || m.from_session FROM task_msg m JOIN task t ON t.id = m.task_id WHERE t.pr <> '' \
+             UNION ALL SELECT t.pr, m.at, 'task message from ' || m.from_session FROM task_msg m JOIN task t ON t.id = m.task_id WHERE t.pr <> '' AND m.from_session <> 'monitor' \
              UNION ALL SELECT j.value, i.answered_at, 'inbox item answered: ' || i.title FROM item i, json_each(i.refs) j WHERE i.answered_at <> '' \
              UNION ALL SELECT j.value, i.closed_at, 'inbox item ' || i.status || ': ' || i.title FROM item i, json_each(i.refs) j WHERE i.closed_at <> '' \
              UNION ALL SELECT target, at, 'desk line by ' || by FROM desk_msg",
