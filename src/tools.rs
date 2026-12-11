@@ -198,13 +198,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "slack_due",
-            description: "The Slack searches that read what is new, with their exact arguments: one for the messages that mention the user, anywhere, and one for every watched channel. Call it when `bantou wait` says Slack is due or the user asks about Slack. `force` gives the searches whatever the interval. Channels are added with watch_slack_channel.",
+            description: "The Slack searches that read what is new, with their exact arguments: the messages that mention the user, anywhere; the replies in threads the user takes part in; and, only if the user asked for one, every watched channel. Call it when `bantou wait` says Slack is due or the user asks about Slack. `force` gives the searches whatever the interval. ",
             schema: object(json!({ "force": { "type": "boolean" } }), &[]),
         },
         Tool {
             name: "watch_slack_channel",
-            description: "Start reading a Slack channel for what concerns the watched pull requests. Only watched channels are read.",
-            schema: object(json!({ "id": { "type": "string", "description": "The channel id, C…" }, "name": { "type": "string" } }), &["id"]),
+            description: "Read a whole Slack channel too, beyond the user's mentions and threads, only when the user asks for it: every message of a busy channel costs tokens. `stop` stops reading it.",
+            schema: object(json!({ "id": { "type": "string", "description": "The channel id, C…" }, "name": { "type": "string" }, "stop": { "type": "boolean" } }), &["id"]),
         },
         Tool {
             name: "slack_record",
@@ -532,7 +532,7 @@ pub fn call(store: &mut Store, config: &Config, session: &str, name: &str, args:
 
 /// How the monitor reads Slack: said with every `slack_due` result.
 const SLACK_HOW: &str = "Make each Slack search (public and private) in `searches` with exactly its arguments; in the \
-mentions search put your own Slack user id (the search tool's description names it) for USER_ID. Then call \
+searches put your own Slack user id (the search tool's description names it) for USER_ID. Then call \
 slack_record once per page with `seen_until` = the largest Message_ts of the page and `results` = only the result blocks \
 worth keeping, each whole and unchanged from `### Result` to `---`: those whose permalink has a thread_ts listed in \
 `linked_threads`, those with a pull request link, those that mention or answer the user, and those about a watched pull \
@@ -601,6 +601,10 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             Ok(json!({ "points": points }))
         }
         "watch_slack_channel" => {
+            if args.get("stop").and_then(Value::as_bool) == Some(true) {
+                store.unwatch_channel(text(args, "id")?)?;
+                return Ok(json!({ "stopped": text(args, "id")? }));
+            }
             store.watch_channel(text(args, "id")?, optional_text(args, "name"))?;
             Ok(json!({ "watched": text(args, "id")? }))
         }
@@ -615,7 +619,8 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
                     "response_format": "detailed", "include_context": false, "limit": 20, "natural_language_query": "",
                 })
             };
-            let mut searches = vec![search(vec!["<@USER_ID>".to_string()], String::new())];
+            // The user's mentions anywhere, and the replies in threads the user takes part in.
+            let mut searches = vec![search(vec!["<@USER_ID>".to_string()], String::new()), search(Vec::new(), "with:<@USER_ID> is:thread".to_string())];
             if !due.channels.is_empty() {
                 // The same filter repeated means "any of these channels", so one search reads them all.
                 searches.push(search(Vec::new(), due.channels.iter().map(|channel| format!("in:<#{channel}>")).collect::<Vec<_>>().join(" ")));
@@ -894,8 +899,9 @@ mod tests {
         assert_eq!(run(&mut store, "people", json!({}))["people"][0]["note"], "reviews widgets; not on Fridays");
         let due = run(&mut store, "slack_due", json!({}));
         assert_eq!(due["searches"][0]["keywords"][0], "<@USER_ID>");
-        assert_eq!(due["searches"][1]["filters"], "in:<#C1> in:<#C2>");
-        assert_eq!((due["searches"][1]["response_format"].as_str(), due["searches"][1]["sort_dir"].as_str()), (Some("detailed"), Some("asc")));
+        assert_eq!(due["searches"][1]["filters"], "with:<@USER_ID> is:thread");
+        assert_eq!(due["searches"][2]["filters"], "in:<#C1> in:<#C2>");
+        assert_eq!((due["searches"][2]["response_format"].as_str(), due["searches"][2]["sort_dir"].as_str()), (Some("detailed"), Some("asc")));
         let results = "### Result 1 of 2\nChannel: #team (ID: C1)\nFrom: Lead (ID: U9) \nMessage_ts: 4070908800.000100\n\
 Permalink: [link](https://slack.example/archives/C1/p4070908800000100)\nText: \n> https://github.com/acme/widgets/pull/1 merge it after the release\n\n---\n\n\
 ### Result 2 of 2\nChannel: #team (ID: C1)\nFrom: Lead (ID: U9) \nMessage_ts: 4070908900.000100\n\

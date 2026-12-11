@@ -180,6 +180,11 @@ pub fn parse_results(results: &str) -> Result<Vec<SlackMsg>> {
 
 impl Store {
     /// Starts reading a channel.
+    pub fn unwatch_channel(&self, id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM slack_channel WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     pub fn watch_channel(&self, id: &str, name: &str) -> Result<()> {
         anyhow::ensure!(!id.is_empty(), "a channel needs its Slack id");
         self.conn.execute(
