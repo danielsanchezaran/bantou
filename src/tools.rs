@@ -59,7 +59,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "get_changes",
-            description: "What happened since you last asked: events by other people on watched pull requests, and the user's answers to inbox items. Each is returned once; `answered_items_not_closed` lists the items whose answer you still have to act on and close. Call it when `bantou wait` returns, and with `again` when you start or resume a session.",
+            description: "What happened since you last asked: events by other people on watched pull requests, the user's answers to inbox items, and what the user wrote on the desk about a pull request or group (`user_on_the_desk`, answer each with say). Each is returned once; `answered_items_not_closed` lists the items whose answer you still have to act on and close. Call it when `bantou wait` returns, and with `again` when you start or resume a session.",
             schema: object(json!({ "again": { "type": "boolean", "description": "Return the last batch once more instead of new changes" } }), &[]),
         },
         Tool {
@@ -140,6 +140,15 @@ pub fn tools() -> Vec<Tool> {
             schema: object(
                 json!({ "pr": { "type": "string", "description": PR_FORMAT }, "session": { "type": "string" }, "follow_only": { "type": "boolean" } }),
                 &["pr", "session"],
+            ),
+        },
+        Tool {
+            name: "say",
+            description: "Answer the user in the conversation of one pull request or group on the desk, which they see when they select it. Use it for every line the user wrote there (get_changes gives them as `user_on_the_desk`); your chat stays for what is about no single target.",
+            schema: object(
+                json!({ "about": { "type": "string", "description": "owner/name#number or group:<name>, as the user's line gave it" },
+                        "text": { "type": "string", "description": "Short and plain, as you would answer in the chat" } }),
+                &["about", "text"],
             ),
         },
         Tool {
@@ -537,6 +546,11 @@ const UNLINKED_TEXT: usize = 160;
 fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args: &Value) -> Result<Value> {
     let slack = &config.slack;
     match name {
+        "say" => {
+            let about = text(args, "about")?;
+            store.add_desk_msg(about, "agent", text(args, "text")?, &now())?;
+            Ok(json!({ "said": about }))
+        }
         "set_mark" => {
             let target = text(args, "target")?;
             let head = match target.strip_prefix("group:") {
@@ -683,8 +697,10 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
                 let pr = store.task(message.task_id)?.map(|task| task.pr).unwrap_or_default();
                 told.push(json!({ "task": message.task_id, "pr": pr, "from": store.address_name(&message.from)?, "text": message.text }));
             }
-            let batch = json!({ "events": events.iter().map(event_json).collect::<Vec<_>>(), "answers": answers, "task_messages": told });
-            if !events.is_empty() || !answers.is_empty() || !messages.is_empty() {
+            let from_desk: Vec<Value> = store.take_desk_msgs()?.into_iter().map(|(about, text)| json!({ "about": about, "text": text })).collect();
+            let batch = json!({ "events": events.iter().map(event_json).collect::<Vec<_>>(), "answers": answers, "task_messages": told,
+                                "user_on_the_desk": from_desk });
+            if !events.is_empty() || !answers.is_empty() || !messages.is_empty() || !from_desk.is_empty() {
                 // Kept so that a session that stopped before acting can read the batch again.
                 store.set_meta("last_changes", &batch.to_string())?;
             }

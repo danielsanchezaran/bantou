@@ -16,6 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
 
+use crate::marks::{Mark, SUMMARY};
 use crate::status::{Light, Turn, Waiting};
 use crate::poller::now;
 use crate::sessions::TaskMark;
@@ -102,7 +103,7 @@ fn pr_line(item: &PrItem) -> Line<'static> {
         spans.push(waiting_span(waiting));
     }
     // The agent's own marks, as coloured tags; one made for an older commit is dimmed.
-    for mark in &item.marks {
+    for mark in item.marks.iter().filter(|mark| mark.name != SUMMARY) {
         let style = Style::new().fg(mark_colour(mark));
         spans.push(Span::styled(format!(" [{}]", mark.name), if mark.outdated(&item.head_sha) { style.add_modifier(Modifier::DIM) } else { style }));
     }
@@ -190,6 +191,8 @@ pub struct App {
     pub input: Option<String>,
     /// Lines of the details pane for the selection.
     pub details: Vec<Line<'static>>,
+    /// The conversation with the agent about the selected pull request or group.
+    pub conversation: Vec<Line<'static>>,
     pub last_poll: String,
     /// What the board last told the store is selected.
     focus: String,
@@ -210,6 +213,7 @@ impl App {
             item_selected: 0,
             input: None,
             details: Vec::new(),
+            conversation: Vec::new(),
             last_poll: String::new(),
             focus: String::new(),
             chat: None,
@@ -230,8 +234,8 @@ impl App {
         }
         self.details = match (self.pane, self.rows.get(self.selected), self.items.get(self.item_selected)) {
             (Pane::Inbox, _, Some(item)) => item_details(item),
-            (Pane::Board | Pane::Chat, Some(Row::Pr(item)), _) => details(store, item)?,
-            (Pane::Board | Pane::Chat, Some(Row::Group { name, kind, .. }), _) => group_summary(name, kind, &self.rows[self.selected + 1..]),
+            (Pane::Board | Pane::Chat, Some(Row::Pr(item)), _) => details(item),
+            (Pane::Board | Pane::Chat, Some(Row::Group { name, .. }), _) => group_summary(store, name, &self.rows[self.selected + 1..])?,
             (Pane::Board | Pane::Chat, Some(Row::Mark(mark)), _) => {
                 let title = Line::from(Span::styled(mark.name.clone(), Style::new().fg(mark_colour(mark)).add_modifier(Modifier::BOLD)));
                 std::iter::once(title).chain(mark.text.lines().map(|line| Line::from(line.to_string()))).collect()
@@ -249,6 +253,7 @@ impl App {
             store.set_meta("focus", &focus)?;
             self.focus = focus;
         }
+        self.conversation = if self.focus.is_empty() { Vec::new() } else { conversation(store, &self.focus)? };
         Ok(())
     }
 
@@ -312,7 +317,27 @@ impl App {
             self.refresh(store)?;
             return Ok(true);
         }
+        if let Some(text) = &mut self.input {
+            // A message to the agent about the selected pull request or group.
+            match key {
+                KeyCode::Enter => {
+                    let message = self.input.take().unwrap_or_default();
+                    if !message.trim().is_empty() && !self.focus.is_empty() {
+                        store.add_desk_msg(&self.focus, "user", message.trim(), &now())?;
+                    }
+                }
+                KeyCode::Esc => self.input = None,
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Char(character) => text.push(character),
+                _ => {}
+            }
+            self.refresh(store)?;
+            return Ok(true);
+        }
         match key {
+            KeyCode::Char('t') if !self.focus.is_empty() => self.input = Some(String::new()),
             KeyCode::Char('q') => return Ok(false),
             KeyCode::Char('i') if !self.items.is_empty() => self.pane = Pane::Inbox,
             KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1)),
@@ -351,92 +376,68 @@ impl App {
     }
 }
 
-/// A group's summary: the agent's marks on it, then each member with its light and what holds it.
-fn group_summary(name: &str, kind: &str, below: &[Row]) -> Vec<Line<'static>> {
+/// The agent's update on its target: what the details show under the title.
+fn update_lines(marks: &[Mark], head: &str) -> Vec<Line<'static>> {
     let dim = Style::new().fg(Color::DarkGray);
-    let mut lines = vec![Line::from(vec![Span::styled(name.to_string(), Style::new().add_modifier(Modifier::BOLD)), Span::styled(format!("  {kind}"), dim)])];
-    for row in below.iter().take_while(|row| !matches!(row, Row::Group { .. })) {
-        match row {
-            Row::Mark(mark) => lines.push(Line::from(vec![
-                Span::styled(format!("{}: ", mark.name), Style::new().fg(mark_colour(mark)).add_modifier(Modifier::BOLD)),
-                Span::raw(mark.text.clone()),
-            ])),
-            Row::Pr(item) => {
-                let mut spans = vec![light_span(item.light), Span::raw(format!(" {} ", short(&item.pr)))];
-                spans.extend(item.marks.iter().map(|mark| Span::styled(format!("[{}] ", mark.name), Style::new().fg(mark_colour(mark)))));
-                spans.push(Span::styled(item.blockers.join(", "), dim));
-                lines.push(Line::from(spans));
+    let mut lines = vec![Line::from("")];
+    match marks.iter().find(|mark| mark.name == SUMMARY) {
+        Some(summary) => {
+            lines.extend(summary.text.lines().map(|line| Line::from(line.to_string())));
+            if summary.outdated(head) {
+                lines.push(Line::from(Span::styled("(written before the newest commit)", dim)));
             }
-            _ => {}
         }
+        None => lines.push(Line::from(Span::styled("No update from the agent yet: press t to ask.", dim))),
     }
     lines
 }
 
-fn details(store: &Store, item: &PrItem) -> Result<Vec<Line<'static>>> {
+/// The conversation about `target`: the user's lines and the agent's answers, oldest first.
+fn conversation(store: &Store, target: &str) -> Result<Vec<Line<'static>>> {
     let dim = Style::new().fg(Color::DarkGray);
-    let mut lines = vec![
-        Line::from(vec![light_span(item.light), Span::styled(format!(" {}", item.pr), Style::new().add_modifier(Modifier::BOLD))]),
-        Line::from(item.title.clone()),
-        Line::from(Span::styled(item.url.clone(), dim)),
-        Line::from(vec![Span::styled("by ", dim), Span::raw(item.author.clone()), Span::styled("   merge ", dim), Span::raw(item.merge_mode.clone())]),
-    ];
-    if let Some(owner) = store.owner(&item.pr)? {
-        let session = store.session(&owner)?;
-        let ended = session.as_ref().is_some_and(|session| !session.ended_at.is_empty());
-        let name = session.map_or(owner, |session| session.name);
-        let mut spans = vec![Span::styled("session ", dim), Span::raw(name)];
-        if ended {
-            spans.push(Span::styled(" ended", Style::new().fg(Color::Red)));
-        }
-        lines.push(Line::from(spans));
-    }
-    for task in store.tasks(Some(&item.pr.to_string()), false)? {
-        let last = store.messages(task.id)?.pop();
-        let text = last.map_or(String::new(), |message| message.text.lines().next().unwrap_or_default().to_string());
-        lines.push(Line::from(vec![Span::styled(format!("⇄ {} ", task.kind), Style::new().fg(Color::Cyan)), Span::raw(text)]));
-    }
-    for decision in store.decisions(Some(&item.pr.to_string()))?.into_iter().take(3) {
+    let mut lines = Vec::new();
+    for message in store.desk_msgs(target, 30)? {
+        let (who, colour) = if message.by == "user" { ("you", Color::Cyan) } else { ("agent", ORANGE) };
+        let waiting = if message.by == "user" && !message.delivered { "  (not read yet)" } else { "" };
+        let mut text = message.text.lines();
         lines.push(Line::from(vec![
-            Span::styled("⚖ ", Style::new().fg(Color::Magenta)),
-            Span::raw(decision.text),
-            Span::styled(format!("  {}", decision.by), dim),
+            Span::styled(format!("{} {who}: ", local_time(&message.at)), Style::new().fg(colour)),
+            Span::raw(text.next().unwrap_or_default().to_string()),
+            Span::styled(waiting, dim),
         ]));
+        lines.extend(text.map(|line| Line::from(format!("  {line}"))));
     }
-    for (url, title, ..) in store.threads_of(&item.pr.to_string())? {
-        let label = if title.is_empty() { url } else { title };
-        lines.push(Line::from(vec![Span::styled("# ", Style::new().fg(Color::Blue)), Span::styled(label, dim)]));
-    }
-    if !item.blockers.is_empty() {
-        lines.push(Line::from(vec![Span::styled("not ready: ", dim), Span::styled(item.blockers.join(", "), Style::new().fg(Color::Yellow))]));
-    }
-    if let Some(waiting) = item.waiting {
-        let (label, text) = match (waiting.turn, waiting.last_by_us) {
-            (Some(Turn::Ours), _) => ("waiting: ", format!("our turn for {}", waiting.age())),
-            (Some(Turn::Theirs), _) => ("waiting: ", format!("their turn for {}", waiting.age())),
-            (None, true) => ("last word: ", format!("ours, {} ago", waiting.age())),
-            (None, false) => ("last word: ", format!("theirs, {} ago", waiting.age())),
-        };
-        lines.push(Line::from(vec![Span::styled(label, dim), Span::raw(text)]));
-    }
-    for mark in &item.marks {
-        let old = if mark.outdated(&item.head_sha) { "  (older than the head)" } else { "" };
-        lines.push(Line::from(vec![
-            Span::styled(format!("{}: ", mark.name), Style::new().fg(mark_colour(mark)).add_modifier(Modifier::BOLD)),
-            Span::raw(mark.text.clone()),
-            Span::styled(old, dim),
-        ]));
-    }
-    let failed: Vec<String> = store.checks(item.id)?.into_iter().filter(|check| check.failed()).map(|check| check.name).collect();
-    if !failed.is_empty() {
-        lines.push(Line::from(vec![Span::styled("failed: ", dim), Span::styled(failed.join(", "), Style::new().fg(Color::Red))]));
-    }
-    lines.push(Line::from(""));
-    for event in store.pr_events(item.id, 30)? {
-        let seen = event.seen_by_user || event.own;
-        lines.push(row_line(&Row::Event { pr: event.pr, kind: event.kind, actor: event.actor, summary: event.summary, at: event.at, seen }));
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled("Press t to write to the agent about this.", dim)));
     }
     Ok(lines)
+}
+
+/// A group: its name, the agent's update, then each member with its light and what holds it.
+fn group_summary(store: &Store, name: &str, below: &[Row]) -> Result<Vec<Line<'static>>> {
+    let dim = Style::new().fg(Color::DarkGray);
+    let target = format!("group:{name}");
+    let marks = store.marks()?.remove(&target).unwrap_or_default();
+    let mut lines = vec![Line::from(Span::styled(name.to_string(), Style::new().add_modifier(Modifier::BOLD)))];
+    lines.extend(update_lines(&marks, ""));
+    lines.push(Line::from(""));
+    for row in below.iter().take_while(|row| !matches!(row, Row::Group { .. })) {
+        if let Row::Pr(item) = row {
+            lines.push(Line::from(vec![light_span(item.light), Span::raw(format!(" {} ", short(&item.pr))), Span::styled(item.blockers.join(", "), dim)]));
+        }
+    }
+    Ok(lines)
+}
+
+/// A pull request: its title and link, the agent's update, and what the user said about it.
+fn details(item: &PrItem) -> Vec<Line<'static>> {
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut lines = vec![
+        Line::from(vec![light_span(item.light), Span::styled(format!(" {}", item.title), Style::new().add_modifier(Modifier::BOLD))]),
+        Line::from(Span::styled(item.url.clone(), dim)),
+    ];
+    lines.extend(update_lines(&item.marks, &item.head_sha));
+    lines
 }
 
 fn item_color(kind: &str) -> Color {
@@ -530,16 +531,36 @@ pub fn draw(frame: &mut Frame, app: &App) {
         _ => " Details ".to_string(),
     };
     let details = Paragraph::new(app.details.clone()).wrap(Wrap { trim: false }).block(Block::new().borders(Borders::ALL).title(title));
-    frame.render_widget(details, details_area);
+    if app.pane == Pane::Inbox || app.focus.is_empty() {
+        frame.render_widget(details, details_area);
+    } else {
+        // The conversation about the selection under its details; the newest lines stay in view.
+        let [details_area, talk_area] = Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(details_area);
+        frame.render_widget(details, details_area);
+        let typing = app.input.is_some();
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .border_style(if typing { Style::new().fg(Color::Cyan) } else { Style::new() })
+            .title(" Conversation  (t to write) ");
+        let inner_width = talk_area.width.saturating_sub(2).max(1) as usize;
+        let height: usize = app.conversation.iter().map(|line| line.width().div_ceil(inner_width).max(1)).sum();
+        let scroll = height.saturating_sub(talk_area.height.saturating_sub(2) as usize) as u16;
+        frame.render_widget(Paragraph::new(app.conversation.clone()).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(block), talk_area);
+    }
 
     let footer_line = match (&app.input, app.pane) {
-        (Some(text), _) => Line::from(vec![Span::styled(" answer: ", Style::new().fg(ORANGE)), Span::raw(format!("{text}▏")), Span::styled("   ⏎ send  esc cancel", Style::new().fg(Color::DarkGray))]),
+        (Some(text), Pane::Inbox) => Line::from(vec![Span::styled(" answer: ", Style::new().fg(ORANGE)), Span::raw(format!("{text}▏")), Span::styled("   ⏎ send  esc cancel", Style::new().fg(Color::DarkGray))]),
+        (Some(text), _) => Line::from(vec![
+            Span::styled(format!(" to the agent about {}: ", app.focus.trim_start_matches("group:")), Style::new().fg(Color::Cyan)),
+            Span::raw(format!("{text}▏")),
+            Span::styled("   ⏎ send  esc cancel", Style::new().fg(Color::DarkGray)),
+        ]),
         (None, Pane::Inbox) => Line::from(Span::styled(" ↑↓ move  1-9 choose  t type  x drop  i back to board", Style::new().fg(Color::DarkGray))),
         (None, Pane::Chat) => Line::from(Span::styled(" F2 back to the board  shift+PgUp/PgDn scroll  every other key goes to claude", Style::new().fg(Color::DarkGray))),
         (None, Pane::Board) => {
             let poll = if app.last_poll.is_empty() { "never".to_string() } else { local_time(&app.last_poll) };
             let chat = if app.chat.is_some() { "F2 claude  " } else { "" };
-            let help = format!(" ↑↓ move  ←→ tab  ⏎ open/seen  m merge mode  i inbox  {chat}q quit    ");
+            let help = format!(" ↑↓ move  ←→ tab  ⏎ open/seen  t tell the agent  m merge mode  i inbox  {chat}q quit    ");
             let old = chrono::DateTime::parse_from_rfc3339(&app.last_poll)
                 .is_ok_and(|at| (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).num_minutes() >= crate::view::OLD_AFTER_MINUTES);
             let poll_style = if old { Style::new().fg(Color::Red).add_modifier(Modifier::BOLD) } else { Style::new().fg(Color::DarkGray) };
@@ -708,7 +729,7 @@ mod tests {
         app.on_key(&store, KeyCode::Char('m')).unwrap();
         let Row::Pr(item) = &app.rows[1] else { panic!("expected a pull request") };
         assert_eq!(item.merge_mode, "auto");
-        assert!(app.details.iter().any(|line| line.to_string().contains("acme/widgets#1")));
+        assert!(app.details.iter().any(|line| line.to_string().contains("Change 1")));
         app.on_key(&store, KeyCode::Char('2')).unwrap();
         assert_eq!(app.tab, Tab::Review);
         assert!(screen(&app).contains("widgets#4"));
@@ -761,19 +782,33 @@ mod tests {
         }
         let text = screen(&app);
         assert!(text.contains("widgets#3      ⇄"), "{text}");
-        assert!(text.contains("session widgets-dev-") && text.contains("⇄ fix Fix the failing check."), "{text}");
     }
 
     #[test]
-    fn a_decision_and_a_slack_thread_show_with_their_pull_request() {
-        let store = sample_store();
-        store.add_decision("merge after the release", "lead", "", &["acme/widgets#1".to_string()], "t").unwrap();
-        store.link_thread("C1", "1893553200.000100", "", "release thread", &["acme/widgets#1".to_string()]).unwrap();
+    fn the_selection_shows_the_agents_summary_and_its_own_conversation() {
+        let mut store = sample_store();
+        let summary = Mark { name: SUMMARY.into(), text: "Waits for the reviewer's second look.".into(), ..Default::default() };
+        store.set_mark("acme/widgets#1", &summary).unwrap();
         let mut app = App::new();
         app.refresh(&store).unwrap();
         app.on_key(&store, KeyCode::Down).unwrap();
+        for key in [KeyCode::Char('t'), KeyCode::Char('p'), KeyCode::Char('i'), KeyCode::Char('n'), KeyCode::Char('g'), KeyCode::Enter] {
+            app.on_key(&store, key).unwrap();
+        }
         let text = screen(&app);
-        assert!(text.contains("⚖ merge after the release  lead") && text.contains("# release thread"), "{text}");
+        // The summary is the details and no tag on the row; the typed line waits for the agent.
+        assert!(text.contains("Waits for the reviewer's second look.") && !text.contains("[summary]"), "{text}");
+        assert!(text.contains("you: ping") && text.contains("(not read yet)"), "{text}");
+        let changes = crate::tools::call(&mut store, &crate::config::Config::default(), "monitor", "get_changes", &serde_json::json!({})).unwrap();
+        assert_eq!(changes["user_on_the_desk"][0], serde_json::json!({ "about": "acme/widgets#1", "text": "ping" }));
+        crate::tools::call(&mut store, &crate::config::Config::default(), "monitor", "say", &serde_json::json!({ "about": "acme/widgets#1", "text": "Pinged the reviewer." }))
+            .unwrap();
+        app.refresh(&store).unwrap();
+        let text = screen(&app);
+        assert!(text.contains("agent: Pinged the reviewer.") && !text.contains("(not read yet)"), "{text}");
+        // Another pull request has its own conversation.
+        app.on_key(&store, KeyCode::Down).unwrap();
+        assert!(!screen(&app).contains("Pinged the reviewer."));
     }
 
     #[test]

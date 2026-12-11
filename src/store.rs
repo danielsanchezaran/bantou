@@ -250,6 +250,15 @@ ALTER TABLE mark ADD COLUMN by TEXT NOT NULL DEFAULT '';
 DELETE FROM pr_flag WHERE flag = 'threads_unanswered';
 "#, r#"
 CREATE TABLE forgotten (repo TEXT NOT NULL, number INTEGER NOT NULL, PRIMARY KEY (repo, number));
+"#, r#"
+CREATE TABLE desk_msg (
+  id INTEGER PRIMARY KEY,
+  target TEXT NOT NULL,
+  by TEXT NOT NULL,
+  text TEXT NOT NULL,
+  at TEXT NOT NULL,
+  delivered INTEGER NOT NULL DEFAULT 0
+);
 "#];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.
@@ -264,6 +273,16 @@ pub const FLAG_REVIEW_REQUESTED: &str = "review_requested";
 /// Inbox item kinds: a decision, a post to approve, a merge go, a question across pull requests,
 /// something to know, and something that stops the monitor.
 pub const ITEM_KINDS: &[&str] = &["decide", "approve_post", "merge_go", "meta", "fyi", "blocked"];
+
+/// One line of the conversation about a pull request or group, by `user` or `agent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskMsg {
+    pub by: String,
+    pub text: String,
+    pub at: String,
+    /// For a line of the user's: the monitor has had it.
+    pub delivered: bool,
+}
 
 /// One inbox item.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -954,10 +973,39 @@ impl Store {
         Ok(self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM pr_event WHERE seen_by_monitor = 0 AND own = 0) \
              OR EXISTS (SELECT 1 FROM item WHERE status = 'answered' AND delivered = 0) \
-             OR EXISTS (SELECT 1 FROM task_msg WHERE to_session = 'monitor' AND read_at = '')",
+             OR EXISTS (SELECT 1 FROM task_msg WHERE to_session = 'monitor' AND read_at = '') \
+             OR EXISTS (SELECT 1 FROM desk_msg WHERE delivered = 0)",
             [],
             |row| row.get(0),
         )?)
+    }
+
+    /// Adds a line to the conversation about `target` (a pull request or `group:<name>`); `by` is `user`
+    /// or `agent`. A line of the user's waits for the monitor; one of the agent's is delivered as written.
+    pub fn add_desk_msg(&self, target: &str, by: &str, text: &str, now: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO desk_msg (target, by, text, at, delivered) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![target, by, text, now, by != "user"],
+        )?;
+        Ok(())
+    }
+
+    /// The user's lines the monitor has not had yet, as (target, text); each is returned once.
+    pub fn take_desk_msgs(&self) -> Result<Vec<(String, String)>> {
+        let mut statement = self.conn.prepare("SELECT target, text FROM desk_msg WHERE delivered = 0 ORDER BY id")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        self.conn.execute("UPDATE desk_msg SET delivered = 1 WHERE delivered = 0", [])?;
+        Ok(rows)
+    }
+
+    /// The last lines of the conversation about `target`, oldest first.
+    pub fn desk_msgs(&self, target: &str, limit: i64) -> Result<Vec<DeskMsg>> {
+        let mut statement = self.conn.prepare("SELECT by, text, at, delivered FROM desk_msg WHERE target = ?1 ORDER BY id DESC LIMIT ?2")?;
+        let mut rows = statement
+            .query_map(params![target, limit], |row| Ok(DeskMsg { by: row.get(0)?, text: row.get(1)?, at: row.get(2)?, delivered: row.get(3)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
     }
 
     /// Whether another person did something new on a pull request that has a linked Slack thread.

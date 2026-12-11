@@ -8,7 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::model::PrRef;
 use crate::sessions::TaskMark;
 use crate::status::{self, Light, Waiting};
-use crate::marks::{Mark, DESK};
+use crate::marks::{Mark, DESK, SUMMARY};
 use crate::store::{Activity, EdgeRow, PrRow, Store, FLAG_APPROVED_BY_COMMENT, FLAG_MERGING};
 
 /// Days a merged or closed pull request stays on the board.
@@ -269,7 +269,9 @@ impl Board {
             sections.push(("Ungrouped".to_string(), "mine".to_string(), store.ungrouped()?));
         }
         let marks = store.marks()?;
-        let marks_of = |target: &str| marks.get(target).cloned().unwrap_or_default().into_iter().map(Row::Mark);
+        // The summary is the details of its target, not a row of its own.
+        let marks_of =
+            |target: &str| marks.get(target).cloned().unwrap_or_default().into_iter().filter(|mark| mark.name != SUMMARY).map(Row::Mark);
         let mut rows: Vec<Row> = if tab == Tab::Groups { marks_of(DESK).collect() } else { Vec::new() };
         for (name, kind, ids) in sections {
             let mut members: Vec<&PrItem> = ids.iter().filter_map(|id| self.items.get(id)).collect();

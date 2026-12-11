@@ -14,6 +14,8 @@ use crate::store::Store;
 
 /// The target of a mark about the whole desk, not one pull request or group.
 pub const DESK: &str = "desk";
+/// The mark that is the agent's update on its target: shown as the details, not as a tag.
+pub const SUMMARY: &str = "summary";
 /// The colours a mark can have.
 pub const COLOURS: &[&str] = &["red", "orange", "yellow", "green", "blue", "purple", "grey"];
 /// The sides a mark can say the pull request waits on.
