@@ -200,7 +200,9 @@ Derived checks computed by the poller or on demand, shown on the board:
 
 ## 6. Poller
 
-- One process per user. Polls every 2 minutes inside the watch schedule, otherwise sleeps.
+- One process per user. Polls every 2 minutes inside the watch schedule, otherwise sleeps. The schedule
+  is the days and hours of `config.toml`, with an optional earlier end on some weekdays (`day_ends`).
+  A rest asked for with `bantou rest --until` slows it to `rest_interval_seconds` (default 10 minutes).
 - One GraphQL query for all watched PRs (head, state, draft, review decision, merge state, check
   rollup, reviews, comments, review threads), so the request count does not grow with the PR count.
 - Also lists the user's own open PRs and PRs with a review requested from the user in the
@@ -209,6 +211,17 @@ Derived checks computed by the poller or on demand, shown on the board:
   changes made at night or during a restart are reported at the next start.
 - A merge conflict, CI failure or approval is one event per change of value, not per round.
 - Writes a heartbeat; the board shows when the last successful poll was.
+
+### 6a. Rest
+
+Outside the schedule, and from `bantou rest --until <time>` until that time (stored in the `meta`
+table as `rest_until`; `--off` clears it), the monitor rests (`src/rest.rs`). The decision is made
+in three places only: the stop hook returns nothing for the monitor, so no wait, change, summary,
+silent-task or desk-line demand is made; `bantou wait --as monitor` keeps waiting instead of waking
+it; and the pre-tool-use hook denies outward actions (pushes, `gh` writes, Slack and other MCP writes)
+with the reason, while reads and the desk's own commands pass. Nothing is dropped: events are written
+as at any other time, so the first hook or wait after the rest delivers them once. The desk footer
+shows `☾ resting until …`. Developer sessions are not affected.
 
 ## 7. Inbox
 

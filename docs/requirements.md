@@ -48,6 +48,9 @@ left`.
 | R31 | Reviews allow back and forth: reviewer and author (or the user) ask and answer questions before the review is final | M4 | done (M4): every task is a thread either side can add to; a reviewer's question goes to the pull request's owner |
 | R32 | The tool does not waste tokens: no model where code suffices, compact tool results, each change delivered once | all | done (M6): poller, board, merge questions, notices and task delivery use no model; tool results compact and capped; developer sessions carry no tool descriptions; Slack reads hand over only relevant messages |
 | R33 | No protocol library where a few lines do: the tool server is written in the crate | M3 | done (M3) |
+| R34 | Working hours, with an earlier end on some weekdays, and a rest the user or the monitor can start until a time: while resting the monitor is asked nothing, posts and merges nothing and is not woken; events still reach the store and the desk; at the end they are delivered once | after M8 | done: `[schedule]` `day_ends`, `bantou rest --until`, the `rest` tool, the stop, pre-tool-use and wait paths, the footer mark, `rest_interval_seconds` for the poller (docs/workflow.md) |
+| R35 | A task can wait on purpose (parked until a pull request merges or a time) and closes by the rule of its kind; a guided tour on sample data and a built-in guide | after M8 | done: `task reply --wait-for/--wait-until`, `walkthrough`, `bantou guide` |
+| R36 | Code style is checked: rustfmt, clippy without warnings and the tests, in CI and in an optional pre-commit hook | after M8 | done: `rustfmt.toml`, `.github/workflows/ci.yml`, `.githooks/pre-commit` |
 
 ## Milestones
 
