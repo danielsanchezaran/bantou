@@ -742,7 +742,7 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
         }
         "close_item" => {
             let id = args.get("id").and_then(Value::as_i64).context("`id` is required")?;
-            store.close_item(id, text(args, "status")?)?;
+            store.close_item(id, text(args, "status")?, &now())?;
             Ok(json!({ "id": id, "status": text(args, "status")? }))
         }
         "send_task" => {

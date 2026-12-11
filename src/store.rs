@@ -260,6 +260,8 @@ CREATE TABLE desk_msg (
 );
 "#, r#"
 ALTER TABLE desk_msg ADD COLUMN by TEXT NOT NULL DEFAULT 'user';
+"#, r#"
+ALTER TABLE item ADD COLUMN closed_at TEXT NOT NULL DEFAULT '';
 "#];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.
@@ -863,11 +865,11 @@ impl Store {
     }
 
     /// Closes an item as `done` (the monitor acted on the answer) or `dropped` (no longer needed).
-    pub fn close_item(&self, id: i64, status: &str) -> Result<()> {
+    pub fn close_item(&self, id: i64, status: &str, now: &str) -> Result<()> {
         anyhow::ensure!(matches!(status, "done" | "dropped"), "an item closes as `done` or `dropped`, not `{status}`");
         let changed = self.conn.execute(
-            "UPDATE item SET status = ?2, delivered = 1 WHERE id = ?1 AND status IN ('open', 'answered')",
-            params![id, status],
+            "UPDATE item SET status = ?2, delivered = 1, closed_at = ?3 WHERE id = ?1 AND status IN ('open', 'answered')",
+            params![id, status, now],
         )?;
         anyhow::ensure!(changed == 1, "item {id} is already closed or does not exist");
         Ok(())
@@ -1000,6 +1002,20 @@ impl Store {
         let mut statement = self.conn.prepare("SELECT target, text FROM desk_msg WHERE delivered = 0 ORDER BY id")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         self.conn.execute("UPDATE desk_msg SET delivered = 1 WHERE delivered = 0", [])?;
+        Ok(rows)
+    }
+
+    /// Everything that happened to a pull request that its summary should show, as (target, time, what):
+    /// events of any kind, task messages, answered or closed inbox items and desk conversation lines.
+    pub fn summary_causes(&self) -> Result<Vec<(String, String, String)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT p.repo || '#' || p.number, e.at, e.kind || ' by ' || e.actor FROM pr_event e JOIN pr p ON p.id = e.pr_id \
+             UNION ALL SELECT t.pr, m.at, 'task message from ' || m.from_session FROM task_msg m JOIN task t ON t.id = m.task_id WHERE t.pr <> '' \
+             UNION ALL SELECT j.value, i.answered_at, 'inbox item answered: ' || i.title FROM item i, json_each(i.refs) j WHERE i.answered_at <> '' \
+             UNION ALL SELECT j.value, i.closed_at, 'inbox item ' || i.status || ': ' || i.title FROM item i, json_each(i.refs) j WHERE i.closed_at <> '' \
+             UNION ALL SELECT target, at, 'desk line by ' || by FROM desk_msg",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 

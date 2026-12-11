@@ -330,7 +330,7 @@ impl App {
             KeyCode::Char('t') => self.input = Some(String::new()),
             KeyCode::Char('x') => {
                 if let Some(item) = self.items.get(self.item_selected) {
-                    store.close_item(item.id, "dropped")?;
+                    store.close_item(item.id, "dropped", &now())?;
                 }
             }
             KeyCode::Char(digit @ '1'..='9') => {

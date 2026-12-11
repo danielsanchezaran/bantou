@@ -117,7 +117,7 @@ mod tests {
         // "hold" closes the question; it is not asked again for the same head.
         let id = store.items(Some("open")).unwrap()[0].id;
         store.answer_item(id, "hold", "inbox", "t").unwrap();
-        store.close_item(id, "done").unwrap();
+        store.close_item(id, "done", "t").unwrap();
         run(&store, &merge, "2030-01-02T04:04:00Z");
         assert!(open_questions(&store).is_empty());
         // New commits that are ready again are a new question.

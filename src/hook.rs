@@ -4,6 +4,8 @@
 //! The hooks make the connection between sessions automatic: a session is registered when it
 //! starts, owns the pull requests it opens, and is told at the end of a turn when a task waits.
 
+use std::collections::HashMap;
+
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
@@ -176,6 +178,24 @@ fn stale_summaries(store: &Store) -> Result<Option<String>> {
     let marks = store.marks()?;
     let summary_at = |target: &str| marks.get(target).and_then(|list| list.iter().find(|mark| mark.name == crate::marks::SUMMARY)).map(|mark| mark.at.clone());
     let mut stale = Vec::new();
+    let mut causes: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for (target, at, what) in store.summary_causes()? {
+        causes.entry(target).or_default().push((at, what));
+    }
+    for row in store.list_prs()? {
+        let target = row.pr.to_string();
+        let Some(own) = summary_at(&target) else { continue };
+        let mut since: Vec<&(String, String)> = causes.get(&target).into_iter().flatten().filter(|(at, _)| *at > own).collect();
+        if since.is_empty() {
+            continue;
+        }
+        since.sort();
+        let mut kinds: Vec<&str> = since.iter().map(|(_, what)| what.as_str()).collect();
+        kinds.dedup();
+        let shown: Vec<&str> = kinds.iter().rev().take(3).rev().copied().collect();
+        let more = if kinds.len() > shown.len() { format!(" (and {} more)", kinds.len() - shown.len()) } else { String::new() };
+        stale.push(format!("renew the summary of {target}: {}{more}", shown.join("; ")));
+    }
     let mut newest = String::new();
     for row in store.list_prs()? {
         if let Some(at) = summary_at(&row.pr.to_string()) {
@@ -191,15 +211,15 @@ fn stale_summaries(store: &Store) -> Result<Option<String>> {
             newer |= summary_at(&row.pr.to_string()).is_some_and(|at| at > own);
         }
         if newer {
-            stale.push(format!("{target} [summary]"));
+            stale.push(format!("renew the summary of {target}: a member's summary is newer"));
         }
         newest = newest.max(own);
     }
     let today = marks.get(crate::marks::DESK).and_then(|list| list.iter().find(|mark| mark.name == "today"));
     if today.is_some_and(|mark| mark.at < newest) {
-        stale.push("desk [today]".to_string());
+        stale.push("renew the desk's today: a summary is newer".to_string());
     }
-    Ok((!stale.is_empty()).then(|| format!("bantou: these were written before a summary they rest on changed; renew them: {}.", stale.join(", "))))
+    Ok((!stale.is_empty()).then(|| format!("bantou: {}.", stale.join(". "))))
 }
 
 /// Seconds within which a second copy of the same hook event is a duplicate.
@@ -380,20 +400,20 @@ mod tests {
             store.set_mark(target, &mark).unwrap();
         };
         let stale = || stale_summaries(&store).unwrap();
-        set("group:chain", "summary", "2030-01-02T10:00:00Z");
-        set("desk", "today", "2030-01-02T11:00:00Z");
-        set("acme/widgets#1", "summary", "2030-01-02T09:00:00Z");
+        set("group:chain", "summary", "2031-01-02T10:00:00Z");
+        set("desk", "today", "2031-01-02T11:00:00Z");
+        set("acme/widgets#1", "summary", "2031-01-02T09:00:00Z");
         assert_eq!(stale(), None);
-        set("acme/widgets#2", "summary", "2030-01-02T12:00:00Z");
+        set("acme/widgets#2", "summary", "2031-01-02T12:00:00Z");
         let line = stale().unwrap();
-        assert!(line.contains("group:chain [summary]") && line.contains("desk [today]"), "{line}");
-        set("group:chain", "summary", "2030-01-02T12:30:00Z");
+        assert!(line.contains("renew the summary of group:chain") && line.contains("desk's today"), "{line}");
+        set("group:chain", "summary", "2031-01-02T12:30:00Z");
         let line = stale().unwrap();
-        assert!(!line.contains("group:chain") && line.contains("desk [today]"), "{line}");
-        set("desk", "today", "2030-01-02T13:00:00Z");
+        assert!(!line.contains("group:chain") && line.contains("desk's today"), "{line}");
+        set("desk", "today", "2031-01-02T13:00:00Z");
         assert_eq!(stale(), None);
         // A pull request outside the group does not make the group's summary old.
-        set("acme/widgets#5", "summary", "2030-01-02T14:00:00Z");
+        set("acme/widgets#5", "summary", "2031-01-02T14:00:00Z");
         assert!(!stale().unwrap().contains("group:chain"));
     }
 
@@ -414,6 +434,27 @@ mod tests {
         assert!(reason.contains("say on: group:chain") && !reason.contains("widgets#1"), "{reason}");
         store.add_desk_msg("group:chain", "agent", "this", "t").unwrap();
         assert!(!stop(&store).contains("say on"));
+    }
+
+    #[test]
+    fn a_summary_older_than_a_later_event_of_its_pull_request_is_named_with_the_cause() {
+        let store = sample_store();
+        let mark = crate::marks::Mark { name: "summary".into(), text: "x".into(), at: "2030-06-01T00:00:00Z".into(), ..Default::default() };
+        store.set_mark("acme/widgets#1", &mark).unwrap();
+        assert_eq!(stale_summaries(&store).unwrap(), None);
+        store.add_desk_msg("acme/widgets#1", "user", "and now?", "2030-06-02T00:00:00Z").unwrap();
+        let line = stale_summaries(&store).unwrap().unwrap();
+        assert!(line.contains("renew the summary of acme/widgets#1: desk line by user"), "{line}");
+        // The same cause on another pull request that has no summary says nothing.
+        store.add_desk_msg("acme/widgets#2", "user", "hm", "2030-06-02T00:00:00Z").unwrap();
+        assert!(!stale_summaries(&store).unwrap().unwrap().contains("widgets#2"));
+        // A closed inbox item names itself once it is closed after the summary.
+        let id = store
+            .add_item(&crate::store::NewItem { kind: "decide".into(), title: "pin?".into(), refs: vec!["acme/widgets#1".into()], ..Default::default() }, "2030-05-01T00:00:00Z")
+            .unwrap();
+        store.close_item(id, "done", "2030-07-01T00:00:00Z").unwrap();
+        let line = stale_summaries(&store).unwrap().unwrap();
+        assert!(line.contains("inbox item done: pin?"), "{line}");
     }
 
     #[test]
