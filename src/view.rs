@@ -7,7 +7,7 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::model::PrRef;
 use crate::sessions::TaskMark;
-use crate::status::{self, Light, Waiting};
+use crate::status::{self, Light, Turn, Waiting};
 use crate::marks::{Mark, DESK, SUMMARY};
 use crate::store::{Activity, EdgeRow, PrRow, Store, FLAG_APPROVED_BY_COMMENT, FLAG_MERGING};
 
@@ -70,6 +70,16 @@ pub struct PrItem {
 impl PrItem {
     pub fn is_stale(&self) -> bool {
         self.waiting.is_some_and(|waiting| waiting.is_stale())
+    }
+
+    /// The user's move: an inbox item about it is open, or the agent's mark says the turn is ours.
+    pub fn is_yours(&self) -> bool {
+        self.needs_you > 0 || self.waiting.and_then(|waiting| waiting.turn) == Some(Turn::Ours)
+    }
+
+    /// Somebody else's move, by the agent's mark, and nothing in the inbox.
+    pub fn is_theirs(&self) -> bool {
+        !self.is_yours() && self.waiting.and_then(|waiting| waiting.turn) == Some(Turn::Theirs)
     }
 }
 

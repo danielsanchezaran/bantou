@@ -85,7 +85,15 @@ fn needs_span(count: usize) -> Span<'static> {
 }
 
 fn pr_line(item: &PrItem) -> Line<'static> {
-    let mut spans = vec![Span::raw("  "), light_span(item.light), Span::raw(" "), mode_span(&item.merge_mode), Span::raw(" ")];
+    // Whose move it is comes first; the light after it is GitHub's state, which says nothing about that.
+    let turn = if item.is_yours() {
+        Span::styled("▶ ", Style::new().fg(ORANGE).add_modifier(Modifier::BOLD))
+    } else if item.is_theirs() {
+        Span::styled("· ", Style::new().fg(Color::DarkGray))
+    } else {
+        Span::raw("  ")
+    };
+    let mut spans = vec![turn, light_span(item.light), Span::raw(" "), mode_span(&item.merge_mode), Span::raw(" ")];
     spans.push(Span::styled(format!("{:<14}", short(&item.pr)), Style::new().add_modifier(Modifier::BOLD)));
     spans.push(needs_span(item.needs_you));
     if item.open_points > 0 {
@@ -107,7 +115,8 @@ fn pr_line(item: &PrItem) -> Line<'static> {
         let style = Style::new().fg(mark_colour(mark));
         spans.push(Span::styled(format!(" [{}]", mark.name), if mark.outdated(&item.head_sha) { style.add_modifier(Modifier::DIM) } else { style }));
     }
-    spans.push(Span::raw(format!("  {}", item.title)));
+    let title = format!("  {}", item.title);
+    spans.push(if item.is_theirs() { Span::styled(title, Style::new().fg(Color::DarkGray)) } else { Span::raw(title) });
     Line::from(spans)
 }
 
@@ -501,7 +510,7 @@ fn item_details(item: &ItemRow) -> Vec<Line<'static>> {
 
 /// The areas of the board, of the inbox with the details, of the chat when there is one, and of the footer.
 fn areas(whole: Rect, with_chat: bool) -> (Rect, Rect, Option<Rect>, Rect) {
-    let [body, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(whole);
+    let [body, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(whole);
     if with_chat {
         let [left, right, chat] =
             Layout::horizontal([Constraint::Percentage(33), Constraint::Percentage(22), Constraint::Percentage(45)]).areas(body);
@@ -586,7 +595,21 @@ pub fn draw(frame: &mut Frame, app: &App) {
             Line::from(vec![Span::styled(help, Style::new().fg(Color::DarkGray)), Span::styled(poll_text, poll_style)])
         }
     };
-    frame.render_widget(Paragraph::new(footer_line), footer);
+    // What the row symbols mean, always in view.
+    let dim = Style::new().fg(Color::DarkGray);
+    let legend = Line::from(vec![
+        Span::styled(" ▶", Style::new().fg(ORANGE).add_modifier(Modifier::BOLD)),
+        Span::styled(" your move   ", dim),
+        Span::styled("·", dim),
+        Span::styled(" waiting on others   ", dim),
+        Span::styled("◆n", Style::new().fg(ORANGE).add_modifier(Modifier::BOLD)),
+        Span::styled(" questions for you in the inbox   ", dim),
+        Span::styled("•n", Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD)),
+        Span::styled(" new GitHub activity you have not opened (⏎ marks it seen)   ", dim),
+        Span::styled("●", Style::new().fg(Color::Green)),
+        Span::styled(" GitHub state: checks, approval, conflicts", dim),
+    ]);
+    frame.render_widget(Paragraph::new(vec![legend, footer_line]), footer);
 }
 
 fn draw_board(frame: &mut Frame, app: &App, area: Rect) {
