@@ -19,6 +19,7 @@ mod slack;
 mod status;
 mod store;
 mod tools;
+mod tour;
 mod tui;
 mod view;
 

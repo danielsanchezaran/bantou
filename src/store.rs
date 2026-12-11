@@ -578,7 +578,14 @@ impl Store {
 
     /// The pull requests the poller still reads: open ones, and ones never polled.
     pub fn watched(&self) -> Result<Vec<PrRef>> {
-        Ok(self.list_prs()?.into_iter().filter(|row| row.watch).map(|row| row.pr).collect())
+        Ok(self.list_prs()?.into_iter().filter(|row| row.watch && row.pr.repo != crate::tour::DEMO_REPO).map(|row| row.pr).collect())
+    }
+
+    /// Deletes a pull request's row and what hangs on it, without the memory of having forgotten it
+    /// (the tour's demo pull requests).
+    pub fn delete_pr_row(&self, pr: &PrRef) -> Result<()> {
+        self.conn.execute("DELETE FROM pr WHERE repo = ?1 AND number = ?2", params![pr.repo, pr.number])?;
+        Ok(())
     }
 
     /// Forgets `pr`: discovery no longer adds it back; only adding it by hand does.

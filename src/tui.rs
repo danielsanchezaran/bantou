@@ -250,6 +250,13 @@ impl App {
 
     /// Reads the store again and keeps the selections on valid rows.
     pub fn refresh(&mut self, store: &Store) -> Result<()> {
+        // The walkthrough asks the desk to select a row: the board's first tab holds it.
+        if let Some(target) = store.meta(crate::tour::SELECT_KEY)?.filter(|target| !target.is_empty()) {
+            self.tab = Tab::ALL[0];
+            self.pane = Pane::Board;
+            self.anchors[0] = target;
+            store.set_meta(crate::tour::SELECT_KEY, "")?;
+        }
         let board = Board::load(store, Utc::now())?;
         self.rows = board.rows(store, self.tab, &self.collapsed)?;
         // The selection stays on the same pull request, group or mark; only when it is gone does the
@@ -407,6 +414,10 @@ impl App {
             KeyCode::PageDown => self.conversation_scroll = self.conversation_scroll.saturating_sub(5),
             KeyCode::Char('q') => return Ok(false),
             KeyCode::Char('i') if !self.items.is_empty() => self.pane = Pane::Inbox,
+            // During the walkthrough, n tells the agent the user is ready for the next step.
+            KeyCode::Char('n') if store.meta(crate::tour::STEP_KEY)?.is_some_and(|step| step != "0") => {
+                store.add_desk_msg(&format!("desk:{}", crate::tour::TOUR_MARK), "user", "next", &now())?;
+            }
             // The list wraps around: down from the last row is the first, up from the first is the last.
             KeyCode::Down | KeyCode::Char('j') => self.select((self.selected + 1) % self.rows.len().max(1)),
             KeyCode::Up | KeyCode::Char('k') => self.select((self.selected + self.rows.len().max(1) - 1) % self.rows.len().max(1)),
@@ -968,6 +979,25 @@ mod tests {
         store.remove_pr(&crate::model::PrRef::parse("acme/widgets#2").unwrap()).unwrap();
         app.refresh(&store).unwrap();
         assert_eq!(app.selected, index.min(app.rows.len() - 1));
+    }
+
+    #[test]
+    fn the_walkthrough_selects_its_row_and_n_tells_the_agent_to_go_on() {
+        let mut store = sample_store();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        // Without a tour, n does nothing.
+        app.on_key(&store, KeyCode::Char('n')).unwrap();
+        assert!(store.desk_msgs("desk:tour", 5).unwrap().is_empty());
+        let shown = crate::tour::walkthrough(&mut store, 2, "2030-01-02T00:00:00Z").unwrap();
+        let target = shown["selected"].as_str().unwrap().to_string();
+        app.on_key(&store, KeyCode::Tab).unwrap();
+        app.refresh(&store).unwrap();
+        assert_eq!((app.tab, row_key(&app.rows[app.selected])), (Tab::Groups, target));
+        assert!(app.rows.iter().any(|row| matches!(row, Row::Mark { mark, .. } if mark.name == "tour")), "the tour mark is on the board");
+        app.on_key(&store, KeyCode::Char('n')).unwrap();
+        let said = store.desk_msgs("desk:tour", 5).unwrap();
+        assert_eq!((said[0].by.as_str(), said[0].text.as_str()), ("user", "next"));
     }
 
     #[test]

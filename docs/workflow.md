@@ -20,6 +20,10 @@ page: ask it "how do I use this?". `bantou guide` prints the page.
 
 You talk to the monitor; it talks to the sessions. You never copy session ids.
 
+A guided tour: ask the monitor "walk me through the desk". It shows eight steps on the board itself,
+explains each in its own words, and goes on when you press `n` or say next. On an empty desk it uses
+sample pull requests, which vanish at the end; nothing real is changed.
+
 ## First start
 
 1. Needs: Rust, the GitHub CLI `gh` (logged in), Claude Code (logged in).

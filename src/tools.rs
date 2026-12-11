@@ -143,6 +143,11 @@ pub fn tools() -> Vec<Tool> {
             ),
         },
         Tool {
+            name: "walkthrough",
+            description: "Teach a new user the desk, step by step; offer it when they ask how to start or the desk is empty. `step` 1 to 8 shows that step: the desk selects the row it is about and shows a `tour` mark with its text. Explain the step in the chat in your own words, and skip what the user already knows. The user presses n on the desk, which reaches you as a line about `desk:tour`, or says next: call the next step. Step 0 ends the tour and removes the sample pull requests (made only on a desk with none of the user's own). Nothing real is changed.",
+            schema: object(json!({ "step": { "type": "integer", "description": "1 to 8, or 0 to end" } }), &["step"]),
+        },
+        Tool {
             name: "say",
             description: "Answer the user in the conversation of one pull request or group on the desk, which they see when they select it. Use it for every line the user wrote there (get_changes gives them as `user_on_the_desk`); your chat stays for what is about no single target.",
             schema: object(
@@ -552,6 +557,7 @@ const UNLINKED_TEXT: usize = 160;
 fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args: &Value) -> Result<Value> {
     let slack = &config.slack;
     match name {
+        "walkthrough" => crate::tour::walkthrough(store, args.get("step").and_then(Value::as_i64).context("`step` is required and must be a number")?, &now()),
         "say" => {
             let about = text(args, "about")?;
             store.add_desk_msg(about, "agent", text(args, "text")?, &now())?;

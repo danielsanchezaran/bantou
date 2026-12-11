@@ -487,7 +487,7 @@ pub mod tests {
 
     #[test]
     fn a_spinner_is_never_shown_on_a_pull_request_that_is_not_open() {
-        let mut store = sample_store();
+        let store = sample_store();
         store.register_session("dev-id", "developer", "/w", "", "t").unwrap();
         store.add_task("fix", "acme/widgets#2", crate::sessions::MONITOR, "dev-id", "Fix it.", "t").unwrap();
         // The task is still open, as when the merge was seen before this fix.
