@@ -88,7 +88,9 @@ pub fn prs_in(text: &str) -> Vec<PrRef> {
     let mut found: Vec<PrRef> = Vec::new();
     for (start, _) in text.match_indices(HOST) {
         let mut parts = text[start + HOST.len()..].splitn(4, '/');
-        let (Some(owner), Some(name), Some("pull"), Some(rest)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { continue };
+        let (Some(owner), Some(name), Some("pull"), Some(rest)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
         let number: String = rest.chars().take_while(char::is_ascii_digit).collect();
         let Ok(number) = number.parse() else { continue };
         let pr = PrRef { repo: format!("{owner}/{name}"), number };
@@ -229,9 +231,11 @@ impl Store {
 
     fn thread_id(&self, channel: &str, thread_ts: &str) -> Result<i64> {
         self.conn.execute("INSERT OR IGNORE INTO slack_thread (channel, thread_ts) VALUES (?1, ?2)", params![channel, thread_ts])?;
-        Ok(self.conn.query_row("SELECT id FROM slack_thread WHERE channel = ?1 AND thread_ts = ?2", params![channel, thread_ts], |row| {
-            row.get(0)
-        })?)
+        Ok(self.conn.query_row(
+            "SELECT id FROM slack_thread WHERE channel = ?1 AND thread_ts = ?2",
+            params![channel, thread_ts],
+            |row| row.get(0),
+        )?)
     }
 
     fn thread_targets(&self, thread: i64) -> Result<Vec<String>> {
@@ -367,7 +371,8 @@ impl Store {
 
     /// Decisions, newest first; with a target, only those about it.
     pub fn decisions(&self, target: Option<&str>) -> Result<Vec<Decision>> {
-        let mut statement = self.conn.prepare("SELECT id, text, by, source, refs, at FROM decision WHERE done = 0 ORDER BY at DESC, id DESC")?;
+        let mut statement =
+            self.conn.prepare("SELECT id, text, by, source, refs, at FROM decision WHERE done = 0 ORDER BY at DESC, id DESC")?;
         let rows = statement
             .query_map([], |row| {
                 Ok(Decision {
@@ -380,7 +385,10 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows.into_iter().filter(|decision| target.is_none_or(|target| decision.refs.iter().any(|reference| reference == target))).collect())
+        Ok(rows
+            .into_iter()
+            .filter(|decision| target.is_none_or(|target| decision.refs.iter().any(|reference| reference == target)))
+            .collect())
     }
 
     /// Records how a person is called on GitHub and on Slack; an empty value keeps what is stored.
@@ -449,11 +457,11 @@ impl Store {
     /// The last ping of each person about a pull request, as (person, place, time).
     pub fn pings(&self, pr: &str) -> Result<Vec<(String, String, String)>> {
         let mut statement = self.conn.prepare("SELECT person, place, MAX(at) FROM ping WHERE pr = ?1 GROUP BY person ORDER BY person")?;
-        let rows = statement.query_map(params![pr], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows =
+            statement.query_map(params![pr], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -543,7 +551,9 @@ Permalink: [link](https://slack.example/archives/C2/p1893553300000300)\nText: \n
         assert_eq!(store.threads_of("acme/widgets#1").unwrap()[0].3, "1893553200.000100");
         assert_eq!(store.people().unwrap(), [("reviewer".to_string(), String::new(), "U1".to_string())]);
         // Reading the same messages again adds nothing.
-        let again = store.record_slack(&[message("1893553260.000200", "1893553200.000100", "Looks fine, merge after the release.")], "", "t").unwrap();
+        let again = store
+            .record_slack(&[message("1893553260.000200", "1893553200.000100", "Looks fine, merge after the release.")], "", "t")
+            .unwrap();
         assert_eq!(again.new, 0);
         assert_eq!(store.pr_events(id, 50).unwrap().len(), before + 2);
     }
@@ -552,7 +562,15 @@ Permalink: [link](https://slack.example/archives/C2/p1893553300000300)\nText: \n
     fn linking_a_thread_later_brings_its_stored_messages() {
         let store = sample_store();
         store.record_slack(&[message("1893553300.000300", "", "Can this wait for the pin?")], "", "2030-01-02T07:00:00Z").unwrap();
-        store.link_thread("C1", "1893553300.000300", "https://slack.example/t", "pin question", &["acme/widgets#2".to_string(), "group:chain".to_string()]).unwrap();
+        store
+            .link_thread(
+                "C1",
+                "1893553300.000300",
+                "https://slack.example/t",
+                "pin question",
+                &["acme/widgets#2".to_string(), "group:chain".to_string()],
+            )
+            .unwrap();
         let id = store.pr_id(&PrRef::parse("acme/widgets#2").unwrap()).unwrap().unwrap();
         assert!(store.pr_events(id, 50).unwrap().iter().any(|event| event.summary == "Can this wait for the pin?"));
         assert_eq!(store.threads_of("group:chain").unwrap()[0].1, "pin question");
@@ -570,7 +588,14 @@ Permalink: [link](https://slack.example/archives/C2/p1893553300000300)\nText: \n
         store.watch_channel("C2", "").unwrap();
         // Never read: due, starting two hours back, one search for both channels.
         let due = store.slack_due(at("2030-01-02T07:00:00Z"), &slack, false).unwrap().unwrap();
-        assert_eq!(due, Due { channels: vec!["C1".to_string(), "C2".to_string()], after: at("2030-01-02T05:00:00Z").timestamp(), latest: String::new() });
+        assert_eq!(
+            due,
+            Due {
+                channels: vec!["C1".to_string(), "C2".to_string()],
+                after: at("2030-01-02T05:00:00Z").timestamp(),
+                latest: String::new()
+            }
+        );
         // Messages that concern nothing are read but not recorded: the next read still starts after them.
         store.record_slack(&[], "1893567000.000100", "2030-01-02T06:50:00Z").unwrap();
         assert_eq!(store.slack_due(at("2030-01-02T07:00:00Z"), &slack, false).unwrap().unwrap().after, 1893567000);
@@ -587,7 +612,15 @@ Permalink: [link](https://slack.example/archives/C2/p1893553300000300)\nText: \n
     #[test]
     fn decisions_keep_their_words_and_a_second_ping_is_refused() {
         let store = sample_store();
-        store.add_decision("merge #1 before the release, #2 after", "lead", "https://slack.example/t", &["acme/widgets#1".to_string(), "group:chain".to_string()], "t1").unwrap();
+        store
+            .add_decision(
+                "merge #1 before the release, #2 after",
+                "lead",
+                "https://slack.example/t",
+                &["acme/widgets#1".to_string(), "group:chain".to_string()],
+                "t1",
+            )
+            .unwrap();
         assert_eq!(store.decisions(Some("group:chain")).unwrap()[0].text, "merge #1 before the release, #2 after");
         assert!(store.decisions(Some("acme/widgets#3")).unwrap().is_empty());
         assert_eq!(store.decisions(None).unwrap().len(), 1);

@@ -149,7 +149,7 @@ pub fn waiting(row: &PrRow, activity: &Activity, me: &str, now: DateTime<Utc>) -
     let (last_by_us, since) = match (ours, theirs) {
         // Nobody has written yet: the author moved last, by opening or pushing.
         (None, None) => (row.author == me, parse(&Some(row.updated_at.clone()))?),
-        (ours, Some(theirs)) if ours.map_or(true, |ours| theirs > ours) => (false, theirs),
+        (ours, Some(theirs)) if ours.is_none_or(|ours| theirs > ours) => (false, theirs),
         (Some(ours), _) => (true, ours),
         (None, Some(theirs)) => (false, theirs),
     };

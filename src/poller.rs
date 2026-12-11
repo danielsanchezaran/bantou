@@ -35,7 +35,7 @@ pub fn apply(store: &mut Store, snapshots: &[PrSnapshot], me: &str, now: &str) -
             Some(row) => store.checks(row.id)?,
             None => Vec::new(),
         };
-        let first_poll = old.as_ref().map_or(true, |row| row.polled_at.is_empty());
+        let first_poll = old.as_ref().is_none_or(|row| row.polled_at.is_empty());
         let outcome = diff(old.as_ref(), &old_checks, snapshot, me, now);
         let recorded =
             store.record_poll(snapshot, &outcome.mergeable, outcome.mergeable_pending.as_deref(), &outcome.events, first_poll, now)?;
@@ -128,7 +128,7 @@ pub fn run(store: &mut Store, config: &Config) -> Result<()> {
     let mut round: u64 = 0;
     loop {
         if config.schedule.is_open(Local::now()) {
-            if round % DISCOVER_EVERY == 0 {
+            if round.is_multiple_of(DISCOVER_EVERY) {
                 match discover(store, config) {
                     Ok(added) if added > 0 => eprintln!("{} found {added} new pull requests", now()),
                     Ok(_) => {}

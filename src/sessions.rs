@@ -71,6 +71,9 @@ pub struct MsgRow {
     pub read: bool,
 }
 
+/// An open task nobody answered: `(task, session name, pull request, sent at, read)`.
+pub type UnansweredTask = (i64, String, String, String, bool);
+
 /// What the board shows for the open tasks of a pull request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskMark {
@@ -289,7 +292,8 @@ impl Store {
     /// reply names a commit that is, or becomes, the head of the pull request.
     fn close_by_rule_after_reply(&self, task: &TaskRow, text: &str, now: &str) -> Result<()> {
         // A task parked on purpose waits; its kind's rule does not close it.
-        let parked: bool = self.conn.query_row("SELECT wait_pr != '' OR wait_until != '' FROM task WHERE id = ?1", params![task.id], |row| row.get(0))?;
+        let parked: bool =
+            self.conn.query_row("SELECT wait_pr != '' OR wait_until != '' FROM task WHERE id = ?1", params![task.id], |row| row.get(0))?;
         if parked {
             return Ok(());
         }
@@ -321,7 +325,9 @@ impl Store {
         if !wait_for.is_empty() {
             let waited = PrRef::parse(wait_for)?;
             match self.get_pr(&waited)? {
-                Some(row) if row.state != "OPEN" => anyhow::bail!("{waited} is already {}; there is nothing to wait for", row.state.to_lowercase()),
+                Some(row) if row.state != "OPEN" => {
+                    anyhow::bail!("{waited} is already {}; there is nothing to wait for", row.state.to_lowercase())
+                }
                 Some(_) => {}
                 // Not watched yet: it must be, or its merge would never be seen.
                 None => {
@@ -332,7 +338,8 @@ impl Store {
         }
         let mut until = String::new();
         if !wait_until.is_empty() {
-            let time = chrono::DateTime::parse_from_rfc3339(wait_until).with_context(|| format!("`{wait_until}` is not a time like 2030-01-02T15:00:00Z"))?;
+            let time = chrono::DateTime::parse_from_rfc3339(wait_until)
+                .with_context(|| format!("`{wait_until}` is not a time like 2030-01-02T15:00:00Z"))?;
             until = time.to_utc().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         }
         anyhow::ensure!(!pr.is_empty() || !until.is_empty(), "give a pull request or a time to wait for");
@@ -461,7 +468,9 @@ impl Store {
     }
 
     pub fn unread_count(&self, address: &str) -> Result<i64> {
-        Ok(self.conn.query_row("SELECT COUNT(*) FROM task_msg WHERE to_session = ?1 AND read_at = ''", params![address], |row| row.get(0))?)
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM task_msg WHERE to_session = ?1 AND read_at = ''", params![address], |row| row.get(0))?)
     }
 
     /// The messages an address has not read, oldest first; they count as read from now on.
@@ -491,7 +500,7 @@ impl Store {
     /// answered, read or not. Each is `(task, session name, pull request, sent at, read)`.
     /// Open tasks whose last message is the monitor's and older than `before`, and that are either unread
     /// or with a session that has done nothing since `before` (stopped, or gone).
-    pub fn unanswered_tasks(&self, before: &str) -> Result<Vec<(i64, String, String, String, bool)>> {
+    pub fn unanswered_tasks(&self, before: &str) -> Result<Vec<UnansweredTask>> {
         let mut statement = self.conn.prepare(
             "SELECT t.id, COALESCE(s.name, t.to_session), t.pr, m.at, m.read_at != '' FROM task t \
              JOIN task_msg m ON m.id = (SELECT MAX(id) FROM task_msg WHERE task_id = t.id) \
@@ -524,7 +533,14 @@ impl Store {
                 TaskMark::InWork => 1,
                 TaskMark::Parked => 2,
             };
-            marks.entry(pr).and_modify(|current: &mut TaskMark| if rank(mark) < rank(*current) { *current = mark }).or_insert(mark);
+            marks
+                .entry(pr)
+                .and_modify(|current: &mut TaskMark| {
+                    if rank(mark) < rank(*current) {
+                        *current = mark
+                    }
+                })
+                .or_insert(mark);
         }
         Ok(marks)
     }
@@ -556,7 +572,9 @@ impl Store {
              WHERE t.status = 'open' AND t.kind != 'notice' AND t.wait_pr = '' AND t.wait_until = '' AND m.from_session = t.to_session AND t.to_session NOT IN ('monitor', 'desk') \
              AND m.at < ?1 ORDER BY m.at",
         )?;
-        let rows = statement.query_map(params![before], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = statement
+            .query_map(params![before], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -600,8 +618,9 @@ impl Store {
 /// The last commit id (7 to 40 hex characters, with a digit in it) a text names, in lower case.
 pub fn commit_in(text: &str) -> Option<String> {
     text.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|word| (7..=40).contains(&word.len()) && word.chars().all(|c| c.is_ascii_hexdigit()) && word.chars().any(|c| c.is_ascii_digit()))
-        .last()
+        .rfind(|word| {
+            (7..=40).contains(&word.len()) && word.chars().all(|c| c.is_ascii_hexdigit()) && word.chars().any(|c| c.is_ascii_digit())
+        })
         .map(str::to_lowercase)
 }
 
@@ -678,7 +697,8 @@ mod tests {
     #[test]
     fn a_parked_task_waits_for_a_pull_request_or_a_time_and_its_session_is_told() {
         let mut store = with_dev();
-        let id = store.add_task("question", "acme/widgets#1", MONITOR, "dev", "Move the pin once #2 merges.", "2030-01-02T00:00:00Z").unwrap();
+        let id =
+            store.add_task("question", "acme/widgets#1", MONITOR, "dev", "Move the pin once #2 merges.", "2030-01-02T00:00:00Z").unwrap();
         store.park_task(id, "acme/widgets#2", "", "t").unwrap();
         // The session's answer does not close a parked task, and the stop-hook checks leave it alone.
         store.reply_task(id, "dev", "Waiting for #2.", "2030-01-02T00:10:00Z").unwrap();
@@ -692,7 +712,10 @@ mod tests {
         // The waited-for pull request merges: unparked, and the session told.
         assert_eq!(store.unpark_waiting_on(&pr("acme/widgets#2"), "merged", "2030-01-02T01:00:00Z").unwrap(), 1);
         let told = store.take_messages("dev", "t").unwrap();
-        assert!(told.iter().any(|message| message.from == "desk" && message.text == "acme/widgets#2 merged: task 1 can go on."), "{told:?}");
+        assert!(
+            told.iter().any(|message| message.from == "desk" && message.text == "acme/widgets#2 merged: task 1 can go on."),
+            "{told:?}"
+        );
         assert_eq!(store.answered_tasks("2030-01-02T09:00:00Z").unwrap().len(), 1, "checks apply again once it is unparked");
         // A time: not before it, then once.
         store.park_task(id, "", "2030-01-02T12:00:00+00:00", "t").unwrap();
@@ -725,12 +748,24 @@ mod tests {
     fn tasks_left_open_by_the_old_way_are_closed_once_by_the_rules() {
         let store = with_dev();
         let answered = store.add_task("question", "", MONITOR, "dev", "Why?", "t1").unwrap();
-        store.conn.execute("INSERT INTO task_msg (task_id, from_session, to_session, text, at) VALUES (?1, 'dev', 'monitor', 'Because.', 't2')", params![answered]).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO task_msg (task_id, from_session, to_session, text, at) VALUES (?1, 'dev', 'monitor', 'Because.', 't2')",
+                params![answered],
+            )
+            .unwrap();
         let waiting = store.add_task("question", "", MONITOR, "dev", "And?", "t1").unwrap();
         let notice = store.add_task("notice", "acme/widgets#1", DESK, "dev", "merged.", "t1").unwrap();
         store.conn.execute("UPDATE task_msg SET read_at = 't2' WHERE task_id = ?1", params![notice]).unwrap();
         let fix = store.add_task("fix", "acme/widgets#2", MONITOR, "dev", "Fix.", "t1").unwrap();
-        store.conn.execute("INSERT INTO task_msg (task_id, from_session, to_session, text, at) VALUES (?1, 'dev', 'monitor', 'No commit yet.', 't2')", params![fix]).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO task_msg (task_id, from_session, to_session, text, at) VALUES (?1, 'dev', 'monitor', 'No commit yet.', 't2')",
+                params![fix],
+            )
+            .unwrap();
         store.close_zombie_tasks("t9").unwrap();
         assert_eq!(state(&store, answered).1, "answered");
         assert_eq!(state(&store, waiting).0, "open");

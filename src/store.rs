@@ -9,7 +9,8 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use crate::model::{Check, PrRef, PrSnapshot};
 
 /// Schema changes in order; `PRAGMA user_version` records how many have run.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE pr (
   id INTEGER PRIMARY KEY,
   repo TEXT NOT NULL,
@@ -89,7 +90,8 @@ CREATE TABLE edge (
   PRIMARY KEY (from_pr, to_pr, kind)
 );
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-"#, r#"
+"#,
+    r#"
 CREATE TABLE item (
   id INTEGER PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -113,7 +115,8 @@ CREATE TABLE note (
   by TEXT NOT NULL DEFAULT '',
   at TEXT NOT NULL
 );
-"#, r#"
+"#,
+    r#"
 CREATE TABLE session (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,
@@ -153,7 +156,8 @@ CREATE TABLE task_msg (
   read_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX task_msg_unread ON task_msg (to_session, read_at);
-"#, r#"
+"#,
+    r#"
 CREATE TABLE slack_channel (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL DEFAULT ''
@@ -200,7 +204,8 @@ CREATE TABLE ping (
   place TEXT NOT NULL DEFAULT '',
   at TEXT NOT NULL
 );
-"#, r#"
+"#,
+    r#"
 CREATE TABLE pr_flag (
   pr_id INTEGER NOT NULL REFERENCES pr(id) ON DELETE CASCADE,
   flag TEXT NOT NULL,
@@ -218,13 +223,16 @@ CREATE TABLE review_point (
   checked_head TEXT NOT NULL DEFAULT '',
   at TEXT NOT NULL
 );
-"#, r#"
+"#,
+    r#"
 ALTER TABLE person ADD COLUMN note TEXT NOT NULL DEFAULT '';
 UPDATE edge SET kind = 'base_of' WHERE kind = 'stacked_on';
 UPDATE edge SET kind = 'pinned_by' WHERE kind = 'pins';
-"#, r#"
+"#,
+    r#"
 ALTER TABLE decision ADD COLUMN done INTEGER NOT NULL DEFAULT 0;
-"#, r#"
+"#,
+    r#"
 CREATE TABLE mark (
   target TEXT NOT NULL,
   name TEXT NOT NULL,
@@ -245,12 +253,15 @@ INSERT INTO mark (target, name, text, colour, turn, at)
 INSERT INTO mark (target, name, text, colour, excuses_check, at)
   SELECT p.repo || '#' || p.number, 'check excused', f.value, 'grey', f.value, COALESCE(p.polled_at, '') FROM pr_flag f JOIN pr p ON p.id = f.pr_id WHERE f.flag = 'excused_checks';
 DELETE FROM pr_flag WHERE flag IN ('hold', 'waiting_on', 'excused_checks');
-"#, r#"
+"#,
+    r#"
 ALTER TABLE mark ADD COLUMN by TEXT NOT NULL DEFAULT '';
 DELETE FROM pr_flag WHERE flag = 'threads_unanswered';
-"#, r#"
+"#,
+    r#"
 CREATE TABLE forgotten (repo TEXT NOT NULL, number INTEGER NOT NULL, PRIMARY KEY (repo, number));
-"#, r#"
+"#,
+    r#"
 CREATE TABLE desk_msg (
   id INTEGER PRIMARY KEY,
   target TEXT NOT NULL,
@@ -258,17 +269,22 @@ CREATE TABLE desk_msg (
   at TEXT NOT NULL,
   delivered INTEGER NOT NULL DEFAULT 0
 );
-"#, r#"
+"#,
+    r#"
 ALTER TABLE desk_msg ADD COLUMN by TEXT NOT NULL DEFAULT 'user';
-"#, r#"
+"#,
+    r#"
 ALTER TABLE item ADD COLUMN closed_at TEXT NOT NULL DEFAULT '';
-"#, r#"
+"#,
+    r#"
 ALTER TABLE task ADD COLUMN closed_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE task ADD COLUMN commit_sha TEXT NOT NULL DEFAULT '';
-"#, r#"
+"#,
+    r#"
 ALTER TABLE task ADD COLUMN wait_pr TEXT NOT NULL DEFAULT '';
 ALTER TABLE task ADD COLUMN wait_until TEXT NOT NULL DEFAULT '';
-"#];
+"#,
+];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.
 pub const FLAG_APPROVED_BY_COMMENT: &str = "approved_by_comment";
@@ -564,11 +580,7 @@ impl Store {
     pub fn get_pr(&self, pr: &PrRef) -> Result<Option<PrRow>> {
         Ok(self
             .conn
-            .query_row(
-                &format!("SELECT {PR_COLUMNS} FROM pr WHERE repo = ?1 AND number = ?2"),
-                params![pr.repo, pr.number],
-                pr_from_row,
-            )
+            .query_row(&format!("SELECT {PR_COLUMNS} FROM pr WHERE repo = ?1 AND number = ?2"), params![pr.repo, pr.number], pr_from_row)
             .optional()?)
     }
 
@@ -598,7 +610,11 @@ impl Store {
     }
 
     pub fn is_forgotten(&self, pr: &PrRef) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM forgotten WHERE repo = ?1 AND number = ?2)", params![pr.repo, pr.number], |row| row.get(0))?)
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM forgotten WHERE repo = ?1 AND number = ?2)",
+            params![pr.repo, pr.number],
+            |row| row.get(0),
+        )?)
     }
 
     /// Writes one poll of a pull request: its fields, checks, head and events, in one transaction.
@@ -620,11 +636,10 @@ impl Store {
             "INSERT INTO pr (repo, number, added_at) VALUES (?1, ?2, ?3) ON CONFLICT (repo, number) DO NOTHING",
             params![snapshot.pr.repo, snapshot.pr.number, now],
         )?;
-        let id: i64 = tx.query_row(
-            "SELECT id FROM pr WHERE repo = ?1 AND number = ?2",
-            params![snapshot.pr.repo, snapshot.pr.number],
-            |row| row.get(0),
-        )?;
+        let id: i64 =
+            tx.query_row("SELECT id FROM pr WHERE repo = ?1 AND number = ?2", params![snapshot.pr.repo, snapshot.pr.number], |row| {
+                row.get(0)
+            })?;
         tx.execute(
             "UPDATE pr SET title = ?2, url = ?3, author = ?4, state = ?5, is_draft = ?6, review_decision = ?7, \
              mergeable = ?8, mergeable_pending = ?9, merge_state = ?10, head_sha = ?11, head_branch = ?12, \
@@ -698,16 +713,13 @@ impl Store {
              FROM pr_event e JOIN pr p ON p.id = e.pr_id WHERE (?1 = 0 OR e.seen_by_user = 0) \
              ORDER BY e.at DESC, e.id DESC LIMIT ?2",
         )?;
-        let rows =
-            statement.query_map(params![unseen_only, limit as i64], event_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = statement.query_map(params![unseen_only, limit as i64], event_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
     /// How many events of each pull request the user has not seen, own actions left out.
     pub fn unseen_counts(&self) -> Result<std::collections::HashMap<i64, i64>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT pr_id, COUNT(*) FROM pr_event WHERE seen_by_user = 0 AND own = 0 GROUP BY pr_id")?;
+        let mut statement = self.conn.prepare("SELECT pr_id, COUNT(*) FROM pr_event WHERE seen_by_user = 0 AND own = 0 GROUP BY pr_id")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -799,9 +811,7 @@ impl Store {
 
     /// Row ids of pull requests that belong to no group.
     pub fn ungrouped(&self) -> Result<Vec<i64>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT id FROM pr WHERE id NOT IN (SELECT pr_id FROM grp_pr) ORDER BY repo, number")?;
+        let mut statement = self.conn.prepare("SELECT id FROM pr WHERE id NOT IN (SELECT pr_id FROM grp_pr) ORDER BY repo, number")?;
         let rows = statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -858,9 +868,8 @@ impl Store {
 
     /// Inbox items, oldest first; with a status, only those in it.
     pub fn items(&self, status: Option<&str>) -> Result<Vec<ItemRow>> {
-        let mut statement = self
-            .conn
-            .prepare(&format!("SELECT {ITEM_COLUMNS} FROM item WHERE (?1 IS NULL OR status = ?1) ORDER BY created_at, id"))?;
+        let mut statement =
+            self.conn.prepare(&format!("SELECT {ITEM_COLUMNS} FROM item WHERE (?1 IS NULL OR status = ?1) ORDER BY created_at, id"))?;
         let rows = statement.query_map(params![status], item_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -1050,9 +1059,12 @@ impl Store {
 
     /// The last lines of the conversation about `target`, oldest first.
     pub fn desk_msgs(&self, target: &str, limit: i64) -> Result<Vec<DeskMsg>> {
-        let mut statement = self.conn.prepare("SELECT by, text, at, delivered FROM desk_msg WHERE target = ?1 ORDER BY id DESC LIMIT ?2")?;
+        let mut statement =
+            self.conn.prepare("SELECT by, text, at, delivered FROM desk_msg WHERE target = ?1 ORDER BY id DESC LIMIT ?2")?;
         let mut rows = statement
-            .query_map(params![target, limit], |row| Ok(DeskMsg { by: row.get(0)?, text: row.get(1)?, at: row.get(2)?, delivered: row.get(3)? }))?
+            .query_map(params![target, limit], |row| {
+                Ok(DeskMsg { by: row.get(0)?, text: row.get(1)?, at: row.get(2)?, delivered: row.get(3)? })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.reverse();
         Ok(rows)
@@ -1106,10 +1118,8 @@ impl Store {
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2",
-            params![key, value],
-        )?;
+        self.conn
+            .execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2", params![key, value])?;
         Ok(())
     }
 

@@ -153,7 +153,10 @@ mod tests {
         assert!(open_questions(&store).is_empty());
         // A closed window holds everything back.
         let mut other = sample_store();
-        let closed = config::Merge { window: config::Schedule { start_hour: 0, end_hour: 0, ..config::Schedule::default() }, ..config::Merge::default() };
+        let closed = config::Merge {
+            window: config::Schedule { start_hour: 0, end_hour: 0, ..config::Schedule::default() },
+            ..config::Merge::default()
+        };
         run(&other, &closed, "2030-01-02T04:00:00Z");
         assert!(open_questions(&other).is_empty());
         let _ = &mut other;

@@ -126,16 +126,27 @@ fn ensure_demo(store: &mut Store, now: &str) -> Result<()> {
     if has_real_prs(store)? || store.get_pr(&first)?.is_some() {
         return Ok(());
     }
-    let snapshots = [demo_snapshot(1, "Add a widget cache (sample)", "SUCCESS"), demo_snapshot(2, "Index widgets by name (sample)", "PENDING")];
+    let snapshots =
+        [demo_snapshot(1, "Add a widget cache (sample)", "SUCCESS"), demo_snapshot(2, "Index widgets by name (sample)", "PENDING")];
     crate::poller::apply(store, &snapshots, "you", now)?;
     let group = store.ensure_group(DEMO_GROUP, "mine")?;
     for snapshot in &snapshots {
         store.add_to_group(group, store.require_pr_id(&snapshot.pr)?)?;
     }
-    let summary = |text: &str, turn: &str| Mark { name: crate::marks::SUMMARY.into(), text: text.into(), turn: turn.into(), at: now.into(), by: "tour".into(), ..Default::default() };
+    let summary = |text: &str, turn: &str| Mark {
+        name: crate::marks::SUMMARY.into(),
+        text: text.into(),
+        turn: turn.into(),
+        at: now.into(),
+        by: "tour".into(),
+        ..Default::default()
+    };
     store.set_mark(&first.to_string(), &summary("A sample. Approved and green: the agent asks you whether to merge it.", "ours"))?;
     store.set_mark(&format!("{DEMO_REPO}#2"), &summary("A sample. Checks are still running; nothing for you to do yet.", "theirs"))?;
-    store.set_mark(&format!("group:{DEMO_GROUP}"), &summary("Two sample pull requests that stand for the tour. They vanish at its end.", ""))?;
+    store.set_mark(
+        &format!("group:{DEMO_GROUP}"),
+        &summary("Two sample pull requests that stand for the tour. They vanish at its end.", ""),
+    )?;
     store.add_item(
         &NewItem {
             kind: "merge_go".into(),
@@ -193,7 +204,8 @@ pub fn walkthrough(store: &mut Store, step: i64, now: &str) -> Result<Value> {
     let target = match current.on {
         On::Tour => format!("mark:{DESK}:{TOUR_MARK}"),
         On::Pr => {
-            let waiting: Vec<String> = store.items(Some("open"))?.into_iter().flat_map(|item| item.refs).filter(|reference| reference.contains('#')).collect();
+            let waiting: Vec<String> =
+                store.items(Some("open"))?.into_iter().flat_map(|item| item.refs).filter(|reference| reference.contains('#')).collect();
             match waiting.first().cloned().or_else(|| store.list_prs().ok()?.into_iter().next().map(|row| row.pr.to_string())) {
                 Some(pr) => pr,
                 None => format!("mark:{DESK}:{TOUR_MARK}"),
@@ -246,7 +258,7 @@ mod tests {
         assert!(shown["selected"].as_str().unwrap().starts_with("acme/widgets#"));
         walkthrough(&mut store, 99, "t").unwrap();
         assert_eq!(store.list_prs().unwrap().len(), before);
-        assert!(store.marks().unwrap().get(DESK).map_or(true, |marks| marks.iter().all(|mark| mark.name != TOUR_MARK)));
+        assert!(store.marks().unwrap().get(DESK).is_none_or(|marks| marks.iter().all(|mark| mark.name != TOUR_MARK)));
         assert!(walkthrough(&mut store, -1, "t").is_err());
     }
 }

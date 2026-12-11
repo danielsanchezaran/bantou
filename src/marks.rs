@@ -51,7 +51,11 @@ impl Store {
     /// Puts `mark` on `target`, replacing the mark of the same name; an empty text takes it off.
     pub fn set_mark(&self, target: &str, mark: &Mark) -> Result<()> {
         anyhow::ensure!(!mark.name.trim().is_empty(), "a mark needs a name");
-        anyhow::ensure!(mark.colour.is_empty() || COLOURS.contains(&mark.colour.as_str()), "unknown colour `{}`; use one of {COLOURS:?}", mark.colour);
+        anyhow::ensure!(
+            mark.colour.is_empty() || COLOURS.contains(&mark.colour.as_str()),
+            "unknown colour `{}`; use one of {COLOURS:?}",
+            mark.colour
+        );
         anyhow::ensure!(mark.turn.is_empty() || TURNS.contains(&mark.turn.as_str()), "`turn` is one of {TURNS:?}");
         if mark.text.trim().is_empty() {
             self.conn.execute("DELETE FROM mark WHERE target = ?1 AND name = ?2", params![target, mark.name])?;
@@ -60,15 +64,27 @@ impl Store {
         self.conn.execute(
             "INSERT OR REPLACE INTO mark (target, name, text, colour, holds_merge, turn, excuses_check, head, at, by) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![target, mark.name, mark.text, mark.colour, mark.holds_merge, mark.turn, mark.excuses_check, mark.head, mark.at, mark.by],
+            params![
+                target,
+                mark.name,
+                mark.text,
+                mark.colour,
+                mark.holds_merge,
+                mark.turn,
+                mark.excuses_check,
+                mark.head,
+                mark.at,
+                mark.by
+            ],
         )?;
         Ok(())
     }
 
     /// Every mark, by target, oldest first.
     pub fn marks(&self) -> Result<HashMap<String, Vec<Mark>>> {
-        let mut statement =
-            self.conn.prepare("SELECT target, name, text, colour, holds_merge, turn, excuses_check, head, at, by FROM mark ORDER BY at, name")?;
+        let mut statement = self
+            .conn
+            .prepare("SELECT target, name, text, colour, holds_merge, turn, excuses_check, head, at, by FROM mark ORDER BY at, name")?;
         let rows = statement
             .query_map([], |row| {
                 Ok((

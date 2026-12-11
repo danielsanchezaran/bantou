@@ -6,14 +6,14 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
 
+use crate::config::Config;
 use crate::model::PrRef;
 use crate::poller::now;
-use crate::status::{Light, Turn};
-use crate::config::Config;
 use crate::review;
-use crate::store::FLAG_MERGING;
 use crate::sessions::{MsgRow, SessionRow, TaskRow, MONITOR, TASK_KINDS};
 use crate::slack::parse_results;
+use crate::status::{Light, Turn};
+use crate::store::FLAG_MERGING;
 use crate::store::{NewItem, Store};
 use crate::view::{Board, PrItem, Row, Tab};
 
@@ -376,13 +376,19 @@ fn overview(store: &Store, config: &Config) -> Result<Value> {
         "merge_method": config.merge.method,
     });
     let all_marks = store.marks()?;
-    let shown = |marks: Option<&Vec<crate::marks::Mark>>| marks.into_iter().flatten().map(|mark| json!({ "name": mark.name, "text": mark.text, "by": mark.by })).collect::<Vec<_>>();
+    let shown = |marks: Option<&Vec<crate::marks::Mark>>| {
+        marks.into_iter().flatten().map(|mark| json!({ "name": mark.name, "text": mark.text, "by": mark.by })).collect::<Vec<_>>()
+    };
     for group in &mut groups {
         let marks = shown(all_marks.get(&format!("group:{}", group["group"].as_str().unwrap_or_default())));
         group["marks"] = json!(marks);
     }
-    let old = board.old_minutes.map(|minutes| format!("GitHub was last read {minutes} minutes ago: states here may be wrong; is `bantou poll` running?"));
-    Ok(json!({ "warning": old, "desk_marks": shown(all_marks.get(crate::marks::DESK)), "groups": groups, "open_items": items, "policy": policy, "last_poll": store.meta("last_poll")? }))
+    let old = board
+        .old_minutes
+        .map(|minutes| format!("GitHub was last read {minutes} minutes ago: states here may be wrong; is `bantou poll` running?"));
+    Ok(
+        json!({ "warning": old, "desk_marks": shown(all_marks.get(crate::marks::DESK)), "groups": groups, "open_items": items, "policy": policy, "last_poll": store.meta("last_poll")? }),
+    )
 }
 
 /// Events returned with a pull request unless the caller asks for more.
@@ -420,7 +426,10 @@ fn task_json(store: &Store, task: &TaskRow, thread: bool) -> Result<Value> {
     if thread {
         value["thread"] = Value::Array(messages.iter().map(line).collect::<Result<Vec<_>>>()?);
         if !task.closed_reason.is_empty() {
-            value["thread"].as_array_mut().expect("a thread is a list").push(json!({ "from": "desk", "text": format!("closed: {}", task.closed_reason) }));
+            value["thread"]
+                .as_array_mut()
+                .expect("a thread is a list")
+                .push(json!({ "from": "desk", "text": format!("closed: {}", task.closed_reason) }));
         }
     } else if let Some(last) = messages.last() {
         value["last"] = line(last)?;
@@ -478,7 +487,11 @@ fn pr_details(store: &Store, pr: &PrRef, events: u64) -> Result<Value> {
         .iter()
         .filter(|check| !matches!(check.conclusion.as_str(), "SUCCESS" | "SKIPPED" | "NEUTRAL"))
         .map(|check| {
-            let result = if item.marks.iter().any(|mark| mark.excuses_check == check.name) { "EXCUSED_BY_A_MARK" } else { check.conclusion.as_str() };
+            let result = if item.marks.iter().any(|mark| mark.excuses_check == check.name) {
+                "EXCUSED_BY_A_MARK"
+            } else {
+                check.conclusion.as_str()
+            };
             json!({ "name": check.name, "result": result, "url": check.url })
         })
         .collect();
@@ -559,7 +572,11 @@ const UNLINKED_TEXT: usize = 160;
 fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args: &Value) -> Result<Value> {
     let slack = &config.slack;
     match name {
-        "walkthrough" => crate::tour::walkthrough(store, args.get("step").and_then(Value::as_i64).context("`step` is required and must be a number")?, &now()),
+        "walkthrough" => crate::tour::walkthrough(
+            store,
+            args.get("step").and_then(Value::as_i64).context("`step` is required and must be a number")?,
+            &now(),
+        ),
         "say" => {
             let about = text(args, "about")?;
             store.add_desk_msg(about, "agent", text(args, "text")?, &now())?;
@@ -611,7 +628,8 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
                 store.set_point(change.get("id").and_then(Value::as_i64).context("`id` is required")?, text(&change, "status")?)?;
             }
             let all = args.get("all").and_then(Value::as_bool) == Some(true);
-            let points: Vec<_> = store.points(&pr)?.into_iter().filter(|point| all || matches!(point.status.as_str(), "open" | "addressed")).collect();
+            let points: Vec<_> =
+                store.points(&pr)?.into_iter().filter(|point| all || matches!(point.status.as_str(), "open" | "addressed")).collect();
             Ok(json!({ "points": points }))
         }
         "watch_slack_channel" => {
@@ -634,15 +652,18 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
                 })
             };
             // The user's mentions anywhere, and the replies in threads the user takes part in.
-            let mut searches = vec![search(vec!["<@USER_ID>".to_string()], String::new()), search(Vec::new(), "with:<@USER_ID> is:thread".to_string())];
+            let mut searches =
+                vec![search(vec!["<@USER_ID>".to_string()], String::new()), search(Vec::new(), "with:<@USER_ID> is:thread".to_string())];
             if !due.channels.is_empty() {
                 // The same filter repeated means "any of these channels", so one search reads them all.
-                searches.push(search(Vec::new(), due.channels.iter().map(|channel| format!("in:<#{channel}>")).collect::<Vec<_>>().join(" ")));
+                searches
+                    .push(search(Vec::new(), due.channels.iter().map(|channel| format!("in:<#{channel}>")).collect::<Vec<_>>().join(" ")));
             }
             Ok(json!({ "searches": searches, "latest": due.latest, "linked_threads": store.linked_threads()?, "how": SLACK_HOW }))
         }
         "slack_record" => {
-            let recorded = store.record_slack(&parse_results(optional_text(args, "results"))?, optional_text(args, "seen_until"), &now())?;
+            let recorded =
+                store.record_slack(&parse_results(optional_text(args, "results"))?, optional_text(args, "seen_until"), &now())?;
             let unlinked: Vec<Value> = recorded
                 .unlinked
                 .iter()
@@ -655,11 +676,18 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
                        "note": if unlinked.is_empty() { "" } else { "link_thread the ones about a watched pull request or group; ignore the rest" } }))
         }
         "link_thread" => {
-            store.link_thread(text(args, "channel")?, text(args, "thread_ts")?, optional_text(args, "url"), optional_text(args, "title"), &list(args, "targets"))?;
+            store.link_thread(
+                text(args, "channel")?,
+                text(args, "thread_ts")?,
+                optional_text(args, "url"),
+                optional_text(args, "title"),
+                &list(args, "targets"),
+            )?;
             Ok(json!({ "linked": true }))
         }
         "record_decision" => {
-            let id = store.add_decision(text(args, "text")?, text(args, "by")?, optional_text(args, "source"), &list(args, "refs"), &now())?;
+            let id =
+                store.add_decision(text(args, "text")?, text(args, "by")?, optional_text(args, "source"), &list(args, "refs"), &now())?;
             Ok(json!({ "decision": id }))
         }
         "close_decision" => {
@@ -716,7 +744,8 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
                 let pr = store.task(message.task_id)?.map(|task| task.pr).unwrap_or_default();
                 told.push(json!({ "task": message.task_id, "pr": pr, "from": store.address_name(&message.from)?, "text": message.text }));
             }
-            let from_desk: Vec<Value> = store.take_desk_msgs()?.into_iter().map(|(about, text)| json!({ "about": about, "text": text })).collect();
+            let from_desk: Vec<Value> =
+                store.take_desk_msgs()?.into_iter().map(|(about, text)| json!({ "about": about, "text": text })).collect();
             let batch = json!({ "events": events.iter().map(event_json).collect::<Vec<_>>(), "answers": answers, "task_messages": told,
                                 "user_on_the_desk": from_desk });
             if !events.is_empty() || !answers.is_empty() || !messages.is_empty() || !from_desk.is_empty() {
@@ -789,7 +818,10 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             if !close.is_empty() {
                 store.close_task(id, close, &now())?;
             }
-            anyhow::ensure!(!reply.is_empty() || !close.is_empty() || !wait_for.is_empty() || !wait_until.is_empty(), "give `text`, `close`, `wait_for`, `wait_until` or more than one");
+            anyhow::ensure!(
+                !reply.is_empty() || !close.is_empty() || !wait_for.is_empty() || !wait_until.is_empty(),
+                "give `text`, `close`, `wait_for`, `wait_until` or more than one"
+            );
             Ok(json!({ "id": id }))
         }
         "list_tasks" => {
@@ -894,14 +926,27 @@ mod tests {
         let hold = json!({ "target": "acme/widgets#1", "name": "rules", "text": "exception not decided", "colour": "red", "holds_merge": true, "at_head": true });
         run(&mut store, "set_mark", hold);
         let held = run(&mut store, "get_pr", pr.clone());
-        assert_eq!((held["state"].as_str(), held["not_ready_because"][0].as_str()), (Some("open, checks green"), Some("rules: exception not decided")));
+        assert_eq!(
+            (held["state"].as_str(), held["not_ready_because"][0].as_str()),
+            (Some("open, checks green"), Some("rules: exception not decided"))
+        );
         assert_eq!(held["marks"][0], json!({ "name": "rules", "text": "exception not decided" }));
         // A mark that only shows something changes nothing else; an empty text takes a mark off.
         run(&mut store, "set_mark", json!({ "target": "acme/widgets#1", "name": "rules", "text": "" }));
-        run(&mut store, "set_mark", json!({ "target": "acme/widgets#1", "name": "evidence", "text": "same results as before, 40 % faster" }));
+        run(
+            &mut store,
+            "set_mark",
+            json!({ "target": "acme/widgets#1", "name": "evidence", "text": "same results as before, 40 % faster" }),
+        );
         assert_eq!(run(&mut store, "get_pr", pr)["state"], "ready to merge");
         // Set after the last comment of the sample, whose dates lie in 2030.
-        let turn = crate::marks::Mark { name: "waiting".into(), text: "the reviewer's second look".into(), turn: "theirs".into(), at: "2031-01-01T00:00:00Z".into(), ..Default::default() };
+        let turn = crate::marks::Mark {
+            name: "waiting".into(),
+            text: "the reviewer's second look".into(),
+            turn: "theirs".into(),
+            at: "2031-01-01T00:00:00Z".into(),
+            ..Default::default()
+        };
         store.set_mark("acme/widgets#3", &turn).unwrap();
         let waiting = run(&mut store, "get_pr", json!({ "pr": "acme/widgets#3" }))["waiting"].clone();
         assert_eq!(waiting["turn_by_your_mark"], "theirs");
@@ -920,7 +965,10 @@ mod tests {
         assert_eq!(due["searches"][0]["keywords"][0], "<@USER_ID>");
         assert_eq!(due["searches"][1]["filters"], "with:<@USER_ID> is:thread");
         assert_eq!(due["searches"][2]["filters"], "in:<#C1> in:<#C2>");
-        assert_eq!((due["searches"][2]["response_format"].as_str(), due["searches"][2]["sort_dir"].as_str()), (Some("detailed"), Some("asc")));
+        assert_eq!(
+            (due["searches"][2]["response_format"].as_str(), due["searches"][2]["sort_dir"].as_str()),
+            (Some("detailed"), Some("asc"))
+        );
         let results = "### Result 1 of 2\nChannel: #team (ID: C1)\nFrom: Lead (ID: U9) \nMessage_ts: 4070908800.000100\n\
 Permalink: [link](https://slack.example/archives/C1/p4070908800000100)\nText: \n> https://github.com/acme/widgets/pull/1 merge it after the release\n\n---\n\n\
 ### Result 2 of 2\nChannel: #team (ID: C1)\nFrom: Lead (ID: U9) \nMessage_ts: 4070908900.000100\n\
@@ -928,13 +976,21 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
         let recorded = run(&mut store, "slack_record", json!({ "results": results }));
         assert_eq!((recorded["new"].as_i64(), recorded["not_linked"][0]["text"].as_str()), (Some(2), Some("anyone for lunch")));
         // A result the desk cannot read is refused, not counted as "nothing new".
-        assert!(call(&mut store, &Config::default(), "monitor", "slack_record", &json!({ "results": "### Result 1 of 1\n1. #team - Lead: hi" })).is_err());
+        assert!(call(
+            &mut store,
+            &Config::default(),
+            "monitor",
+            "slack_record",
+            &json!({ "results": "### Result 1 of 1\n1. #team - Lead: hi" })
+        )
+        .is_err());
         // Just read, so nothing is due; the user asking overrides the interval.
         assert!(run(&mut store, "slack_due", json!({}))["search"].is_null());
         assert_eq!(run(&mut store, "slack_due", json!({ "force": true }))["latest"], "4070908900.000100");
         run(&mut store, "record_decision", json!({ "text": "merge it after the release", "by": "lead", "refs": ["acme/widgets#1"] }));
         run(&mut store, "record_ping", json!({ "pr": "acme/widgets#1", "person": "reviewer", "place": "github" }));
-        let refused = call(&mut store, &Config::default(), "monitor", "record_ping", &json!({ "pr": "acme/widgets#1", "person": "reviewer" }));
+        let refused =
+            call(&mut store, &Config::default(), "monitor", "record_ping", &json!({ "pr": "acme/widgets#1", "person": "reviewer" }));
         assert!(refused.unwrap_err().to_string().contains("Do not ping again"));
         let pr = run(&mut store, "get_pr", json!({ "pr": "acme/widgets#1" }));
         assert_eq!(pr["decisions"][0]["text"], "merge it after the release");
@@ -947,12 +1003,12 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
     fn every_tool_listed_can_be_called() {
         let mut store = sample_store();
         for tool in tools() {
-            let result = call(&mut store, &Config::default(), "monitor",tool.name, &json!({}));
+            let result = call(&mut store, &Config::default(), "monitor", tool.name, &json!({}));
             if let Err(error) = result {
                 assert!(!error.to_string().contains("unknown tool"), "{} is listed but not handled", tool.name);
             }
         }
-        assert!(call(&mut store, &Config::default(), "monitor","nope", &json!({})).is_err());
+        assert!(call(&mut store, &Config::default(), "monitor", "nope", &json!({})).is_err());
     }
 
     #[test]
@@ -966,13 +1022,15 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
         // Two checks passed; the one still running is the only one named.
         assert_eq!(pr["checks_passed"], 2);
         assert_eq!(pr["checks_not_passed"], json!([{ "name": "lint", "result": "PENDING" }]));
-        assert!(call(&mut store, &Config::default(), "monitor","get_pr", &json!({ "pr": "acme/widgets#99" })).is_err());
+        assert!(call(&mut store, &Config::default(), "monitor", "get_pr", &json!({ "pr": "acme/widgets#99" })).is_err());
     }
 
     #[test]
     fn an_item_goes_from_open_to_answered_to_done_and_the_answer_arrives_once() {
         let mut store = sample_store();
-        let id = run(&mut store, "add_item", json!({ "kind": "merge_go", "title": "Merge widgets#1?", "refs": ["acme/widgets#1"] }))["id"].as_i64().unwrap();
+        let id = run(&mut store, "add_item", json!({ "kind": "merge_go", "title": "Merge widgets#1?", "refs": ["acme/widgets#1"] }))["id"]
+            .as_i64()
+            .unwrap();
         let open = run(&mut store, "list_items", json!({}));
         assert_eq!(open["items"][0]["options"], json!(["go", "hold"]));
         assert_eq!(run(&mut store, "get_pr", json!({ "pr": "acme/widgets#1" }))["open_items"][0]["id"], id);
@@ -983,7 +1041,7 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
         assert_eq!(changes["answered_items_not_closed"], json!([id]));
         assert!(run(&mut store, "get_changes", json!({}))["answers"].is_null());
         run(&mut store, "close_item", json!({ "id": id, "status": "done" }));
-        assert!(call(&mut store, &Config::default(), "monitor","close_item", &json!({ "id": id, "status": "done" })).is_err());
+        assert!(call(&mut store, &Config::default(), "monitor", "close_item", &json!({ "id": id, "status": "done" })).is_err());
     }
 
     #[test]
@@ -1017,7 +1075,13 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
     fn fix_it_goes_to_the_owner_and_the_answer_comes_back_as_a_change() {
         let mut store = sample_store();
         // Nobody owns the pull request yet: the monitor is told to ask, not to act.
-        let refused = call(&mut store, &Config::default(), "monitor","send_task", &json!({ "pr": "acme/widgets#3", "kind": "fix", "text": "Fix the lint check." }));
+        let refused = call(
+            &mut store,
+            &Config::default(),
+            "monitor",
+            "send_task",
+            &json!({ "pr": "acme/widgets#3", "kind": "fix", "text": "Fix the lint check." }),
+        );
         assert!(refused.unwrap_err().to_string().contains("no session owns acme/widgets#3"));
         store.register_session("dev-id", "developer", "/work/widgets", "", "t").unwrap();
         run(&mut store, "assign_pr", json!({ "pr": "acme/widgets#3", "session": "widgets-dev" }));
@@ -1029,7 +1093,10 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
         store.take_messages("dev-id", "t").unwrap();
         store.reply_task(id, "dev-id", "Which lint rule?", "t").unwrap();
         let changes = run(&mut store, "get_changes", json!({}));
-        assert_eq!(changes["task_messages"][0], json!({ "task": id, "pr": "acme/widgets#3", "from": "widgets-dev-", "text": "Which lint rule?" }));
+        assert_eq!(
+            changes["task_messages"][0],
+            json!({ "task": id, "pr": "acme/widgets#3", "from": "widgets-dev-", "text": "Which lint rule?" })
+        );
         run(&mut store, "reply_task", json!({ "id": id, "text": "The unused import." }));
         assert_eq!(run(&mut store, "list_tasks", json!({ "id": id }))["thread"].as_array().unwrap().len(), 3);
         run(&mut store, "reply_task", json!({ "id": id, "close": "done" }));
@@ -1076,7 +1143,8 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
         let mut store = sample_store();
         store.add_note("group:chain", "lands this week", "dev", "2030-01-02T00:00:00Z").unwrap();
         assert_eq!(run(&mut store, "get_group", json!({ "name": "chain" }))["notes"][0]["text"], "lands this week");
-        assert!(call(&mut store, &Config::default(), "monitor", "set_mark", &json!({ "target": "group:none", "name": "n", "text": "x" })).is_err());
+        assert!(call(&mut store, &Config::default(), "monitor", "set_mark", &json!({ "target": "group:none", "name": "n", "text": "x" }))
+            .is_err());
         assert_eq!(run(&mut store, "get_focus", json!({}))["focus"], "nothing selected");
         store.set_meta("focus", "acme/widgets#3").unwrap();
         assert_eq!(run(&mut store, "get_focus", json!({}))["pr"]["state"], "failing or blocked");

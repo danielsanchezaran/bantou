@@ -61,9 +61,8 @@ impl Store {
 
     /// The points of a pull request, oldest first.
     pub fn points(&self, pr: &PrRef) -> Result<Vec<Point>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT id, head, text, place, by, status, checked_head FROM review_point WHERE pr_id = ?1 ORDER BY id")?;
+        let mut statement =
+            self.conn.prepare("SELECT id, head, text, place, by, status, checked_head FROM review_point WHERE pr_id = ?1 ORDER BY id")?;
         let rows = statement
             .query_map(params![self.require_pr_id(pr)?], |row| {
                 Ok(Point {
@@ -84,9 +83,8 @@ impl Store {
     pub fn open_point_counts(&self) -> Result<HashMap<i64, usize>> {
         let mut statement =
             self.conn.prepare("SELECT pr_id, COUNT(*) FROM review_point WHERE status IN ('open', 'addressed') GROUP BY pr_id")?;
-        let rows = statement
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as usize)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let rows =
+            statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as usize)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 }
@@ -104,7 +102,12 @@ fn rules_query(pr: &PrRef, base: &str, files: &[String]) -> String {
 /// The files of `files` that the response reports as existing, in order.
 fn rules_found(response: &Value, files: &[String]) -> Vec<String> {
     let repository = &response["data"]["repository"];
-    files.iter().enumerate().filter(|(index, _)| repository[format!("f{index}")]["byteSize"].is_number()).map(|(_, file)| file.clone()).collect()
+    files
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| repository[format!("f{index}")]["byteSize"].is_number())
+        .map(|(_, file)| file.clone())
+        .collect()
 }
 
 /// The rules a review of `pr` follows: the repository's own files at the base branch, or the default rules.
@@ -123,7 +126,8 @@ pub fn rules(store: &Store, gh: &str, review: &config::Review, pr: &PrRef) -> Re
     let text = if review.default_rules.is_empty() {
         DEFAULT_RULES.to_string()
     } else {
-        std::fs::read_to_string(&review.default_rules).with_context(|| format!("could not read the default rules `{}`", review.default_rules))?
+        std::fs::read_to_string(&review.default_rules)
+            .with_context(|| format!("could not read the default rules `{}`", review.default_rules))?
     };
     Ok(json!({ "source": "default", "note": "The repository has no rules file at its base branch.", "rules": text }))
 }
@@ -146,7 +150,7 @@ mod tests {
         assert_eq!(store.open_point_counts().unwrap()[&id], 2);
         store.set_point(first, "verified").unwrap();
         store.set_point(second, "wontfix").unwrap();
-        assert!(store.open_point_counts().unwrap().get(&id).is_none());
+        assert!(!store.open_point_counts().unwrap().contains_key(&id));
         let points = store.points(&pr).unwrap();
         assert_eq!((points[0].status.as_str(), points[0].head.as_str(), points[0].checked_head.as_str()), ("verified", "abc", "abc"));
         assert!(store.set_point(first, "done").is_err());

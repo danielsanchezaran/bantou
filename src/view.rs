@@ -5,10 +5,10 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
 
+use crate::marks::{Mark, DESK, SUMMARY};
 use crate::model::PrRef;
 use crate::sessions::TaskMark;
 use crate::status::{self, Light, Turn, Waiting};
-use crate::marks::{Mark, DESK, SUMMARY};
 use crate::store::{Activity, EdgeRow, PrRow, Store, FLAG_APPROVED_BY_COMMENT, FLAG_MERGING};
 
 /// Days a merged or closed pull request stays on the board.
@@ -99,7 +99,10 @@ pub enum Row {
     },
     Pr(PrItem),
     /// A mark of the agent on the whole desk (`target` is `desk`) or on a group (`group:<name>`).
-    Mark { target: String, mark: Mark },
+    Mark {
+        target: String,
+        mark: Mark,
+    },
     Event {
         pr: PrRef,
         kind: String,
@@ -192,9 +195,10 @@ impl Board {
             // A mark that says whose move it is stands until somebody else writes on the pull request.
             let turn_mark = marks.iter().rev().filter(|mark| !mark.turn.is_empty()).find_map(|mark| {
                 let set_at = DateTime::parse_from_rfc3339(&mark.at).ok()?.with_timezone(&Utc);
-                let answered = activity.get(&row.id).and_then(|activity| activity.others.as_deref()).is_some_and(|others| {
-                    DateTime::parse_from_rfc3339(others).is_ok_and(|others| others.with_timezone(&Utc) > set_at)
-                });
+                let answered = activity
+                    .get(&row.id)
+                    .and_then(|activity| activity.others.as_deref())
+                    .is_some_and(|others| DateTime::parse_from_rfc3339(others).is_ok_and(|others| others.with_timezone(&Utc) > set_at));
                 (!answered).then_some((set_at, mark))
             });
             if let (Some((set_at, mark)), Some(waiting)) = (&turn_mark, waiting.as_mut()) {
@@ -342,7 +346,8 @@ fn keep(row: &PrRow, now: DateTime<Utc>) -> bool {
     if row.state == "OPEN" || row.polled_at.is_empty() {
         return true;
     }
-    DateTime::parse_from_rfc3339(&row.updated_at).map_or(true, |updated| now - updated.with_timezone(&Utc) < Duration::days(KEEP_FINISHED_DAYS))
+    DateTime::parse_from_rfc3339(&row.updated_at)
+        .map_or(true, |updated| now - updated.with_timezone(&Utc) < Duration::days(KEEP_FINISHED_DAYS))
 }
 
 /// For each pull request, how many others must merge before it along `merge_before` and `base_of` edges.
@@ -445,7 +450,13 @@ pub mod tests {
         let stale = |store: &Store| Board::load(store, now()).unwrap().rows(store, Tab::Stale, &HashSet::new()).unwrap();
         // The sample reviews of 2030-01-02 are unanswered, but nobody said whose move it is.
         assert!(stale(&store).is_empty());
-        let mark = Mark { name: "waiting".into(), text: "our answer".into(), turn: "ours".into(), at: "2030-01-02T12:00:00Z".into(), ..Default::default() };
+        let mark = Mark {
+            name: "waiting".into(),
+            text: "our answer".into(),
+            turn: "ours".into(),
+            at: "2030-01-02T12:00:00Z".into(),
+            ..Default::default()
+        };
         store.set_mark("acme/widgets#1", &mark).unwrap();
         let rows = stale(&store);
         let Row::Pr(item) = &rows[0] else { panic!("expected a pull request") };
@@ -506,7 +517,10 @@ pub mod tests {
     #[test]
     fn a_cycle_of_edges_does_not_hang() {
         let store = sample_store();
-        let (a, c) = (store.pr_id(&PrRef::parse("acme/widgets#1").unwrap()).unwrap().unwrap(), store.pr_id(&PrRef::parse("acme/widgets#3").unwrap()).unwrap().unwrap());
+        let (a, c) = (
+            store.pr_id(&PrRef::parse("acme/widgets#1").unwrap()).unwrap().unwrap(),
+            store.pr_id(&PrRef::parse("acme/widgets#3").unwrap()).unwrap().unwrap(),
+        );
         store.add_edge(c, a, "merge_before", "").unwrap();
         assert!(Board::load(&store, now()).is_ok());
     }

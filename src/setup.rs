@@ -115,7 +115,8 @@ pub fn rewrite(path: &Path, change: impl FnOnce(Value) -> Result<Value>) -> Resu
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    std::fs::write(path, format!("{}\n", serde_json::to_string_pretty(&after)?)).with_context(|| format!("could not write {}", path.display()))
+    std::fs::write(path, format!("{}\n", serde_json::to_string_pretty(&after)?))
+        .with_context(|| format!("could not write {}", path.display()))
 }
 
 /// Asks one question and returns the answer, or `default` for an empty line.
@@ -140,7 +141,8 @@ fn days(answer: &str) -> Result<Vec<u32>> {
     let mut found = Vec::new();
     for part in answer.split(',') {
         let (first, last) = part.trim().split_once('-').unwrap_or((part.trim(), part.trim()));
-        let (first, last): (u32, u32) = (first.trim().parse().context("days are numbers, 1 = Monday")?, last.trim().parse().context("days are numbers, 1 = Monday")?);
+        let (first, last): (u32, u32) =
+            (first.trim().parse().context("days are numbers, 1 = Monday")?, last.trim().parse().context("days are numbers, 1 = Monday")?);
         anyhow::ensure!((1..=7).contains(&first) && (1..=7).contains(&last) && first <= last, "days go from 1 (Monday) to 7 (Sunday)");
         found.extend(first..=last);
     }
@@ -164,7 +166,8 @@ fn days_text(days: &[u32]) -> String {
 }
 
 fn ask_schedule(input: &mut impl BufRead, output: &mut impl Write, what: &str, current: &Schedule) -> Result<Schedule> {
-    let chosen_days = days(&ask(input, output, &format!("{what}: on which days? (1 = Monday, e.g. 1-5, or all)"), &days_text(&current.days))?)?;
+    let chosen_days =
+        days(&ask(input, output, &format!("{what}: on which days? (1 = Monday, e.g. 1-5, or all)"), &days_text(&current.days))?)?;
     let (start_hour, end_hour) =
         hours(&ask(input, output, &format!("{what}: between which hours?"), &format!("{}-{}", current.start_hour, current.end_hour))?)?;
     Ok(Schedule { days: chosen_days, start_hour, end_hour, interval_seconds: current.interval_seconds })
@@ -197,22 +200,45 @@ pub fn interview(input: &mut impl BufRead, output: &mut impl Write, current: Con
     writeln!(output, "bantou setup. Press Enter to keep the value in brackets.\n")?;
     config.schedule = ask_schedule(input, output, "Watching pull requests", &config.schedule)?;
     config.schedule.interval_seconds =
-        ask(input, output, "Seconds between two reads of GitHub", &config.schedule.interval_seconds.to_string())?.parse().context("a number of seconds")?;
+        ask(input, output, "Seconds between two reads of GitHub", &config.schedule.interval_seconds.to_string())?
+            .parse()
+            .context("a number of seconds")?;
     config.merge.method = ask(input, output, "How pull requests are merged (merge, squash or rebase)", &config.merge.method)?;
     anyhow::ensure!(matches!(config.merge.method.as_str(), "merge" | "squash" | "rebase"), "the merge method is merge, squash or rebase");
-    config.merge.lgtm_counts =
-        yes(&ask(input, output, "Does a comment like \"LGTM\" count as an approval when nothing was pushed after it? (y/n)", if config.merge.lgtm_counts { "y" } else { "n" })?);
+    config.merge.lgtm_counts = yes(&ask(
+        input,
+        output,
+        "Does a comment like \"LGTM\" count as an approval when nothing was pushed after it? (y/n)",
+        if config.merge.lgtm_counts { "y" } else { "n" },
+    )?);
     config.merge.wait_minutes =
-        ask(input, output, "Minutes a pull request must stay ready before a merge", &config.merge.wait_minutes.to_string())?.parse().context("a number of minutes")?;
+        ask(input, output, "Minutes a pull request must stay ready before a merge", &config.merge.wait_minutes.to_string())?
+            .parse()
+            .context("a number of minutes")?;
     config.merge.window = ask_schedule(input, output, "Merging", &config.merge.window)?;
-    config.reply.approve_github =
-        yes(&ask(input, output, "Do you approve each reply on GitHub before it is posted? (y/n)", if config.reply.approve_github { "y" } else { "n" })?);
-    config.reply.approve_slack =
-        yes(&ask(input, output, "Do you approve each Slack post before it is sent? (y/n)", if config.reply.approve_slack { "y" } else { "n" })?);
-    config.slack.minutes =
-        ask(input, output, "Minutes between Slack reads (0 = only when you ask)", &config.slack.minutes.to_string())?.parse().context("a number of minutes")?;
-    config.slack.ping_cooldown_hours =
-        ask(input, output, "Hours before the same person may be pinged again about a pull request", &config.slack.ping_cooldown_hours.to_string())?.parse().context("a number of hours")?;
+    config.reply.approve_github = yes(&ask(
+        input,
+        output,
+        "Do you approve each reply on GitHub before it is posted? (y/n)",
+        if config.reply.approve_github { "y" } else { "n" },
+    )?);
+    config.reply.approve_slack = yes(&ask(
+        input,
+        output,
+        "Do you approve each Slack post before it is sent? (y/n)",
+        if config.reply.approve_slack { "y" } else { "n" },
+    )?);
+    config.slack.minutes = ask(input, output, "Minutes between Slack reads (0 = only when you ask)", &config.slack.minutes.to_string())?
+        .parse()
+        .context("a number of minutes")?;
+    config.slack.ping_cooldown_hours = ask(
+        input,
+        output,
+        "Hours before the same person may be pinged again about a pull request",
+        &config.slack.ping_cooldown_hours.to_string(),
+    )?
+    .parse()
+    .context("a number of hours")?;
     Ok(config)
 }
 

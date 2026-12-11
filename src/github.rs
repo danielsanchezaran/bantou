@@ -62,10 +62,9 @@ pub fn run_graphql(gh: &str, query: &str) -> Result<Value> {
         .output()
         .with_context(|| format!("could not run `{gh}`"))?;
     // gh exits non-zero when some aliases fail but still prints the data of the others.
-    let response: Value = serde_json::from_slice(&output.stdout).with_context(|| {
-        format!("gh returned no JSON: {}", String::from_utf8_lossy(&output.stderr).trim())
-    })?;
-    if response.get("data").map_or(true, Value::is_null) {
+    let response: Value = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("gh returned no JSON: {}", String::from_utf8_lossy(&output.stderr).trim()))?;
+    if response.get("data").is_none_or(Value::is_null) {
         bail!("GitHub returned no data: {}", response.get("errors").unwrap_or(&Value::Null));
     }
     Ok(response)
@@ -73,10 +72,7 @@ pub fn run_graphql(gh: &str, query: &str) -> Result<Value> {
 
 /// The login `gh` is signed in with.
 pub fn current_login(gh: &str) -> Result<String> {
-    let output = Command::new(gh)
-        .args(["api", "user", "--jq", ".login"])
-        .output()
-        .with_context(|| format!("could not run `{gh}`"))?;
+    let output = Command::new(gh).args(["api", "user", "--jq", ".login"]).output().with_context(|| format!("could not run `{gh}`"))?;
     if !output.status.success() {
         bail!("gh api user failed: {}", String::from_utf8_lossy(&output.stderr).trim());
     }
@@ -103,10 +99,7 @@ pub fn search(gh: &str, search_query: &str) -> Result<Vec<PrRef>> {
     Ok(nodes
         .iter()
         .filter_map(|node| {
-            Some(PrRef {
-                repo: node["repository"]["nameWithOwner"].as_str()?.to_string(),
-                number: node["number"].as_i64()?,
-            })
+            Some(PrRef { repo: node["repository"]["nameWithOwner"].as_str()?.to_string(), number: node["number"].as_i64()? })
         })
         .collect())
 }
@@ -355,7 +348,8 @@ impl RawPr {
             None => (String::new(), Vec::new()),
         };
         let base_rollup = self.base_ref.and_then(|base| base.target).and_then(|commit| commit.status_check_rollup);
-        let base_checks = base_rollup.map(|rollup| rollup.contexts.nodes.into_iter().map(RawContext::into_check).collect()).unwrap_or_default();
+        let base_checks =
+            base_rollup.map(|rollup| rollup.contexts.nodes.into_iter().map(RawContext::into_check).collect()).unwrap_or_default();
         let ci_state = excuse_failures(ci_state, &mut checks, base_checks, required);
         let unresolved_threads = self.review_threads.nodes.iter().filter(|thread| !thread.is_resolved).count() as i64;
         PrSnapshot {
@@ -403,7 +397,13 @@ impl RawPr {
                 .map(RawComment::into_comment)
                 .collect(),
             unresolved_threads,
-            requested_reviewers: self.review_requests.nodes.into_iter().filter_map(|request| request.requested_reviewer).map(|who| login(Some(who))).collect(),
+            requested_reviewers: self
+                .review_requests
+                .nodes
+                .into_iter()
+                .filter_map(|request| request.requested_reviewer)
+                .map(|who| login(Some(who)))
+                .collect(),
         }
     }
 }

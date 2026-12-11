@@ -201,10 +201,9 @@ mod tests {
 
     #[test]
     fn config_file_overrides_defaults_and_rejects_unknown_keys() {
-        let config: Config = toml::from_str(
-            "gh = \"/opt/gh\"\n[schedule]\nstart_hour = 9\n[[discover]]\nquery = \"is:pr org:acme\"\ngroup = \"Acme\"\n",
-        )
-        .unwrap();
+        let config: Config =
+            toml::from_str("gh = \"/opt/gh\"\n[schedule]\nstart_hour = 9\n[[discover]]\nquery = \"is:pr org:acme\"\ngroup = \"Acme\"\n")
+                .unwrap();
         assert_eq!(config.gh, "/opt/gh");
         assert_eq!((config.schedule.start_hour, config.schedule.end_hour), (9, 24));
         assert_eq!(config.discover, [Discover { query: "is:pr org:acme".into(), group: "Acme".into(), kind: "mine".into() }]);

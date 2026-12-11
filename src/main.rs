@@ -402,7 +402,9 @@ fn main() -> Result<()> {
                 println!("{output}");
             }
         }
-        Command::Hooks => println!("{}", serde_json::to_string_pretty(&setup::hook_settings(&std::env::current_exe()?.to_string_lossy(), false))?),
+        Command::Hooks => {
+            println!("{}", serde_json::to_string_pretty(&setup::hook_settings(&std::env::current_exe()?.to_string_lossy(), false))?)
+        }
         Command::Tool { name: None, .. } => {
             for tool in tools::tools() {
                 println!("{}\n    {}\n    {}", tool.name, tool.description, tool.schema["properties"]);
@@ -489,7 +491,8 @@ fn tmux_session_exists() -> bool {
 fn up(detached: bool, monitor_args: &[String]) -> Result<()> {
     let exe = quoted(&std::env::current_exe()?.to_string_lossy());
     if !tmux_session_exists() {
-        let monitor = std::iter::once(format!("{exe} monitor")).chain(monitor_args.iter().map(|arg| quoted(arg))).collect::<Vec<_>>().join(" ");
+        let monitor =
+            std::iter::once(format!("{exe} monitor")).chain(monitor_args.iter().map(|arg| quoted(arg))).collect::<Vec<_>>().join(" ");
         tmux(&["new-session", "-d", "-s", TMUX_SESSION, "-n", "desk", &exe])?;
         tmux(&["split-window", "-h", "-l", "45%", "-t", &format!("{TMUX_SESSION}:desk"), &monitor])?;
         tmux(&["new-window", "-d", "-t", TMUX_SESSION, "-n", "poller", &format!("{exe} poll")])?;
@@ -512,7 +515,13 @@ fn up(detached: bool, monitor_args: &[String]) -> Result<()> {
 fn monitor_command(args: &[String]) -> Result<Vec<String>> {
     let exe = std::env::current_exe()?.to_string_lossy().to_string();
     let servers = serde_json::json!({ "mcpServers": { "bantou": { "command": exe, "args": ["mcp"] } } });
-    let mut argv = vec!["claude".to_string(), "--mcp-config".to_string(), servers.to_string(), "--settings".to_string(), setup::monitor_hook_settings(&exe, std::env::var_os("BANTOU_DRY_RUN").is_some()).to_string()];
+    let mut argv = vec![
+        "claude".to_string(),
+        "--mcp-config".to_string(),
+        servers.to_string(),
+        "--settings".to_string(),
+        setup::monitor_hook_settings(&exe, std::env::var_os("BANTOU_DRY_RUN").is_some()).to_string(),
+    ];
     argv.extend(args.iter().cloned());
     Ok(argv)
 }
@@ -541,7 +550,8 @@ fn print_status(store: &Store) -> Result<()> {
                 view::Row::Group { name, kind, .. } => println!("\x1b[1m{name}\x1b[0m \x1b[2m({kind})\x1b[0m"),
                 view::Row::Pr(item) => {
                     let news = if item.news > 0 { format!(" \x1b[34m•{}\x1b[0m", item.news) } else { String::new() };
-                    let why = if item.blockers.is_empty() { String::new() } else { format!("  \x1b[2m{}\x1b[0m", item.blockers.join(", ")) };
+                    let why =
+                        if item.blockers.is_empty() { String::new() } else { format!("  \x1b[2m{}\x1b[0m", item.blockers.join(", ")) };
                     println!("  {} {} {}{news}{why}", paint(item.light), item.pr, item.title);
                 }
                 view::Row::Mark { mark, .. } => println!("  \x1b[2m[{}] {}\x1b[0m", mark.name, mark.text),

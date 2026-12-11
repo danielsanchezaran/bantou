@@ -27,7 +27,9 @@ pub struct Chat {
 impl Chat {
     /// Starts `argv` with the extra environment `env` in a pseudo-terminal of `rows` by `cols`.
     pub fn spawn(argv: &[String], env: &[(&str, &str)], rows: u16, cols: u16) -> Result<Self> {
-        let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).context("could not open a pseudo-terminal")?;
+        let pair = native_pty_system()
+            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+            .context("could not open a pseudo-terminal")?;
         let mut command = CommandBuilder::new(&argv[0]);
         command.args(&argv[1..]);
         command.cwd(std::env::current_dir()?);

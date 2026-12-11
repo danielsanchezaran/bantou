@@ -119,13 +119,18 @@ mod tests {
     #[test]
     fn a_session_can_initialize_list_and_call() {
         let mut store = sample_store();
-        let hello = ask(&mut store, json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2024-11-05" } }));
+        let hello =
+            ask(&mut store, json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2024-11-05" } }));
         assert_eq!(hello["result"]["protocolVersion"], "2024-11-05");
         assert!(hello["result"]["instructions"].as_str().unwrap().contains("never write code"));
-        assert!(handle(&mut store, &Config::default(), "monitor", &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_none());
+        assert!(handle(&mut store, &Config::default(), "monitor", &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+            .is_none());
         let listed = ask(&mut store, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
         assert!(listed["result"]["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "get_overview"));
-        let called = ask(&mut store, json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "get_overview", "arguments": {} } }));
+        let called = ask(
+            &mut store,
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "get_overview", "arguments": {} } }),
+        );
         assert_eq!(called["result"]["isError"], false);
         assert!(called["result"]["content"][0]["text"].as_str().unwrap().contains("chain"));
     }
@@ -133,7 +138,10 @@ mod tests {
     #[test]
     fn a_failing_tool_is_a_readable_result_and_an_unknown_method_an_error() {
         let mut store = sample_store();
-        let called = ask(&mut store, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "get_pr", "arguments": { "pr": "nope" } } }));
+        let called = ask(
+            &mut store,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "get_pr", "arguments": { "pr": "nope" } } }),
+        );
         assert_eq!(called["result"]["isError"], true);
         assert!(called["result"]["content"][0]["text"].as_str().unwrap().contains("owner/name#number"));
         let unknown = ask(&mut store, json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" }));

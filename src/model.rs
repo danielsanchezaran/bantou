@@ -12,9 +12,7 @@ pub struct PrRef {
 impl PrRef {
     /// Parses `owner/name#12`.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        let (repo, number) = text
-            .rsplit_once('#')
-            .ok_or_else(|| anyhow::anyhow!("expected owner/name#number, got `{text}`"))?;
+        let (repo, number) = text.rsplit_once('#').ok_or_else(|| anyhow::anyhow!("expected owner/name#number, got `{text}`"))?;
         if repo.split('/').filter(|part| !part.is_empty()).count() != 2 {
             anyhow::bail!("expected owner/name#number, got `{text}`");
         }
@@ -47,10 +45,7 @@ pub struct Check {
 
 impl Check {
     pub fn failed(&self) -> bool {
-        matches!(
-            self.conclusion.as_str(),
-            "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
-        )
+        matches!(self.conclusion.as_str(), "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE")
     }
 }
 

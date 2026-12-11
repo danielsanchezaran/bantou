@@ -17,9 +17,9 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tab
 use ratatui::Frame;
 
 use crate::marks::{Mark, SUMMARY};
-use crate::status::{Light, Turn, Waiting};
 use crate::poller::now;
 use crate::sessions::TaskMark;
+use crate::status::{Light, Turn, Waiting};
 use crate::store::{ItemRow, Store, MERGE_MODES};
 use crate::view::{local_time, short, Board, PrItem, Row, Tab};
 
@@ -118,7 +118,10 @@ fn pr_line(item: &PrItem) -> Line<'static> {
     // The agent's own marks, as coloured tags; one made for an older commit is dimmed.
     for mark in item.marks.iter().filter(|mark| mark.name != SUMMARY) {
         let style = Style::new().fg(mark_colour(mark));
-        spans.push(Span::styled(format!(" [{}]", mark.name), if mark.outdated(&item.head_sha) { style.add_modifier(Modifier::DIM) } else { style }));
+        spans.push(Span::styled(
+            format!(" [{}]", mark.name),
+            if mark.outdated(&item.head_sha) { style.add_modifier(Modifier::DIM) } else { style },
+        ));
     }
     let title = format!("  {}", item.title);
     spans.push(if item.is_theirs() { Span::styled(title, Style::new().fg(Color::DarkGray)) } else { Span::raw(title) });
@@ -507,7 +510,8 @@ fn update_lines(marks: &[Mark], head: &str) -> Vec<Line<'static>> {
 }
 
 /// The words shown while the agent works on the user's line, in the manner of Claude Code's own.
-const THINKING: &[&str] = &["Pondering", "Mulling", "Brewing", "Percolating", "Cogitating", "Noodling", "Ruminating", "Simmering", "Untangling", "Conjuring"];
+const THINKING: &[&str] =
+    &["Pondering", "Mulling", "Brewing", "Percolating", "Cogitating", "Noodling", "Ruminating", "Simmering", "Untangling", "Conjuring"];
 
 /// The conversation about `target`: the user's lines and the agent's answers, oldest first.
 fn conversation(store: &Store, target: &str) -> Result<Vec<Line<'static>>> {
@@ -546,7 +550,11 @@ fn group_summary(store: &Store, name: &str, below: &[Row]) -> Result<Vec<Line<'s
     lines.push(Line::from(""));
     for row in below.iter().take_while(|row| !matches!(row, Row::Group { .. })) {
         if let Row::Pr(item) = row {
-            lines.push(Line::from(vec![light_span(item.light), Span::raw(format!(" {} ", short(&item.pr))), Span::styled(item.blockers.join(", "), dim)]));
+            lines.push(Line::from(vec![
+                light_span(item.light),
+                Span::raw(format!(" {} ", short(&item.pr))),
+                Span::styled(item.blockers.join(", "), dim),
+            ]));
         }
     }
     Ok(lines)
@@ -595,7 +603,10 @@ fn item_line(item: &ItemRow) -> Line<'static> {
     }
     Line::from(vec![
         Span::styled("◆ ", Style::new().fg(ORANGE).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{:<8}", item.kind.split('_').next().unwrap_or_default().to_uppercase()), Style::new().fg(item_color(&item.kind))),
+        Span::styled(
+            format!("{:<8}", item.kind.split('_').next().unwrap_or_default().to_uppercase()),
+            Style::new().fg(item_color(&item.kind)),
+        ),
         Span::raw(item.title.clone()),
     ])
 }
@@ -684,7 +695,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if let (Some(chat), Some(area)) = (&app.chat, chat_area) {
         let focused = app.pane == Pane::Chat;
         let title = if app.chat_ended { " claude (ended) " } else { " claude " };
-        let block = Block::new().borders(Borders::ALL).border_style(if focused { Style::new().fg(Color::Cyan) } else { Style::new() }).title(title);
+        let block =
+            Block::new().borders(Borders::ALL).border_style(if focused { Style::new().fg(Color::Cyan) } else { Style::new() }).title(title);
         let mut cursor = Cursor::default();
         if !focused {
             cursor.hide();
@@ -727,14 +739,20 @@ pub fn draw(frame: &mut Frame, app: &App) {
         let height: usize = app.conversation.iter().map(|line| line.width().div_ceil(inner_width).max(1)).sum();
         let bottom = height.saturating_sub(talk_area.height.saturating_sub(2) as usize);
         let scroll = bottom.saturating_sub(app.conversation_scroll) as u16;
-        frame.render_widget(Paragraph::new(app.conversation.clone()).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(block), talk_area);
+        frame
+            .render_widget(Paragraph::new(app.conversation.clone()).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(block), talk_area);
     }
 
     let footer_line = match (&app.input, app.pane) {
         // The text itself is in the box above, which grows with it.
         (Some(_), _) => Line::from(Span::styled(" typing: ⏎ send  esc cancel", Style::new().fg(Color::DarkGray))),
-        (None, Pane::Inbox) => Line::from(Span::styled(" ↑↓ move  1-9 choose  t type  x drop  i back to board", Style::new().fg(Color::DarkGray))),
-        (None, Pane::Chat) => Line::from(Span::styled(" F2 back to the board  shift+PgUp/PgDn scroll  every other key goes to claude", Style::new().fg(Color::DarkGray))),
+        (None, Pane::Inbox) => {
+            Line::from(Span::styled(" ↑↓ move  1-9 choose  t type  x drop  i back to board", Style::new().fg(Color::DarkGray)))
+        }
+        (None, Pane::Chat) => Line::from(Span::styled(
+            " F2 back to the board  shift+PgUp/PgDn scroll  every other key goes to claude",
+            Style::new().fg(Color::DarkGray),
+        )),
         (None, Pane::Board) if !app.error.is_empty() => {
             Line::from(Span::styled(format!(" error: {}", app.error), Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)))
         }
@@ -777,9 +795,8 @@ fn draw_board(frame: &mut Frame, app: &App, area: Rect) {
         .select(Tab::ALL.iter().position(|tab| *tab == app.tab))
         .highlight_style(Style::new().fg(Color::Black).bg(Color::Cyan));
     frame.render_widget(tabs, tabs_area);
-    let list = List::new(app.rows.iter().map(|row| ListItem::new(row_line(row))))
-        .highlight_style(highlight())
-        .highlight_symbol(highlight_bar());
+    let list =
+        List::new(app.rows.iter().map(|row| ListItem::new(row_line(row)))).highlight_style(highlight()).highlight_symbol(highlight_bar());
     let mut state = ListState::default().with_selected(if app.rows.is_empty() { None } else { Some(app.selected) });
     frame.render_stateful_widget(list, list_area, &mut state);
 }
@@ -1051,7 +1068,9 @@ mod tests {
             let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
             terminal.draw(|frame| draw(frame, app)).unwrap();
             let buffer = terminal.backend().buffer().clone();
-            (0..buffer.area.height).map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>()
+            (0..buffer.area.height)
+                .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>())
+                .collect::<Vec<_>>()
         };
         let boxed = |lines: &[String]| lines.iter().filter(|line| line.contains("│") && line.contains("▏")).count();
         for character in "short".chars() {
@@ -1145,13 +1164,20 @@ mod tests {
         // The summary is the details and no tag on the row; the typed line waits for the agent.
         assert!(text.contains("Waits for the reviewer's second look.") && !text.contains("[summary]"), "{text}");
         assert!(text.contains("you: ping") && text.contains("(not read yet)"), "{text}");
-        let changes = crate::tools::call(&mut store, &crate::config::Config::default(), "monitor", "get_changes", &serde_json::json!({})).unwrap();
+        let changes =
+            crate::tools::call(&mut store, &crate::config::Config::default(), "monitor", "get_changes", &serde_json::json!({})).unwrap();
         assert_eq!(changes["user_on_the_desk"][0], serde_json::json!({ "about": "acme/widgets#1", "text": "ping" }));
         // Read and not answered yet: the agent shows it is at work.
         app.refresh(&store).unwrap();
         assert!(screen(&app).contains("✻ "));
-        crate::tools::call(&mut store, &crate::config::Config::default(), "monitor", "say", &serde_json::json!({ "about": "acme/widgets#1", "text": "Pinged the reviewer." }))
-            .unwrap();
+        crate::tools::call(
+            &mut store,
+            &crate::config::Config::default(),
+            "monitor",
+            "say",
+            &serde_json::json!({ "about": "acme/widgets#1", "text": "Pinged the reviewer." }),
+        )
+        .unwrap();
         app.refresh(&store).unwrap();
         let text = screen(&app);
         assert!(text.contains("agent: Pinged the reviewer.") && !text.contains("(not read yet)"), "{text}");
@@ -1173,7 +1199,8 @@ mod tests {
         for key in [KeyCode::Char('t'), KeyCode::Char('o'), KeyCode::Char('k'), KeyCode::Enter] {
             app.on_key(&store, key).unwrap();
         }
-        let changes = crate::tools::call(&mut store, &crate::config::Config::default(), "monitor", "get_changes", &serde_json::json!({})).unwrap();
+        let changes =
+            crate::tools::call(&mut store, &crate::config::Config::default(), "monitor", "get_changes", &serde_json::json!({})).unwrap();
         assert_eq!(changes["user_on_the_desk"][0], serde_json::json!({ "about": "desk:today", "text": "ok" }));
     }
 
@@ -1181,7 +1208,8 @@ mod tests {
     fn a_merge_go_reaches_the_monitor_and_the_merge_shows_in_purple() {
         let mut store = sample_store();
         let noon = chrono::DateTime::parse_from_rfc3339("2030-01-02T04:00:00Z").unwrap();
-        crate::merge::after_poll(&store, &crate::config::Merge::default(), noon.with_timezone(&Utc), noon.with_timezone(&chrono::Local)).unwrap();
+        crate::merge::after_poll(&store, &crate::config::Merge::default(), noon.with_timezone(&Utc), noon.with_timezone(&chrono::Local))
+            .unwrap();
         let mut app = App::new();
         app.refresh(&store).unwrap();
         assert!(screen(&app).contains("MERGE   Merge widgets#1?"), "{}", screen(&app));
@@ -1192,7 +1220,14 @@ mod tests {
         assert_eq!((answers[0].answer.as_str(), answers[0].action.contains("\"head\":\"abc\"")), ("go", true));
         let config = crate::config::Config::default();
         crate::tools::call(&mut store, &config, "monitor", "mark_merging", &serde_json::json!({ "pr": "acme/widgets#1" })).unwrap();
-        crate::tools::call(&mut store, &config, "monitor", "review_points", &serde_json::json!({ "pr": "acme/widgets#3", "add": [{ "text": "No test." }] })).unwrap();
+        crate::tools::call(
+            &mut store,
+            &config,
+            "monitor",
+            "review_points",
+            &serde_json::json!({ "pr": "acme/widgets#3", "add": [{ "text": "No test." }] }),
+        )
+        .unwrap();
         app.refresh(&store).unwrap();
         let text = screen(&app);
         assert!(text.contains("◐ ? widgets#1"), "{text}");
@@ -1205,7 +1240,15 @@ mod tests {
         let id = add_item(&store, "decide", "Which first?", &["group:chain"]);
         let mut app = App::new();
         app.refresh(&store).unwrap();
-        for key in [KeyCode::Char('i'), KeyCode::Char('t'), KeyCode::Char('q'), KeyCode::Char('1'), KeyCode::Char('x'), KeyCode::Backspace, KeyCode::Enter] {
+        for key in [
+            KeyCode::Char('i'),
+            KeyCode::Char('t'),
+            KeyCode::Char('q'),
+            KeyCode::Char('1'),
+            KeyCode::Char('x'),
+            KeyCode::Backspace,
+            KeyCode::Enter,
+        ] {
             assert!(app.on_key(&store, key).unwrap());
         }
         // While typing, `q`, digits and `x` are text, not commands.

@@ -104,11 +104,8 @@ pub fn task_list(store: &mut Store, caller: &Caller, all: bool) -> Result<String
     }
     tasks.sort_by_key(|task| task.id);
     for task in tasks {
-        let messages = if all {
-            store.messages(task.id)?
-        } else {
-            unread.iter().filter(|message| message.task_id == task.id).cloned().collect()
-        };
+        let messages =
+            if all { store.messages(task.id)? } else { unread.iter().filter(|message| message.task_id == task.id).cloned().collect() };
         if messages.is_empty() {
             continue;
         }

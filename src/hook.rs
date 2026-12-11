@@ -60,7 +60,9 @@ fn monitor_rules() -> String {
     let rules = MONITOR_ROLE.trim_end().replace("`bantou wait --as monitor`", &format!("`{exe} wait --as monitor`"));
     let own = crate::config::config_dir().ok().and_then(|folder| std::fs::read_to_string(folder.join("monitor.md")).ok());
     match own {
-        Some(own) if !own.trim().is_empty() => format!("{rules}\n\n**Your user's own rules** (they win over the ones above)\n\n{}", own.trim()),
+        Some(own) if !own.trim().is_empty() => {
+            format!("{rules}\n\n**Your user's own rules** (they win over the ones above)\n\n{}", own.trim())
+        }
         _ => rules,
     }
 }
@@ -69,7 +71,8 @@ fn monitor_rules() -> String {
 const EDIT_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
 
 /// `gh` subcommands that change something on GitHub.
-const GH_WRITES: &[&str] = &["merge", "comment", "review", "close", "reopen", "edit", "ready", "create", "delete", "update-branch", "rerun", "cancel"];
+const GH_WRITES: &[&str] =
+    &["merge", "comment", "review", "close", "reopen", "edit", "ready", "create", "delete", "update-branch", "rerun", "cancel"];
 
 /// What a tool call would change outside the desk, in one line; nothing for a call that only reads.
 pub fn outward(tool: &str, input: &Value) -> Option<String> {
@@ -107,7 +110,9 @@ fn register(store: &Store, input: &Value, env: &Env, now: &str) -> Result<Sessio
 /// One line that tells a session what waits for it, or nothing.
 fn waiting_line(store: &Store, session: &SessionRow) -> Result<Option<String>> {
     if session.role == MONITOR {
-        return Ok(store.monitor_has_news()?.then(|| "bantou: changes wait for you: call get_changes (or read what your returned `bantou wait` printed).".to_string()));
+        return Ok(store
+            .monitor_has_news()?
+            .then(|| "bantou: changes wait for you: call get_changes (or read what your returned `bantou wait` printed).".to_string()));
     }
     let unread = store.unread_count(session.address())?;
     Ok((unread > 0).then(|| format!("bantou: {unread} task message(s) wait for you: run `bantou task list`.")))
@@ -120,9 +125,8 @@ const WAIT_STALE_SECONDS: i64 = 30;
 /// idle session hears of a task only through it.
 fn wait_reminder(store: &Store, session: &SessionRow, now: &str) -> Result<Option<String>> {
     let monitor = session.role == MONITOR;
-    let has_work = monitor
-        || !store.owned_by(&session.id)?.is_empty()
-        || store.tasks_of(session.address())?.iter().any(|task| task.status == "open");
+    let has_work =
+        monitor || !store.owned_by(&session.id)?.is_empty() || store.tasks_of(session.address())?.iter().any(|task| task.status == "open");
     let seen = store.meta(&format!("{}{}", crate::cli::WAIT_SEEN, session.address()))?;
     let running = match (seen.as_deref().map(chrono::DateTime::parse_from_rfc3339), chrono::DateTime::parse_from_rfc3339(now)) {
         (Some(Ok(seen)), Ok(now)) => (now - seen).num_seconds() < WAIT_STALE_SECONDS,
@@ -187,17 +191,23 @@ fn outdated_marks(store: &Store) -> Result<Option<String>> {
     for (target, marks) in store.marks()? {
         let Ok(pr) = crate::model::PrRef::parse(&target) else { continue };
         let Some(row) = store.get_pr(&pr)? else { continue };
-        outdated.extend(marks.iter().filter(|mark| row.state == "OPEN" && mark.outdated(&row.head_sha)).map(|mark| format!("{target} [{}]", mark.name)));
+        outdated.extend(
+            marks.iter().filter(|mark| row.state == "OPEN" && mark.outdated(&row.head_sha)).map(|mark| format!("{target} [{}]", mark.name)),
+        );
     }
     outdated.sort();
-    Ok((!outdated.is_empty()).then(|| format!("bantou: these marks were made for an older commit; check them and renew or remove them: {}.", outdated.join(", "))))
+    Ok((!outdated.is_empty()).then(|| {
+        format!("bantou: these marks were made for an older commit; check them and renew or remove them: {}.", outdated.join(", "))
+    }))
 }
 
 /// One line naming the summaries that an update after them has made old: a group's summary older than
 /// a member's, and the desk's `today` older than any summary.
 fn stale_summaries(store: &Store) -> Result<Option<String>> {
     let marks = store.marks()?;
-    let summary_at = |target: &str| marks.get(target).and_then(|list| list.iter().find(|mark| mark.name == crate::marks::SUMMARY)).map(|mark| mark.at.clone());
+    let summary_at = |target: &str| {
+        marks.get(target).and_then(|list| list.iter().find(|mark| mark.name == crate::marks::SUMMARY)).map(|mark| mark.at.clone())
+    };
     let mut stale = Vec::new();
     let mut causes: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for (target, at, what) in store.summary_causes()? {
@@ -478,7 +488,15 @@ mod tests {
         assert!(!stale_summaries(&store).unwrap().unwrap().contains("widgets#2"));
         // A closed inbox item names itself once it is closed after the summary.
         let id = store
-            .add_item(&crate::store::NewItem { kind: "decide".into(), title: "pin?".into(), refs: vec!["acme/widgets#1".into()], ..Default::default() }, "2030-05-01T00:00:00Z")
+            .add_item(
+                &crate::store::NewItem {
+                    kind: "decide".into(),
+                    title: "pin?".into(),
+                    refs: vec!["acme/widgets#1".into()],
+                    ..Default::default()
+                },
+                "2030-05-01T00:00:00Z",
+            )
             .unwrap();
         store.close_item(id, "done", "2030-07-01T00:00:00Z").unwrap();
         let line = stale_summaries(&store).unwrap().unwrap();
@@ -508,11 +526,18 @@ mod tests {
         let store = sample_store();
         let env = Env { dry_run: true, ..monitor() };
         let bash = |command: &str| json!({ "tool_name": "Bash", "tool_input": { "command": command } });
-        for read in ["gh pr view 3 --repo acme/widgets", "gh api repos/acme/widgets/pulls/3", "gh api graphql -f query='query { viewer { login } }'", "git log -1"] {
+        for read in [
+            "gh pr view 3 --repo acme/widgets",
+            "gh api repos/acme/widgets/pulls/3",
+            "gh api graphql -f query='query { viewer { login } }'",
+            "git log -1",
+        ] {
             assert_eq!(handle(&store, "pre-tool-use", &bash(read), &env, "t").unwrap(), None, "{read}");
         }
         let merge = "gh pr merge 3 --repo acme/widgets --squash";
-        for write in [merge, "gh pr comment 3 -b hi", "gh api repos/a/b/issues/3/comments -f body=hi", "git -C x push", "cd x && git push origin y"] {
+        for write in
+            [merge, "gh pr comment 3 -b hi", "gh api repos/a/b/issues/3/comments -f body=hi", "git -C x push", "cd x && git push origin y"]
+        {
             assert!(handle(&store, "pre-tool-use", &bash(write), &env, "t").unwrap().unwrap().contains("Dry run"), "{write}");
         }
         let slack = json!({ "tool_name": "mcp__claude_ai_Slack__slack_send_message", "tool_input": { "text": "ping" } });

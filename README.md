@@ -155,6 +155,12 @@ bantou pr own owner/name#12           # take over a pull request opened elsewher
 bantou pr follow owner/name#9         # be told when it merges or changes
 ```
 
+## Development
+
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass; CI runs
+them on every push and pull request. To run the first two before each commit:
+`git config core.hooksPath .githooks`.
+
 ## Warning
 
 bantou and its monitor act with your own accounts and rights: they can merge pull requests and post
