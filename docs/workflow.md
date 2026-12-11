@@ -29,8 +29,8 @@ sample pull requests, which vanish at the end; nothing real is changed.
 1. Needs: Rust, the GitHub CLI `gh` (logged in), Claude Code (logged in).
 2. `cargo install --path .`, then `bantou install` (adds the hooks to Claude Code; `bantou uninstall`
    removes them).
-3. `bantou up` (or `bantou desk --chat` for one window). With no config yet, it asks the setup
-   questions first: watch days and hours, merge rules, which posts need your approval, Slack.
+3. `bantou up` (or `bantou desk --chat` for one window). With no config yet, the first `bantou up` asks the setup
+   questions: watch days and hours, merge rules, which posts need your approval, Slack.
    `bantou init` asks them again later.
 4. Add pull requests by asking the monitor ("watch owner/repo#12 and #13, merge 12 first"), or by
    hand: `bantou pr add owner/repo#12 --group "my topic"`. Pull requests you open, and reviews asked
@@ -141,8 +141,8 @@ hooks joins by hand: `bantou join <name>`, `BANTOU_SESSION=<name>` in its enviro
   for 15 minutes is named to the monitor.
 - **The monitor role**: the monitor is the Claude Code that `bantou desk --chat` or `bantou up`
   starts. In another shell, pass `--as monitor`, for example `bantou wait --as monitor`.
-- **No config**: with no `config.toml`, `bantou up` and `bantou desk` ask the questions on a
-  terminal, and otherwise run on defaults (every day, all hours) and say so. Run `bantou init`, then
-  restart the poller.
+- **No config**: only the first `bantou up` (when it creates the tmux session) asks the questions.
+  Anything else, such as `bantou desk` or a desk restarted in the running session, runs on defaults
+  (every day, all hours) and says so. Run `bantou init`, then restart the poller.
 - **The board is behind**: the footer shows when GitHub was last read; `bantou poll --once` reads
   now.

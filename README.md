@@ -93,7 +93,7 @@ changes nothing outside the desk: a merge, a comment, a push or a Slack post is 
 recorded, and `bantou tried` lists what it would have done. Point `BANTOU_DB` and
 `BANTOU_CONFIG_DIR` at a scratch folder to keep the trial out of your real store.
 
-`bantou up` and `bantou desk` run the same questions first when `config.toml` is missing and they run in a terminal; without a terminal they print one line saying the defaults are used and that `bantou init` asks the questions.
+`bantou up` asks the same questions first when `config.toml` is missing, it creates the tmux session for the first time, and it runs in a terminal. Anything else (`bantou`, `bantou desk`, a desk restarted in the running session) never asks: it prints one line saying the defaults are used, and `bantou init` asks the questions.
 
 `bantou init` writes `~/.config/bantou/config.toml`; the store is
 `~/.local/share/bantou/bantou.db`. Pull requests you opened and reviews requested from you are

@@ -274,10 +274,12 @@ fn main() -> Result<()> {
         // The monitor's hooks run as its children and read this.
         std::env::set_var("BANTOU_DRY_RUN", "1");
     }
-    // A desk started before `bantou init` asks the setup questions first (on a terminal).
+    // Only `bantou up`, creating the desk for the first time, asks the setup questions (on a terminal).
+    // A desk restarted in a running session, or started by itself, never does: it says it uses the defaults.
     if matches!(cli.command, None | Some(Command::Up { .. }) | Some(Command::Desk { .. })) {
         let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
-        setup::first_run(&mut std::io::stdin().lock(), &mut std::io::stdout(), terminal, &config::config_dir()?)?;
+        let may_ask = matches!(cli.command, Some(Command::Up { .. })) && !tmux_session_exists();
+        setup::first_run(&mut std::io::stdin().lock(), &mut std::io::stdout(), terminal, may_ask, &config::config_dir()?)?;
     }
     let config = Config::load()?;
     let mut store = Store::open(&config::store_path()?)?;
@@ -479,10 +481,14 @@ fn quoted(argument: &str) -> String {
 }
 
 /// Builds the tmux session: the desk on the left, the monitor's Claude Code on the right, the poller in a second window.
+/// Whether the desk's tmux session is already running.
+fn tmux_session_exists() -> bool {
+    std::process::Command::new("tmux").args(["has-session", "-t", TMUX_SESSION]).output().is_ok_and(|output| output.status.success())
+}
+
 fn up(detached: bool, monitor_args: &[String]) -> Result<()> {
     let exe = quoted(&std::env::current_exe()?.to_string_lossy());
-    let exists = std::process::Command::new("tmux").args(["has-session", "-t", TMUX_SESSION]).output()?.status.success();
-    if !exists {
+    if !tmux_session_exists() {
         let monitor = std::iter::once(format!("{exe} monitor")).chain(monitor_args.iter().map(|arg| quoted(arg))).collect::<Vec<_>>().join(" ");
         tmux(&["new-session", "-d", "-s", TMUX_SESSION, "-n", "desk", &exe])?;
         tmux(&["split-window", "-h", "-l", "45%", "-t", &format!("{TMUX_SESSION}:desk"), &monitor])?;
