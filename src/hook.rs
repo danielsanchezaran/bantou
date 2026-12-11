@@ -53,12 +53,13 @@ pub const MONITOR_ROLE: &str = include_str!("../rules/monitor.md");
 /// The rules the monitor is given: how to use the desk, then the user's own rules from
 /// `monitor.md` in the config folder (when to merge, whom to ask, what to check), which win.
 fn monitor_rules() -> String {
+    // The shell of the monitor's tools may not have bantou on its PATH: name the program itself.
+    let exe = std::env::current_exe().map(|path| path.to_string_lossy().to_string()).unwrap_or_else(|_| "bantou".to_string());
+    let rules = MONITOR_ROLE.trim_end().replace("`bantou wait --as monitor`", &format!("`{exe} wait --as monitor`"));
     let own = crate::config::config_dir().ok().and_then(|folder| std::fs::read_to_string(folder.join("monitor.md")).ok());
     match own {
-        Some(own) if !own.trim().is_empty() => {
-            format!("{}\n\n**Your user's own rules** (they win over the ones above)\n\n{}", MONITOR_ROLE.trim_end(), own.trim())
-        }
-        _ => MONITOR_ROLE.to_string(),
+        Some(own) if !own.trim().is_empty() => format!("{rules}\n\n**Your user's own rules** (they win over the ones above)\n\n{}", own.trim()),
+        _ => rules,
     }
 }
 
