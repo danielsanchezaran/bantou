@@ -92,6 +92,7 @@ watched pull request are tied to it, and what people decide there is kept with t
   tasks while idle. It reads them with `bantou task list`.
 - It answers with `bantou task reply <id> "text"`, or `--file <path>` for long text, or text on
   stdin. `--done` closes the task. Never `$(...)` in single quotes: the desk refuses it.
+- A task that waits on purpose is parked: `bantou task reply <id> "waiting" --wait-for owner/repo#504` (until that pull request merges or closes) or `--wait-until <time>`. The reminders skip it, the board shows a pause, and the session is told when the wait is over.
 - It asks the owner something with `bantou task new --pr owner/repo#12 "question"`, and tells the
   monitor a fact with `bantou note owner/repo#12 "text"`.
 - **A session never posts on GitHub or Slack.** It sends the text back; the monitor posts it after

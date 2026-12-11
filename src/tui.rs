@@ -98,6 +98,8 @@ fn pr_line(item: &PrItem) -> Line<'static> {
         _ if item.needs_you > 0 => Span::styled("▶ ", Style::new().fg(ORANGE).add_modifier(Modifier::BOLD)),
         Some(TaskMark::Sent) => Span::styled(format!("{frame} "), Style::new().fg(Color::Yellow)),
         Some(TaskMark::InWork) => Span::styled(format!("{frame} "), Style::new().fg(Color::Cyan)),
+        // Parked on purpose: a pause, not a spinner.
+        Some(TaskMark::Parked) => Span::styled("⏸ ", Style::new().fg(Color::DarkGray)),
         None if item.is_yours() => Span::styled("▶ ", Style::new().fg(ORANGE).add_modifier(Modifier::BOLD)),
         None if item.is_theirs() => Span::styled("· ", Style::new().fg(Color::DarkGray)),
         None => Span::raw("  "),

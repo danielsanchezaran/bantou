@@ -222,6 +222,12 @@ enum TaskCommand {
         /// Close the task as done
         #[arg(long)]
         done: bool,
+        /// Park the task until this pull request (owner/name#number) merges or closes; `none` unparks
+        #[arg(long)]
+        wait_for: Option<String>,
+        /// Park the task until this time (RFC 3339); you are told when the wait is over
+        #[arg(long)]
+        wait_until: Option<String>,
     },
     /// Start a task: a question to the owner of a pull request, or to the monitor about your own
     New {
@@ -358,8 +364,14 @@ fn main() -> Result<()> {
             let caller = cli::caller(&store, named)?;
             print!("{}", cli::task_list(&mut store, &caller, all)?);
         }
-        Command::Task { command: TaskCommand::Reply { id, text, file, done } } => {
-            let text = cli::reply_text(&text, file.as_deref(), done, &mut std::io::stdin())?;
+        Command::Task { command: TaskCommand::Reply { id, text, file, done, wait_for, wait_until } } => {
+            let parking = wait_for.is_some() || wait_until.is_some();
+            let text = cli::reply_text(&text, file.as_deref(), done || parking, &mut std::io::stdin())?;
+            // Parked first: a parked task is not closed by the rule of its kind when the reply arrives.
+            if parking {
+                store.park_task(id, wait_for.as_deref().unwrap_or_default(), wait_until.as_deref().unwrap_or_default(), &poller::now())?;
+                println!("task {id} parked");
+            }
             cli::task_reply(&store, &cli::caller(&store, named)?, id, &text, done)?;
         }
         Command::Task { command: TaskCommand::New { text, pr, kind, to } } => {

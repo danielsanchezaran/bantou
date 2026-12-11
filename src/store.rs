@@ -265,6 +265,9 @@ ALTER TABLE item ADD COLUMN closed_at TEXT NOT NULL DEFAULT '';
 "#, r#"
 ALTER TABLE task ADD COLUMN closed_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE task ADD COLUMN commit_sha TEXT NOT NULL DEFAULT '';
+"#, r#"
+ALTER TABLE task ADD COLUMN wait_pr TEXT NOT NULL DEFAULT '';
+ALTER TABLE task ADD COLUMN wait_until TEXT NOT NULL DEFAULT '';
 "#];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.

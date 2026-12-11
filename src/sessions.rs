@@ -78,6 +78,8 @@ pub enum TaskMark {
     Sent,
     /// Read by the session that has to act.
     InWork,
+    /// Parked on purpose: it waits for a pull request to merge or close, or for a time.
+    Parked,
 }
 
 const SESSION_COLUMNS: &str = "id, name, role, cwd, socket, last_seen, ended_at";
@@ -286,6 +288,11 @@ impl Store {
     /// other word that wants only an answer) with the first reply; work (fix, rebase, reply) when the
     /// reply names a commit that is, or becomes, the head of the pull request.
     fn close_by_rule_after_reply(&self, task: &TaskRow, text: &str, now: &str) -> Result<()> {
+        // A task parked on purpose waits; its kind's rule does not close it.
+        let parked: bool = self.conn.query_row("SELECT wait_pr != '' OR wait_until != '' FROM task WHERE id = ?1", params![task.id], |row| row.get(0))?;
+        if parked {
+            return Ok(());
+        }
         match task.kind.as_str() {
             "question" | "other" | "review" => self.close_by_rule(task.id, "answered", now),
             "fix" | "rebase" | "reply" if task.to != MONITOR && task.to != DESK => {
@@ -298,6 +305,76 @@ impl Store {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Parks an open task until `wait_for` (a pull request, `owner/name#number`) merges or closes, or until
+    /// `wait_until` (an RFC 3339 time); `none` takes the parking off. A parked task is not named by the
+    /// stop-hook checks, and the board shows a pause instead of a spinner.
+    pub fn park_task(&self, id: i64, wait_for: &str, wait_until: &str, now: &str) -> Result<()> {
+        let task = self.task(id)?.with_context(|| format!("there is no task {id}"))?;
+        anyhow::ensure!(task.status == "open", "task {id} is closed");
+        if wait_for == "none" || wait_until == "none" {
+            self.conn.execute("UPDATE task SET wait_pr = '', wait_until = '' WHERE id = ?1", params![id])?;
+            return Ok(());
+        }
+        let mut pr = String::new();
+        if !wait_for.is_empty() {
+            let waited = PrRef::parse(wait_for)?;
+            match self.get_pr(&waited)? {
+                Some(row) if row.state != "OPEN" => anyhow::bail!("{waited} is already {}; there is nothing to wait for", row.state.to_lowercase()),
+                Some(_) => {}
+                // Not watched yet: it must be, or its merge would never be seen.
+                None => {
+                    self.add_pr(&waited, now)?;
+                }
+            }
+            pr = waited.to_string();
+        }
+        let mut until = String::new();
+        if !wait_until.is_empty() {
+            let time = chrono::DateTime::parse_from_rfc3339(wait_until).with_context(|| format!("`{wait_until}` is not a time like 2030-01-02T15:00:00Z"))?;
+            until = time.to_utc().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        }
+        anyhow::ensure!(!pr.is_empty() || !until.is_empty(), "give a pull request or a time to wait for");
+        self.conn.execute("UPDATE task SET wait_pr = ?2, wait_until = ?3 WHERE id = ?1", params![id, pr, until])?;
+        Ok(())
+    }
+
+    /// Unparks the tasks that wait for `pr` and tells their sessions that they can go on.
+    pub fn unpark_waiting_on(&self, pr: &PrRef, what: &str, now: &str) -> Result<usize> {
+        let ids = self.parked_where("wait_pr = ?1", &pr.to_string())?;
+        for id in &ids {
+            self.unpark(*id, &format!("{pr} {what}"), now)?;
+        }
+        Ok(ids.len())
+    }
+
+    /// Unparks the tasks whose time has come.
+    pub fn unpark_due(&self, now: &str) -> Result<usize> {
+        let ids = self.parked_where("wait_until != '' AND wait_until <= ?1", now)?;
+        for id in &ids {
+            self.unpark(*id, "the time you waited for has come", now)?;
+        }
+        Ok(ids.len())
+    }
+
+    fn parked_where(&self, condition: &str, value: &str) -> Result<Vec<i64>> {
+        let mut statement = self.conn.prepare(&format!("SELECT id FROM task WHERE status = 'open' AND {condition}"))?;
+        let ids = statement.query_map(params![value], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
+
+    fn unpark(&self, id: i64, why: &str, now: &str) -> Result<()> {
+        self.conn.execute("UPDATE task SET wait_pr = '', wait_until = '' WHERE id = ?1", params![id])?;
+        let Some(task) = self.task(id)? else { return Ok(()) };
+        // The session that has the work is told; the monitor sees the board change.
+        for session in [&task.to, &task.from] {
+            if session != MONITOR && session != DESK {
+                self.add_task("notice", &task.pr, DESK, session, &format!("{why}: task {id} can go on."), now)?;
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Closes an open task because a rule says so, and keeps the reason with it.
@@ -419,7 +496,7 @@ impl Store {
             "SELECT t.id, COALESCE(s.name, t.to_session), t.pr, m.at, m.read_at != '' FROM task t \
              JOIN task_msg m ON m.id = (SELECT MAX(id) FROM task_msg WHERE task_id = t.id) \
              LEFT JOIN session s ON s.id = t.to_session \
-             WHERE t.status = 'open' AND t.kind != 'notice' AND m.from_session = 'monitor' AND m.at < ?1 \
+             WHERE t.status = 'open' AND t.kind != 'notice' AND t.wait_pr = '' AND t.wait_until = '' AND m.from_session = 'monitor' AND m.at < ?1 \
              AND NOT (m.read_at != '' AND s.ended_at = '' AND s.last_seen >= ?1) ORDER BY m.at",
         )?;
         let rows = statement
@@ -430,15 +507,24 @@ impl Store {
 
     pub fn task_marks(&self) -> Result<std::collections::HashMap<String, TaskMark>> {
         let mut statement = self.conn.prepare(
-            "SELECT t.pr, EXISTS (SELECT 1 FROM task_msg m WHERE m.task_id = t.id AND m.to_session = t.to_session AND m.read_at = '') \
-             FROM task t WHERE t.status = 'open' AND t.pr != '' AND t.kind != 'notice'",
+            "SELECT t.pr, EXISTS (SELECT 1 FROM task_msg m WHERE m.task_id = t.id AND m.to_session = t.to_session AND m.read_at = ''), \
+             t.wait_pr != '' OR t.wait_until != '' FROM task t WHERE t.status = 'open' AND t.pr != '' AND t.kind != 'notice'",
         )?;
         let mut marks = std::collections::HashMap::new();
-        for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))? {
-            let (pr, unread) = row?;
-            let mark = if unread { TaskMark::Sent } else { TaskMark::InWork };
-            // An unread task is the one to show when a pull request has several.
-            marks.entry(pr).and_modify(|current| *current = if unread { TaskMark::Sent } else { *current }).or_insert(mark);
+        for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?)))? {
+            let (pr, unread, parked) = row?;
+            let mark = match (parked, unread) {
+                (true, _) => TaskMark::Parked,
+                (false, true) => TaskMark::Sent,
+                (false, false) => TaskMark::InWork,
+            };
+            // What is moving shows over a parked task: an unread one first, then one in work.
+            let rank = |mark: TaskMark| match mark {
+                TaskMark::Sent => 0,
+                TaskMark::InWork => 1,
+                TaskMark::Parked => 2,
+            };
+            marks.entry(pr).and_modify(|current: &mut TaskMark| if rank(mark) < rank(*current) { *current = mark }).or_insert(mark);
         }
         Ok(marks)
     }
@@ -467,7 +553,7 @@ impl Store {
             "SELECT t.id, COALESCE(s.name, t.to_session), t.pr FROM task t \
              JOIN task_msg m ON m.id = (SELECT MAX(id) FROM task_msg WHERE task_id = t.id) \
              LEFT JOIN session s ON s.id = t.to_session \
-             WHERE t.status = 'open' AND t.kind != 'notice' AND m.from_session = t.to_session AND t.to_session NOT IN ('monitor', 'desk') \
+             WHERE t.status = 'open' AND t.kind != 'notice' AND t.wait_pr = '' AND t.wait_until = '' AND m.from_session = t.to_session AND t.to_session NOT IN ('monitor', 'desk') \
              AND m.at < ?1 ORDER BY m.at",
         )?;
         let rows = statement.query_map(params![before], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -587,6 +673,44 @@ mod tests {
         // A word that looks like a commit but has no digit is not one.
         assert_eq!(commit_in("a defaced facade"), None);
         assert_eq!(commit_in("fixed in ABC1234 and later 0123456789abcdef"), Some("0123456789abcdef".into()));
+    }
+
+    #[test]
+    fn a_parked_task_waits_for_a_pull_request_or_a_time_and_its_session_is_told() {
+        let mut store = with_dev();
+        let id = store.add_task("question", "acme/widgets#1", MONITOR, "dev", "Move the pin once #2 merges.", "2030-01-02T00:00:00Z").unwrap();
+        store.park_task(id, "acme/widgets#2", "", "t").unwrap();
+        // The session's answer does not close a parked task, and the stop-hook checks leave it alone.
+        store.reply_task(id, "dev", "Waiting for #2.", "2030-01-02T00:10:00Z").unwrap();
+        assert_eq!(state(&store, id).0, "open");
+        assert!(store.answered_tasks("2030-01-02T09:00:00Z").unwrap().is_empty());
+        assert!(store.unanswered_tasks("2030-01-02T09:00:00Z").unwrap().is_empty());
+        assert_eq!(store.task_marks().unwrap()["acme/widgets#1"], TaskMark::Parked);
+        // Something else moving on the pull request shows over the pause.
+        store.add_task("fix", "acme/widgets#1", MONITOR, "dev", "Also this.", "t").unwrap();
+        assert_eq!(store.task_marks().unwrap()["acme/widgets#1"], TaskMark::Sent);
+        // The waited-for pull request merges: unparked, and the session told.
+        assert_eq!(store.unpark_waiting_on(&pr("acme/widgets#2"), "merged", "2030-01-02T01:00:00Z").unwrap(), 1);
+        let told = store.take_messages("dev", "t").unwrap();
+        assert!(told.iter().any(|message| message.from == "desk" && message.text == "acme/widgets#2 merged: task 1 can go on."), "{told:?}");
+        assert_eq!(store.answered_tasks("2030-01-02T09:00:00Z").unwrap().len(), 1, "checks apply again once it is unparked");
+        // A time: not before it, then once.
+        store.park_task(id, "", "2030-01-02T12:00:00+00:00", "t").unwrap();
+        assert_eq!(store.unpark_due("2030-01-02T11:59:59Z").unwrap(), 0);
+        assert_eq!(store.unpark_due("2030-01-02T12:00:00Z").unwrap(), 1);
+        // Refused: a pull request already merged, a bad time, nothing to wait for, a closed task; none unparks.
+        store.conn.execute("UPDATE pr SET state = 'MERGED' WHERE number = 3", []).unwrap();
+        assert!(store.park_task(id, "acme/widgets#3", "", "t").is_err());
+        assert!(store.park_task(id, "", "tomorrow", "t").is_err());
+        assert!(store.park_task(id, "", "", "t").is_err());
+        store.park_task(id, "acme/widgets#2", "", "t").unwrap();
+        store.park_task(id, "none", "", "t").unwrap();
+        assert_eq!(store.task_marks().unwrap().get("acme/widgets#1"), Some(&TaskMark::InWork), "the other task, read by now");
+        // A pull request the desk does not know yet is added, so its merge will be seen.
+        store.park_task(id, "acme/gears#9", "", "t").unwrap();
+        assert!(store.get_pr(&pr("acme/gears#9")).unwrap().is_some());
+        store.close_task(id, "done", "t").unwrap();
+        assert!(store.park_task(id, "acme/widgets#2", "", "t").is_err());
     }
 
     #[test]

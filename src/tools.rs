@@ -117,7 +117,9 @@ pub fn tools() -> Vec<Tool> {
             name: "reply_task",
             description: "Add a message to a task thread, close it, or both. Close as `done` when the result is confirmed, `dropped` when it is no longer needed.",
             schema: object(
-                json!({ "id": { "type": "integer" }, "text": { "type": "string" }, "close": { "type": "string", "enum": ["done", "dropped"] } }),
+                json!({ "id": { "type": "integer" }, "text": { "type": "string" }, "close": { "type": "string", "enum": ["done", "dropped"] },
+                        "wait_for": { "type": "string", "description": "Park the task until this pull request (owner/name#number) merges or closes; `none` unparks. A parked task is left out of the stop-hook reminders, shows a pause on the board, and its session is told when the wait is over." },
+                        "wait_until": { "type": "string", "description": "Park the task until this time (RFC 3339, e.g. 2030-01-02T15:00:00Z)" } }),
                 &["id"],
             ),
         },
@@ -775,6 +777,11 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
         "reply_task" => {
             let id = args.get("id").and_then(Value::as_i64).context("`id` is required")?;
             let reply = optional_text(args, "text");
+            let (wait_for, wait_until) = (optional_text(args, "wait_for"), optional_text(args, "wait_until"));
+            // Parked first: a parked task is not closed by the rule of its kind when the reply arrives.
+            if !wait_for.is_empty() || !wait_until.is_empty() {
+                store.park_task(id, wait_for, wait_until, &now())?;
+            }
             if !reply.is_empty() {
                 store.reply_task(id, MONITOR, reply, &now())?;
             }
@@ -782,7 +789,7 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             if !close.is_empty() {
                 store.close_task(id, close, &now())?;
             }
-            anyhow::ensure!(!reply.is_empty() || !close.is_empty(), "give `text`, `close` or both");
+            anyhow::ensure!(!reply.is_empty() || !close.is_empty() || !wait_for.is_empty() || !wait_until.is_empty(), "give `text`, `close`, `wait_for`, `wait_until` or more than one");
             Ok(json!({ "id": id }))
         }
         "list_tasks" => {
