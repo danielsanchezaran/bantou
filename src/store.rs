@@ -1013,11 +1013,13 @@ impl Store {
         Ok(rows)
     }
 
-    /// Whether another person did something new on a pull request that has a linked Slack thread.
+    /// Whether another person commented on or reviewed a pull request that has a linked Slack thread;
+    /// pushes and checks say nothing about the thread.
     pub fn news_on_linked_pr(&self) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM pr_event e JOIN pr p ON p.id = e.pr_id \
-             JOIN slack_link l ON l.target = p.repo || '#' || p.number WHERE e.seen_by_monitor = 0 AND e.own = 0)",
+             JOIN slack_link l ON l.target = p.repo || '#' || p.number WHERE e.seen_by_monitor = 0 AND e.own = 0 \
+             AND e.kind IN ('comment', 'review', 'review_comment'))",
             [],
             |row| row.get(0),
         )?)
