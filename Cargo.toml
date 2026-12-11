@@ -2,6 +2,7 @@
 name = "bantou"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
 description = "A terminal desk for monitoring pull requests with Claude Code"
 
 [dependencies]

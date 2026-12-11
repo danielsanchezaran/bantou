@@ -148,3 +148,7 @@ bantou note owner/name#12 "blocked on the pin"                          # tell t
 bantou pr own owner/name#12           # take over a pull request opened elsewhere
 bantou pr follow owner/name#9         # be told when it merges or changes
 ```
+
+## License
+
+Apache License 2.0; see [LICENSE](LICENSE).
