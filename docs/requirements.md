@@ -86,3 +86,6 @@ From design section 17 and the requests above:
 - A registry of long-running background commands of the sessions.
 - Starting a developer or reviewer session from the desk.
 - Reading Slack with an app token in the poller (no tokens of the model).
+- One window without tmux: board, details, the conversation of the selection, and a general
+  conversation with the agent (about the desk, or no single pull request) as a desk pane. The
+  agent's own Claude Code then runs hidden behind it, so the tmux layout of `bantou up` goes.
