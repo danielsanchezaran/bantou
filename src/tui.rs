@@ -847,7 +847,7 @@ mod tests {
         assert!(app.details.iter().any(|line| line.to_string() == "Draft: Fixed in abc."));
         // Another pull request does not show it.
         app.on_key(&store, KeyCode::Down).unwrap();
-        assert!(!screen(&app).contains("Reply to the reviewer"));
+        assert!(!app.details.iter().any(|line| line.to_string().contains("Reply to the reviewer")));
     }
 
     fn add_item(store: &Store, kind: &str, title: &str, refs: &[&str]) -> i64 {
