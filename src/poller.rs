@@ -53,6 +53,9 @@ pub fn apply(store: &mut Store, snapshots: &[PrSnapshot], me: &str, now: &str) -
                 _ => continue,
             };
             store.notify_dependents(&snapshot.pr, what, built_on_only, now)?;
+            if matches!(event.kind.as_str(), "merged" | "closed") {
+                store.close_tasks_of(&snapshot.pr, if event.kind == "merged" { "merged" } else { "closed" }, now)?;
+            }
         }
     }
     Ok(new_events)

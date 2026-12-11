@@ -213,7 +213,7 @@ impl Board {
                     merge_mode: row.merge_mode.clone(),
                     news: unseen.get(&row.id).copied().unwrap_or(0),
                     needs_you: needs.get(&row.pr.to_string()).copied().unwrap_or(0),
-                    task: tasks.get(&row.pr.to_string()).copied(),
+                    task: tasks.get(&row.pr.to_string()).copied().filter(|_| row.state == "OPEN"),
                     waiting,
                     blockers: match light {
                         Light::Merged | Light::Closed | Light::Unknown | Light::Ready | Light::Merging => Vec::new(),
@@ -464,6 +464,36 @@ pub mod tests {
         assert_eq!(board.item(store.pr_id(&merged.pr).unwrap().unwrap()).unwrap().light, Light::Merged);
         let later = now() + Duration::days(KEEP_FINISHED_DAYS);
         assert!(Board::load(&store, later).unwrap().item(store.pr_id(&merged.pr).unwrap().unwrap()).is_none());
+    }
+
+    #[test]
+    fn a_merged_pull_request_closes_its_tasks_and_shows_no_spinner() {
+        let mut store = sample_store();
+        store.register_session("dev-id", "developer", "/w", "", "t").unwrap();
+        store.add_task("fix", "acme/widgets#1", crate::sessions::MONITOR, "dev-id", "Fix it.", "t").unwrap();
+        let id = store.pr_id(&PrRef::parse("acme/widgets#1").unwrap()).unwrap().unwrap();
+        let spinner = |store: &Store| Board::load(store, now()).unwrap().item(id).unwrap().task;
+        assert!(spinner(&store).is_some());
+        let mut merged = snapshot("abc", "MERGEABLE", "SUCCESS");
+        merged.pr.number = 1;
+        merged.author = "dev".to_string();
+        merged.state = "MERGED".to_string();
+        apply(&mut store, &[merged], "dev", "2030-01-02T04:00:00Z").unwrap();
+        assert!(store.tasks(Some("acme/widgets#1"), false).unwrap().iter().all(|task| task.kind == "notice"));
+        assert_eq!(spinner(&store), None);
+        let told = store.take_messages("dev-id", "t").unwrap();
+        assert!(told.iter().any(|message| message.from == "desk" && message.text.contains("merged; task 1 closed")), "{told:?}");
+    }
+
+    #[test]
+    fn a_spinner_is_never_shown_on_a_pull_request_that_is_not_open() {
+        let mut store = sample_store();
+        store.register_session("dev-id", "developer", "/w", "", "t").unwrap();
+        store.add_task("fix", "acme/widgets#2", crate::sessions::MONITOR, "dev-id", "Fix it.", "t").unwrap();
+        // The task is still open, as when the merge was seen before this fix.
+        store.conn.execute("UPDATE pr SET state = 'MERGED' WHERE number = 2", []).unwrap();
+        let id = store.pr_id(&PrRef::parse("acme/widgets#2").unwrap()).unwrap().unwrap();
+        assert_eq!(Board::load(&store, now()).unwrap().item(id).unwrap().task, None);
     }
 
     #[test]

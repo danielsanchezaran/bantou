@@ -360,6 +360,37 @@ impl Store {
         Ok(marks)
     }
 
+    /// Closes the open tasks about a pull request that has merged or closed, and tells each session that
+    /// had one. Desk notices need no closing: they ask nothing.
+    pub fn close_tasks_of(&self, pr: &PrRef, state: &str, now: &str) -> Result<usize> {
+        let target = pr.to_string();
+        let open: Vec<TaskRow> = self.tasks(Some(&target), false)?.into_iter().filter(|task| task.kind != "notice").collect();
+        for task in &open {
+            self.close_task(task.id, "done", now)?;
+            // The monitor and the desk are told by the board; a session is told by a notice.
+            for session in [&task.to, &task.from] {
+                if session != MONITOR && session != DESK {
+                    self.add_task("notice", &target, DESK, session, &format!("{target} {state}; task {} closed.", task.id), now)?;
+                }
+            }
+        }
+        Ok(open.len())
+    }
+
+    /// Open tasks whose last message is the receiving session's own answer and is older than `before`:
+    /// the work is probably finished and the task only needs closing. `(task, session name, pull request)`.
+    pub fn answered_tasks(&self, before: &str) -> Result<Vec<(i64, String, String)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT t.id, COALESCE(s.name, t.to_session), t.pr FROM task t \
+             JOIN task_msg m ON m.id = (SELECT MAX(id) FROM task_msg WHERE task_id = t.id) \
+             LEFT JOIN session s ON s.id = t.to_session \
+             WHERE t.status = 'open' AND t.kind != 'notice' AND m.from_session = t.to_session AND t.to_session NOT IN ('monitor', 'desk') \
+             AND m.at < ?1 ORDER BY m.at",
+        )?;
+        let rows = statement.query_map(params![before], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Tells the sessions whose work depends on `pr` what happened to it, and returns how many were told.
     ///
     /// They are the owners of the pull requests it has an edge to, and its followers. With

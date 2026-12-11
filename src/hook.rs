@@ -160,6 +160,27 @@ fn silent_tasks(store: &Store, now: &str) -> Result<Option<String>> {
     }))
 }
 
+/// Minutes after which a task whose last word is the session's answer is named, so it gets closed.
+const TASK_ANSWERED_MINUTES: i64 = 30;
+
+/// One line naming the open tasks the session has answered and nobody has closed.
+fn answered_tasks(store: &Store, now: &str) -> Result<Option<String>> {
+    let Ok(now) = chrono::DateTime::parse_from_rfc3339(now) else { return Ok(None) };
+    let before = (now - chrono::Duration::minutes(TASK_ANSWERED_MINUTES)).to_utc().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let answered: Vec<String> = store
+        .answered_tasks(&before)?
+        .into_iter()
+        .map(|(id, name, pr)| if pr.is_empty() { format!("task {id} ({name})") } else { format!("task {id} ({name}, {pr})") })
+        .collect();
+    Ok((!answered.is_empty()).then(|| {
+        format!(
+            "bantou: the session answered these tasks more than {TASK_ANSWERED_MINUTES} minutes ago and nobody has closed them: {}. \
+             If the work is done, close the task (bantou task reply <id> --done, as monitor); if it needs more, say what.",
+            answered.join(", ")
+        )
+    }))
+}
+
 /// One line naming the marks made for a commit that is no longer the head.
 fn outdated_marks(store: &Store) -> Result<Option<String>> {
     let mut outdated = Vec::new();
@@ -319,6 +340,7 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
                     ));
                 }
                 reasons.extend(silent_tasks(store, now)?);
+                reasons.extend(answered_tasks(store, now)?);
             }
             Ok((!reasons.is_empty()).then(|| json!({ "decision": "block", "reason": reasons.join("\n") }).to_string()))
         }
@@ -461,6 +483,24 @@ mod tests {
         store.close_item(id, "done", "2030-07-01T00:00:00Z").unwrap();
         let line = stale_summaries(&store).unwrap().unwrap();
         assert!(line.contains("inbox item done: pin?"), "{line}");
+    }
+
+    #[test]
+    fn the_monitor_is_told_of_tasks_the_session_answered_and_nobody_closed() {
+        let store = sample_store();
+        store.register_session("dev-id", "developer", "/w", "", "t").unwrap();
+        let task = store.add_task("fix", "acme/widgets#1", MONITOR, "dev-id", "Fix it.", "2030-01-02T00:00:00Z").unwrap();
+        assert_eq!(answered_tasks(&store, "2030-01-02T05:00:00Z").unwrap(), None);
+        store.reply_task(task, "dev-id", "Done.", "2030-01-02T01:00:00Z").unwrap();
+        assert_eq!(answered_tasks(&store, "2030-01-02T01:20:00Z").unwrap(), None);
+        let line = answered_tasks(&store, "2030-01-02T01:31:00Z").unwrap().unwrap();
+        assert!(line.contains(&format!("task {task} (")) && line.contains("acme/widgets#1"), "{line}");
+        // A new word from the monitor makes it the session's move again; closing ends it.
+        store.reply_task(task, MONITOR, "One more thing.", "2030-01-02T02:00:00Z").unwrap();
+        assert_eq!(answered_tasks(&store, "2030-01-02T05:00:00Z").unwrap(), None);
+        store.reply_task(task, "dev-id", "Done again.", "2030-01-02T02:10:00Z").unwrap();
+        store.close_task(task, "done", "2030-01-02T03:00:00Z").unwrap();
+        assert_eq!(answered_tasks(&store, "2030-01-02T05:00:00Z").unwrap(), None);
     }
 
     #[test]
