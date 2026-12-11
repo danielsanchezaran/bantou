@@ -155,6 +155,11 @@ bantou pr own owner/name#12           # take over a pull request opened elsewher
 bantou pr follow owner/name#9         # be told when it merges or changes
 ```
 
+## Contributing
+
+Pull requests are welcome. Please do not push to `master`: work on a branch and open a pull request;
+the maintainer reviews and merges it.
+
 ## Development
 
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass; CI runs
