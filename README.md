@@ -5,6 +5,12 @@ to handle on your pull requests and your reviews, and a channel for you to answe
 all the judging; the desk only shows and relays. Everything below is guidance on using it, not a
 required process.
 
+![The board: pull requests in groups, the agent's summary and the conversation about the selected one](docs/images/board.png)
+
+![The inbox: what waits for your decision, answered with a key](docs/images/inbox.png)
+
+*Sample data from the built-in walkthrough; nothing real is shown.*
+
 番頭 (bantou): the head clerk who runs the shop for the owner and brings them only what needs
 deciding.
 
