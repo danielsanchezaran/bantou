@@ -568,7 +568,7 @@ Permalink: [link](https://slack.example/archives/C2/p1893553300000300)\nText: \n
     #[test]
     fn slack_is_read_often_after_a_message_and_rarely_when_quiet() {
         let store = sample_store();
-        let slack = config::Slack::default();
+        let slack = config::Slack { active_minutes: 10, idle_minutes: 60, ping_cooldown_hours: 24 };
         // No channel is watched: nothing to read.
         assert!(store.slack_due(at("2030-01-02T07:00:00Z"), &slack, true).unwrap().is_none());
         store.watch_channel("C1", "team").unwrap();

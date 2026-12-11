@@ -951,6 +951,16 @@ impl Store {
         )?)
     }
 
+    /// Whether another person did something new on a pull request that has a linked Slack thread.
+    pub fn news_on_linked_pr(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pr_event e JOIN pr p ON p.id = e.pr_id \
+             JOIN slack_link l ON l.target = p.repo || '#' || p.number WHERE e.seen_by_monitor = 0 AND e.own = 0)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Keeps a short fact about a pull request (`owner/name#number`) or a group (`group:<name>`).
     pub fn add_note(&self, target: &str, text: &str, by: &str, now: &str) -> Result<()> {
         self.conn.execute("INSERT INTO note (target, text, by, at) VALUES (?1, ?2, ?3, ?4)", params![target, text, by, now])?;

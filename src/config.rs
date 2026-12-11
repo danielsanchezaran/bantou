@@ -59,7 +59,7 @@ pub struct Slack {
 
 impl Default for Slack {
     fn default() -> Self {
-        Self { active_minutes: 10, idle_minutes: 60, ping_cooldown_hours: 24 }
+        Self { active_minutes: 30, idle_minutes: 0, ping_cooldown_hours: 24 }
     }
 }
 

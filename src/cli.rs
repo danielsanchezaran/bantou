@@ -53,9 +53,15 @@ pub fn wait(store: &Store, config: &Config, caller: &Caller, timeout: u64) -> Re
                 Ok(config.schedule.is_open(chrono::Local::now()) && store.slack_due(at, &config.slack, false)?.is_some())
             };
             // Each wake-up is one turn of the model: a Slack read that is nearly due rides along with
-            // changes, so the two do not cost two turns.
+            // changes, so the two do not cost two turns. News on a PR with a linked thread reads Slack at once.
             if store.monitor_has_news()? {
-                let slack = if slack_due(config.slack.active_minutes / 2)? { ", then slack_due" } else { "" };
+                let slack = if config.schedule.is_open(chrono::Local::now()) && store.news_on_linked_pr()? {
+                    ", then slack_due with force (a PR with a Slack thread moved)"
+                } else if slack_due(config.slack.active_minutes / 2)? {
+                    ", then slack_due"
+                } else {
+                    ""
+                };
                 println!("bantou: changes wait: call get_changes{slack}");
                 return Ok(());
             }
