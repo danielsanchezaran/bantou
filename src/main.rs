@@ -265,6 +265,11 @@ fn main() -> Result<()> {
         // The monitor's hooks run as its children and read this.
         std::env::set_var("BANTOU_DRY_RUN", "1");
     }
+    // A desk started before `bantou init` asks the setup questions first (on a terminal).
+    if matches!(cli.command, None | Some(Command::Up { .. }) | Some(Command::Desk { .. })) {
+        let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
+        setup::first_run(&mut std::io::stdin().lock(), &mut std::io::stdout(), terminal, &config::config_dir()?)?;
+    }
     let config = Config::load()?;
     let mut store = Store::open(&config::store_path()?)?;
     // An agent without hooks says once who it is, in the environment, instead of on every command.

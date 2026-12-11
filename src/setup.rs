@@ -170,6 +170,25 @@ fn ask_schedule(input: &mut impl BufRead, output: &mut impl Write, what: &str, c
     Ok(Schedule { days: chosen_days, start_hour, end_hour, interval_seconds: current.interval_seconds })
 }
 
+/// What `bantou up` and `bantou desk` do about a missing config: on a terminal, run the interview and
+/// write the file; otherwise say once that the defaults are used. Returns whether it was written.
+pub fn first_run(input: &mut impl BufRead, output: &mut impl Write, terminal: bool, folder: &Path) -> Result<bool> {
+    let path = folder.join("config.toml");
+    if path.exists() {
+        return Ok(false);
+    }
+    if !terminal {
+        writeln!(output, "bantou: no {}; the defaults are used. Run `bantou init` to answer the setup questions.", path.display())?;
+        return Ok(false);
+    }
+    writeln!(output, "bantou: no {} yet, so the setup questions come first.\n", path.display())?;
+    let chosen = interview(input, output, Config::default())?;
+    std::fs::create_dir_all(folder)?;
+    std::fs::write(&path, toml::to_string_pretty(&chosen)?).with_context(|| format!("could not write {}", path.display()))?;
+    writeln!(output, "\nwritten to {}\n", path.display())?;
+    Ok(true)
+}
+
 /// Asks the user for their rules, starting from `current`, and returns the config to write.
 pub fn interview(input: &mut impl BufRead, output: &mut impl Write, current: Config) -> Result<Config> {
     let mut config = current;
@@ -198,6 +217,28 @@ pub fn interview(input: &mut impl BufRead, output: &mut impl Write, current: Con
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_config_starts_the_interview_on_a_terminal_and_otherwise_names_init() {
+        let folder = std::env::temp_dir().join(format!("bantou-first-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        // Not a terminal: one line, nothing written.
+        let mut out = Vec::new();
+        assert!(!first_run(&mut &b""[..], &mut out, false, &folder).unwrap());
+        let said = String::from_utf8(out).unwrap();
+        assert!(said.contains("defaults are used") && said.contains("bantou init"), "{said}");
+        assert!(!folder.join("config.toml").exists());
+        // A terminal: the questions are asked (empty answers keep the defaults) and the file is written.
+        let mut out = Vec::new();
+        assert!(first_run(&mut std::io::Cursor::new("\n".repeat(40)), &mut out, true, &folder).unwrap());
+        assert!(String::from_utf8(out).unwrap().contains("bantou setup"));
+        assert!(folder.join("config.toml").exists());
+        // Once there is a config, nothing is asked.
+        let mut out = Vec::new();
+        assert!(!first_run(&mut &b""[..], &mut out, true, &folder).unwrap());
+        assert!(out.is_empty());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn the_hooks_are_added_once_and_other_hooks_are_kept() {
