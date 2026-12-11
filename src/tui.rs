@@ -635,8 +635,51 @@ fn areas(whole: Rect, with_chat: bool) -> (Rect, Rect, Option<Rect>, Rect) {
     }
 }
 
+/// The text typed so far, cut into lines of at most `width` columns, with the cursor at the end.
+fn wrap_input(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(2);
+    let mut lines = vec![String::new()];
+    let mut used = 0;
+    for character in text.chars().chain(std::iter::once('▏')) {
+        let columns = Span::raw(character.to_string()).width().max(1);
+        if used + columns > width {
+            lines.push(String::new());
+            used = 0;
+        }
+        if let Some(last) = lines.last_mut() {
+            last.push(character);
+        }
+        used += columns;
+    }
+    lines
+}
+
+/// The box the user types in: it sits at the bottom of the right column and grows with the text, up to
+/// half of the column, showing the newest lines once it is full.
+fn draw_input(frame: &mut Frame, app: &App, column: Rect) -> Rect {
+    let Some(text) = &app.input else { return column };
+    let (title, colour) = match app.pane {
+        Pane::Inbox => (" your answer ".to_string(), ORANGE),
+        _ => (format!(" to the agent about {} ", app.focus.trim_start_matches("group:")), Color::Cyan),
+    };
+    let lines = wrap_input(text, column.width.saturating_sub(2) as usize);
+    let most = (column.height / 2).max(3) as usize;
+    let height = (lines.len() + 2).min(most) as u16;
+    let [rest, area] = Layout::vertical([Constraint::Min(1), Constraint::Length(height)]).areas(column);
+    let shown = lines.len().min(height as usize - 2);
+    let visible: Vec<Line> = lines[lines.len() - shown..].iter().map(|line| Line::from(line.clone())).collect();
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(colour))
+        .title(Span::styled(title, Style::new().fg(colour).add_modifier(Modifier::BOLD)))
+        .title_bottom(Span::styled(" ⏎ send  esc cancel ", Style::new().fg(Color::DarkGray)));
+    frame.render_widget(Paragraph::new(visible).block(block), area);
+    rest
+}
+
 pub fn draw(frame: &mut Frame, app: &App) {
     let (left, right, chat_area, footer) = areas(frame.area(), app.chat.is_some());
+    let right = draw_input(frame, app, right);
     draw_board(frame, app, left);
     if let (Some(chat), Some(area)) = (&app.chat, chat_area) {
         let focused = app.pane == Pane::Chat;
@@ -688,12 +731,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
 
     let footer_line = match (&app.input, app.pane) {
-        (Some(text), Pane::Inbox) => Line::from(vec![Span::styled(" answer: ", Style::new().fg(ORANGE)), Span::raw(format!("{text}▏")), Span::styled("   ⏎ send  esc cancel", Style::new().fg(Color::DarkGray))]),
-        (Some(text), _) => Line::from(vec![
-            Span::styled(format!(" to the agent about {}: ", app.focus.trim_start_matches("group:")), Style::new().fg(Color::Cyan)),
-            Span::raw(format!("{text}▏")),
-            Span::styled("   ⏎ send  esc cancel", Style::new().fg(Color::DarkGray)),
-        ]),
+        // The text itself is in the box above, which grows with it.
+        (Some(_), _) => Line::from(Span::styled(" typing: ⏎ send  esc cancel", Style::new().fg(Color::DarkGray))),
         (None, Pane::Inbox) => Line::from(Span::styled(" ↑↓ move  1-9 choose  t type  x drop  i back to board", Style::new().fg(Color::DarkGray))),
         (None, Pane::Chat) => Line::from(Span::styled(" F2 back to the board  shift+PgUp/PgDn scroll  every other key goes to claude", Style::new().fg(Color::DarkGray))),
         (None, Pane::Board) if !app.error.is_empty() => {
@@ -1000,6 +1039,53 @@ mod tests {
         app.on_key(&store, KeyCode::Char('n')).unwrap();
         let said = store.desk_msgs("desk:tour", 5).unwrap();
         assert_eq!((said[0].by.as_str(), said[0].text.as_str()), ("user", "next"));
+    }
+
+    #[test]
+    fn the_typing_box_grows_with_the_text_and_keeps_the_newest_lines() {
+        let store = sample_store();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        app.on_key(&store, KeyCode::Char('t')).unwrap();
+        let screen_of = |app: &App| {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..buffer.area.height).map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>()
+        };
+        let boxed = |lines: &[String]| lines.iter().filter(|line| line.contains("│") && line.contains("▏")).count();
+        for character in "short".chars() {
+            app.on_key(&store, KeyCode::Char(character)).unwrap();
+        }
+        let short = screen_of(&app);
+        assert!(short.iter().any(|line| line.contains("to the agent about chain")), "{short:#?}");
+        assert!(short.iter().any(|line| line.contains("⏎ send  esc cancel")), "{short:#?}");
+        assert!(short.iter().any(|line| line.contains("short▏")));
+        // A long message wraps inside the box, and the box takes more lines.
+        let long = "word ".repeat(40);
+        for character in long.chars() {
+            app.on_key(&store, KeyCode::Char(character)).unwrap();
+        }
+        let grown = screen_of(&app);
+        let rows = |lines: &[String]| lines.iter().filter(|line| line.contains("word")).count();
+        assert!(rows(&grown) >= 3, "the text is on several lines: {grown:#?}");
+        assert_eq!(boxed(&grown), 1, "the cursor ends the text");
+        // Far more text than fits: the newest end stays in view, within half the column.
+        for _ in 0..400 {
+            for character in "tail ".chars() {
+                app.on_key(&store, KeyCode::Char(character)).unwrap();
+            }
+        }
+        let full = screen_of(&app);
+        assert!(full.iter().any(|line| line.contains('▏')), "the cursor stays in view: {full:#?}");
+        assert!(rows(&full) == 0, "the oldest words have scrolled out of the box");
+    }
+
+    #[test]
+    fn wrapping_cuts_by_columns_and_ends_with_the_cursor() {
+        assert_eq!(wrap_input("abcdef", 4), ["abcd", "ef▏"]);
+        assert_eq!(wrap_input("", 4), ["▏"]);
+        assert_eq!(wrap_input("日本語", 4), ["日本", "語▏"]);
     }
 
     #[test]
