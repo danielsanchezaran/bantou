@@ -37,7 +37,7 @@ pub fn handle(store: &mut Store, config: &Config, session: &str, message: &Value
             id,
             json!({
                 "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL),
-                "capabilities": { "tools": {} },
+                "capabilities": { "tools": { "listChanged": true } },
                 "serverInfo": { "name": "bantou", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": INSTRUCTIONS,
             }),
@@ -65,11 +65,27 @@ pub fn handle(store: &mut Store, config: &Config, session: &str, message: &Value
     })
 }
 
-/// Serves until standard input closes.
+/// Set on the program it replaces itself with, so the new one tells the client its tools changed.
+const RESTARTED: &str = "BANTOU_MCP_RESTARTED";
+
+/// Serves until standard input closes. When the program file is rebuilt, the server replaces itself
+/// with the new one between two messages, on the same standard input and output, so a long session
+/// never runs old tools.
 pub fn serve(store: &mut Store, config: &Config, session: &str) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let built = std::fs::metadata(&exe)?.modified()?;
     let mut output = std::io::stdout().lock();
-    for line in std::io::stdin().lock().lines() {
-        let line = line?;
+    if std::env::var_os(RESTARTED).is_some() {
+        writeln!(output, "{}", json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }))?;
+        output.flush()?;
+    }
+    let mut input = std::io::BufReader::new(std::io::stdin().lock());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -81,8 +97,14 @@ pub fn serve(store: &mut Store, config: &Config, session: &str) -> Result<()> {
             writeln!(output, "{answer}")?;
             output.flush()?;
         }
+        // Only with nothing read ahead, so no message is lost in the switch.
+        let rebuilt = std::fs::metadata(&exe).and_then(|meta| meta.modified()).is_ok_and(|now| now != built);
+        if rebuilt && input.buffer().is_empty() {
+            use std::os::unix::process::CommandExt;
+            let error = std::process::Command::new(&exe).args(std::env::args_os().skip(1)).env(RESTARTED, "1").exec();
+            eprintln!("bantou mcp: could not restart on the rebuilt program: {error}");
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
