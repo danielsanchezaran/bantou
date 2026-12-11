@@ -82,6 +82,7 @@ From design section 17 and the requests above:
 - A standing go with a condition in the user's words; today the condition is "when ready" (mode `auto`).
 - A filter on outgoing posts (names, paths, results that must not leave).
 - The end-of-day summary on the board.
+- Open question for the user: the monitor's edit guard (pre-tool-use for Edit and Write) also blocks scratch files outside any repository, for example a chart HTML in /tmp for a report. Left as it is until the user decides whether scratch folders may be written.
 - Discovery of mentions of the user, and of pull requests in other organizations.
 - A registry of long-running background commands of the sessions.
 - Starting a developer or reviewer session from the desk.
