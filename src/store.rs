@@ -1047,6 +1047,17 @@ impl Store {
             .optional()?)
     }
 
+    /// Stores `key` with the time `at` unless it is there already; returns whether this call stored it.
+    pub fn claim_once(&self, key: &str, at: &str) -> Result<bool> {
+        Ok(self.conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)", params![key, at])? == 1)
+    }
+
+    /// Drops the hook claims made before `before`.
+    pub fn forget_claims(&self, before: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM meta WHERE key LIKE 'hook:%' AND value < ?1", params![before])?;
+        Ok(())
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2",

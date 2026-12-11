@@ -170,14 +170,42 @@ fn outdated_marks(store: &Store) -> Result<Option<String>> {
     Ok((!outdated.is_empty()).then(|| format!("bantou: these marks were made for an older commit; check them and renew or remove them: {}.", outdated.join(", "))))
 }
 
+/// Seconds within which a second copy of the same hook event is a duplicate.
+const CLAIM_SECONDS: i64 = 5;
+
+/// Whether this copy of a hook event is the first, and so the one to answer. Copies of one event get
+/// the same input; `now` that is not a time (tests) claims every time.
+fn claim(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -> Result<bool> {
+    let Ok(at) = chrono::DateTime::parse_from_rfc3339(now) else { return Ok(true) };
+    if env.role != MONITOR {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    input.to_string().hash(&mut hasher);
+    let key = format!("hook:{event}:{:x}", hasher.finish());
+    let earlier = (at - chrono::Duration::seconds(CLAIM_SECONDS)).to_utc().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    store.forget_claims(&earlier)?;
+    store.claim_once(&key, now)
+}
+
 /// Handles one hook event and returns what to print, if anything.
 pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -> Result<Option<String>> {
-    // The monitor's own hooks carry its role. The user-wide hooks fire for it too, without the role:
-    // those say nothing, so nothing is said twice.
-    let id = input["session_id"].as_str().unwrap_or_default();
-    if env.role != MONITOR && store.session(id)?.is_some_and(|session| session.role == MONITOR) {
+    // The monitor may have two copies of each hook: its own, which carry its role, and the user-wide
+    // ones. The first copy to claim an event answers it, the other says nothing, so nothing is said
+    // twice and nothing is lost. A copy without the role lets the one with it claim first.
+    if !claim(store, event, input, env, now)? {
         return Ok(None);
     }
+    // A session once registered as the monitor stays it, whichever copy answers.
+    let id = input["session_id"].as_str().unwrap_or_default();
+    let monitor_env;
+    let env = if env.role != MONITOR && store.session(id)?.is_some_and(|session| session.role == MONITOR) {
+        monitor_env = Env { role: MONITOR.to_string(), ..env.clone() };
+        &monitor_env
+    } else {
+        env
+    };
     match event {
         "session-start" => {
             let session = register(store, input, env, now)?;
@@ -377,20 +405,25 @@ mod tests {
         // No work on the desk: nothing to say.
         assert!(handle(&store, "stop", &input, &developer(), "2030-01-01T00:00:00Z").unwrap().is_none());
         store.set_owner(&crate::model::PrRef::parse("acme/widgets#1").unwrap(), "s1").unwrap();
-        let told = handle(&store, "stop", &input, &developer(), "2030-01-01T00:00:00Z").unwrap().unwrap();
+        let told = handle(&store, "stop", &input, &developer(), "2030-01-01T00:00:10Z").unwrap().unwrap();
         assert!(told.contains("\"decision\":\"block\"") && told.contains(" wait` in the background"), "{told}");
         // A wait that looked a moment ago is running: nothing to say.
-        store.set_meta(&format!("{}s1", crate::cli::WAIT_SEEN), "2030-01-01T00:00:00Z").unwrap();
-        assert!(handle(&store, "stop", &input, &developer(), "2030-01-01T00:00:10Z").unwrap().is_none());
+        store.set_meta(&format!("{}s1", crate::cli::WAIT_SEEN), "2030-01-01T00:00:10Z").unwrap();
+        assert!(handle(&store, "stop", &input, &developer(), "2030-01-01T00:00:20Z").unwrap().is_none());
         assert!(handle(&store, "stop", &input, &developer(), "2030-01-01T00:01:00Z").unwrap().is_some());
     }
 
     #[test]
-    fn the_user_wide_hooks_say_nothing_to_the_monitor_and_never_make_it_a_developer() {
+    fn one_copy_of_a_hook_answers_and_the_monitor_stays_the_monitor() {
         let store = sample_store();
         let input = json!({ "session_id": "m1", "cwd": "/work", "source": "startup" });
+        // The monitor's own copy answers; the user-wide copy of the same event says nothing.
         assert!(handle(&store, "session-start", &input, &monitor(), "2030-01-01T00:00:00Z").unwrap().unwrap().contains("monitor"));
-        assert!(handle(&store, "session-start", &input, &developer(), "2030-01-01T00:00:00Z").unwrap().is_none());
+        assert!(handle(&store, "session-start", &input, &developer(), "2030-01-01T00:00:01Z").unwrap().is_none());
+        // With no copy of its own, the user-wide hook answers the monitor as the monitor.
+        let later = json!({ "session_id": "m1", "cwd": "/work", "stop_hook_active": false });
+        let told = handle(&store, "stop", &later, &developer(), "2030-01-01T00:01:00Z").unwrap().unwrap();
+        assert!(told.contains("wait --as monitor"), "{told}");
         store.register_session("m1", "developer", "/work", "", "t").unwrap();
         assert_eq!(store.session("m1").unwrap().unwrap().role, MONITOR);
     }
