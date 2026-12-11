@@ -93,8 +93,12 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "watch_pr",
-            description: "Start watching a pull request, optionally in a group.",
-            schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT }, "group": { "type": "string" } }), &["pr"]),
+            description: "Start watching a pull request, optionally in a group. A review someone asked the user for goes into a group of kind review.",
+            schema: object(
+                json!({ "pr": { "type": "string", "description": PR_FORMAT }, "group": { "type": "string" },
+                        "kind": { "type": "string", "enum": crate::store::GROUP_KINDS, "description": "The kind of a new group; mine when left out" } }),
+                &["pr"],
+            ),
         },
         Tool {
             name: "send_task",
@@ -185,7 +189,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "slack_due",
-            description: "The one Slack search that reads every watched channel for what is new, with its exact arguments. Call it when `bantou wait` says Slack is due or the user asks about Slack. `force` gives the search whatever the interval. Channels are added with watch_slack_channel.",
+            description: "The Slack searches that read what is new, with their exact arguments: one for the messages that mention the user, anywhere, and one for every watched channel. Call it when `bantou wait` says Slack is due or the user asks about Slack. `force` gives the searches whatever the interval. Channels are added with watch_slack_channel.",
             schema: object(json!({ "force": { "type": "boolean" } }), &[]),
         },
         Tool {
@@ -518,12 +522,14 @@ pub fn call(store: &mut Store, config: &Config, session: &str, name: &str, args:
 }
 
 /// How the monitor reads Slack: said with every `slack_due` result.
-const SLACK_HOW: &str = "Make one Slack search (public and private) with exactly the arguments in `search`. Then call \
+const SLACK_HOW: &str = "Make each Slack search (public and private) in `searches` with exactly its arguments; in the \
+mentions search put your own Slack user id (the search tool's description names it) for USER_ID. Then call \
 slack_record once per page with `seen_until` = the largest Message_ts of the page and `results` = only the result blocks \
 worth keeping, each whole and unchanged from `### Result` to `---`: those whose permalink has a thread_ts listed in \
 `linked_threads`, those with a pull request link, those that mention or answer the user, and those about a watched pull \
-request or group. Leave out everything else. The message whose Message_ts equals `latest` was recorded before. When the \
-search gives a cursor for a next page, search again with that cursor.";
+request or group. Leave out everything else. The message whose Message_ts equals `latest` was recorded before. When a \
+search gives a cursor for a next page, search again with that cursor. When a message asks the user to review a pull \
+request, watch_pr it into a group of kind review (unless it is watched already) and tell the user who asked.";
 
 /// Characters of an unlinked message returned to the monitor.
 const UNLINKED_TEXT: usize = 160;
@@ -587,15 +593,20 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
         "slack_due" => {
             let force = args.get("force").and_then(Value::as_bool) == Some(true);
             let Some(due) = store.slack_due(Utc::now(), slack, force)? else {
-                return Ok(json!({ "note": "Slack is not due, or no channel is watched (watch_slack_channel adds one)" }));
+                return Ok(json!({ "note": "Slack is not due yet; pass force to read it now" }));
             };
-            // The same filter repeated means "any of these channels", so one search reads them all.
-            let filters = due.channels.iter().map(|channel| format!("in:<#{channel}>")).collect::<Vec<_>>().join(" ");
-            let search = json!({
-                "filters": filters, "after": due.after.to_string(), "sort": "timestamp", "sort_dir": "asc",
-                "response_format": "detailed", "include_context": false, "limit": 20, "natural_language_query": "",
-            });
-            Ok(json!({ "search": search, "latest": due.latest, "linked_threads": store.linked_threads()?, "how": SLACK_HOW }))
+            let search = |keywords: Vec<String>, filters: String| {
+                json!({
+                    "keywords": keywords, "filters": filters, "after": due.after.to_string(), "sort": "timestamp", "sort_dir": "asc",
+                    "response_format": "detailed", "include_context": false, "limit": 20, "natural_language_query": "",
+                })
+            };
+            let mut searches = vec![search(vec!["<@USER_ID>".to_string()], String::new())];
+            if !due.channels.is_empty() {
+                // The same filter repeated means "any of these channels", so one search reads them all.
+                searches.push(search(Vec::new(), due.channels.iter().map(|channel| format!("in:<#{channel}>")).collect::<Vec<_>>().join(" ")));
+            }
+            Ok(json!({ "searches": searches, "latest": due.latest, "linked_threads": store.linked_threads()?, "how": SLACK_HOW }))
         }
         "slack_record" => {
             let recorded = store.record_slack(&parse_results(optional_text(args, "results"))?, optional_text(args, "seen_until"), &now())?;
@@ -783,7 +794,11 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             let id = store.add_pr(&pr, &now())?;
             let group = optional_text(args, "group");
             if !group.is_empty() {
-                store.add_to_group(store.ensure_group(group, "mine")?, id)?;
+                let kind = match optional_text(args, "kind") {
+                    "" => "mine",
+                    kind => kind,
+                };
+                store.add_to_group(store.ensure_group(group, kind)?, id)?;
             }
             // Read it at once, so it does not stand blank until the next poll.
             let read = if cfg!(test) { Ok(0) } else { crate::poller::read_now(store, config, std::slice::from_ref(&pr)) };
@@ -862,8 +877,9 @@ mod tests {
         run(&mut store, "people", json!({ "name": "Lead", "github": "lead", "note": "reviews widgets; not on Fridays" }));
         assert_eq!(run(&mut store, "people", json!({}))["people"][0]["note"], "reviews widgets; not on Fridays");
         let due = run(&mut store, "slack_due", json!({}));
-        assert_eq!(due["search"]["filters"], "in:<#C1> in:<#C2>");
-        assert_eq!((due["search"]["response_format"].as_str(), due["search"]["sort_dir"].as_str()), (Some("detailed"), Some("asc")));
+        assert_eq!(due["searches"][0]["keywords"][0], "<@USER_ID>");
+        assert_eq!(due["searches"][1]["filters"], "in:<#C1> in:<#C2>");
+        assert_eq!((due["searches"][1]["response_format"].as_str(), due["searches"][1]["sort_dir"].as_str()), (Some("detailed"), Some("asc")));
         let results = "### Result 1 of 2\nChannel: #team (ID: C1)\nFrom: Lead (ID: U9) \nMessage_ts: 4070908800.000100\n\
 Permalink: [link](https://slack.example/archives/C1/p4070908800000100)\nText: \n> https://github.com/acme/widgets/pull/1 merge it after the release\n\n---\n\n\
 ### Result 2 of 2\nChannel: #team (ID: C1)\nFrom: Lead (ID: U9) \nMessage_ts: 4070908900.000100\n\

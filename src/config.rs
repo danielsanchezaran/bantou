@@ -49,17 +49,15 @@ impl Schedule {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Slack {
-    /// Minutes between reads of a channel that had a message in the last two hours.
-    pub active_minutes: i64,
-    /// Minutes between reads of a quiet channel; zero means only when the user asks.
-    pub idle_minutes: i64,
+    /// Minutes between reads of the user's mentions and the watched channels; zero means only when asked.
+    pub minutes: i64,
     /// Hours before the same person may be pinged again about the same pull request.
     pub ping_cooldown_hours: i64,
 }
 
 impl Default for Slack {
     fn default() -> Self {
-        Self { active_minutes: 30, idle_minutes: 0, ping_cooldown_hours: 24 }
+        Self { minutes: 30, ping_cooldown_hours: 24 }
     }
 }
 
@@ -133,15 +131,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             gh: "gh".to_string(),
-            discover: vec![
-                Discover { query: "is:pr is:open author:@me".to_string(), group: String::new(), kind: default_kind() },
-                Discover {
-                    // Requests to the user in person; requests to a whole team are left out.
-                    query: "is:pr is:open user-review-requested:@me".to_string(),
-                    group: "To review".to_string(),
-                    kind: "review".to_string(),
-                },
-            ],
+            // Review requests on GitHub are not discovered: default reviewers get too many. A review is
+            // added when someone asks for it on Slack, or when the user asks.
+            discover: vec![Discover { query: "is:pr is:open author:@me".to_string(), group: String::new(), kind: default_kind() }],
             schedule: Schedule::default(),
             slack: Slack::default(),
             merge: Merge::default(),

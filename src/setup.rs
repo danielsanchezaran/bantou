@@ -178,10 +178,8 @@ pub fn interview(input: &mut impl BufRead, output: &mut impl Write, current: Con
         yes(&ask(input, output, "Do you approve each reply on GitHub before it is posted? (y/n)", if config.reply.approve_github { "y" } else { "n" })?);
     config.reply.approve_slack =
         yes(&ask(input, output, "Do you approve each Slack post before it is sent? (y/n)", if config.reply.approve_slack { "y" } else { "n" })?);
-    config.slack.active_minutes =
-        ask(input, output, "Minutes between Slack reads while a channel is active", &config.slack.active_minutes.to_string())?.parse().context("a number of minutes")?;
-    config.slack.idle_minutes =
-        ask(input, output, "Minutes between Slack reads while it is quiet (0 = only when you ask)", &config.slack.idle_minutes.to_string())?.parse().context("a number of minutes")?;
+    config.slack.minutes =
+        ask(input, output, "Minutes between Slack reads (0 = only when you ask)", &config.slack.minutes.to_string())?.parse().context("a number of minutes")?;
     config.slack.ping_cooldown_hours =
         ask(input, output, "Hours before the same person may be pinged again about a pull request", &config.slack.ping_cooldown_hours.to_string())?.parse().context("a number of hours")?;
     Ok(config)
@@ -223,7 +221,7 @@ mod tests {
 
     #[test]
     fn the_interview_keeps_defaults_and_takes_answers() {
-        let answers = "1-5\n8-20\n\nmerge\ny\n10\n1-5\n9-17\nn\n\n\n0\n\n";
+        let answers = "1-5\n8-20\n\nmerge\ny\n10\n1-5\n9-17\nn\n\n0\n\n";
         let mut shown = Vec::new();
         let config = interview(&mut answers.as_bytes(), &mut shown, Config::default()).unwrap();
         assert_eq!((config.schedule.days.clone(), config.schedule.start_hour, config.schedule.end_hour), (vec![1, 2, 3, 4, 5], 8, 20));
@@ -231,7 +229,7 @@ mod tests {
         assert_eq!((config.merge.method.as_str(), config.merge.lgtm_counts, config.merge.wait_minutes), ("merge", true, 10));
         assert_eq!((config.merge.window.start_hour, config.merge.window.end_hour), (9, 17));
         assert_eq!((config.reply.approve_github, config.reply.approve_slack), (false, true));
-        assert_eq!((config.slack.active_minutes, config.slack.idle_minutes, config.slack.ping_cooldown_hours), (30, 0, 24));
+        assert_eq!((config.slack.minutes, config.slack.ping_cooldown_hours), (0, 24));
         // What is written can be read back.
         let text = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);

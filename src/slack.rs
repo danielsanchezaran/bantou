@@ -16,8 +16,6 @@ use crate::store::Store;
 
 /// Characters of a Slack message the desk keeps; the link leads to the rest.
 const KEPT_TEXT: usize = 500;
-/// The channels count as active for this long after their last message.
-const ACTIVE_HOURS: i64 = 2;
 /// How far back the first read of Slack goes.
 const FIRST_READ_HOURS: i64 = 2;
 
@@ -198,21 +196,14 @@ impl Store {
         Ok(rows)
     }
 
-    /// The search to make now, if one is due. After a recent message the channels are read every
-    /// `active_minutes`, otherwise every `idle_minutes` (never, when that is zero); `force` asks regardless.
+    /// The reads to make now, if they are due: every `minutes` (never, when that is zero); `force` asks regardless.
+    /// The user's mentions are read every time, the watched channels when there are any.
     pub fn slack_due(&self, now: DateTime<Utc>, slack: &config::Slack, force: bool) -> Result<Option<Due>> {
         let channels = self.channels()?;
-        if channels.is_empty() {
-            return Ok(None);
-        }
-        let time = |key: &str| -> Result<Option<DateTime<Utc>>> {
-            Ok(self.meta(key)?.and_then(|text| DateTime::parse_from_rfc3339(&text).ok()).map(|time| time.with_timezone(&Utc)))
-        };
-        let active = time("slack_last_message_at")?.is_some_and(|at| now - at < Duration::hours(ACTIVE_HOURS));
-        let minutes = if active { slack.active_minutes } else { slack.idle_minutes };
-        let is_due = match time("slack_checked_at")? {
+        let checked = self.meta("slack_checked_at")?.and_then(|text| DateTime::parse_from_rfc3339(&text).ok());
+        let is_due = match checked {
             None => true,
-            Some(checked) => minutes > 0 && now - checked >= Duration::minutes(minutes),
+            Some(checked) => slack.minutes > 0 && now - checked.with_timezone(&Utc) >= Duration::minutes(slack.minutes),
         };
         if !force && !is_due {
             return Ok(None);
@@ -301,7 +292,6 @@ impl Store {
         self.set_meta("slack_checked_at", now)?;
         if seconds(&latest) > seconds(&before) {
             self.set_meta("slack_latest_ts", &latest)?;
-            self.set_meta("slack_last_message_at", &time_of(&latest))?;
         }
         Ok(recorded)
     }
@@ -566,11 +556,11 @@ Permalink: [link](https://slack.example/archives/C2/p1893553300000300)\nText: \n
     }
 
     #[test]
-    fn slack_is_read_often_after_a_message_and_rarely_when_quiet() {
+    fn slack_is_read_every_interval_and_when_asked() {
         let store = sample_store();
-        let slack = config::Slack { active_minutes: 10, idle_minutes: 60, ping_cooldown_hours: 24 };
-        // No channel is watched: nothing to read.
-        assert!(store.slack_due(at("2030-01-02T07:00:00Z"), &slack, true).unwrap().is_none());
+        let slack = config::Slack { minutes: 10, ping_cooldown_hours: 24 };
+        // No channel is watched: the mentions are still read.
+        assert!(store.slack_due(at("2030-01-02T07:00:00Z"), &slack, false).unwrap().unwrap().channels.is_empty());
         store.watch_channel("C1", "team").unwrap();
         store.watch_channel("C2", "").unwrap();
         // Never read: due, starting two hours back, one search for both channels.
@@ -580,15 +570,11 @@ Permalink: [link](https://slack.example/archives/C2/p1893553300000300)\nText: \n
         store.record_slack(&[], "1893567000.000100", "2030-01-02T06:50:00Z").unwrap();
         assert_eq!(store.slack_due(at("2030-01-02T07:00:00Z"), &slack, false).unwrap().unwrap().after, 1893567000);
         store.record_slack(&[message("1893567600.000100", "", "hello")], "", "2030-01-02T07:00:00Z").unwrap();
-        // The message is from 07:00, so Slack is active: not due after 5 minutes, due after 10.
+        // Read at 07:00: not due after 5 minutes, due after 10.
         assert!(store.slack_due(at("2030-01-02T07:05:00Z"), &slack, false).unwrap().is_none());
         let due = store.slack_due(at("2030-01-02T07:10:00Z"), &slack, false).unwrap().unwrap();
         assert_eq!((due.after, due.latest.as_str()), (1893567600, "1893567600.000100"));
-        // Read again with nothing new: three hours later Slack is quiet and waits the long interval.
-        store.record_slack(&[], "", "2030-01-02T10:00:00Z").unwrap();
-        assert!(store.slack_due(at("2030-01-02T10:30:00Z"), &slack, false).unwrap().is_none());
-        assert!(store.slack_due(at("2030-01-02T11:00:00Z"), &slack, false).unwrap().is_some());
-        let never = config::Slack { idle_minutes: 0, ..slack };
+        let never = config::Slack { minutes: 0, ..slack };
         assert!(store.slack_due(at("2030-01-03T11:00:00Z"), &never, false).unwrap().is_none());
         assert!(store.slack_due(at("2030-01-03T11:00:00Z"), &never, true).unwrap().is_some());
     }

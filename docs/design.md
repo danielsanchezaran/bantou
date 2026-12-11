@@ -371,12 +371,14 @@ GitHub, so a reply is read for content, not only counted.
 **Reading Slack.** The desk holds no Slack token: the monitor reads through its own connector.
 Because every read costs tokens, the desk makes each one as small as it can:
 
-1. `bantou wait` wakes the monitor only when a read is due: `active_minutes` (10) after the last
-   read while the channels had a message in the last two hours, `idle_minutes` (60) otherwise, and
-   only inside the schedule.
-2. `slack_due` returns the exact arguments of one search that covers every watched channel
-   (repeated `in:` filters mean "any of these") and asks only for messages after the newest one
-   already read.
+1. `bantou wait` wakes the monitor only when a read is due: `minutes` (30) after the last read,
+   only inside the schedule, or at once when someone acts on a pull request that has a linked
+   Slack thread.
+2. `slack_due` returns the exact arguments of two searches: the messages that mention the user,
+   anywhere, and every watched channel (repeated `in:` filters mean "any of these"); both ask only
+   for messages after the newest one already read. A message that asks the user for a review
+   adds that pull request to a review group. Review requests on GitHub alone add nothing: a
+   default reviewer gets too many.
 3. The monitor hands to `slack_record` only the result blocks worth keeping, unchanged: threads
    already linked, messages with a pull request link, messages to the user, and messages about a
    watched pull request or group. The rest it leaves out; `seen_until` still moves the watermark.

@@ -57,7 +57,7 @@ pub fn wait(store: &Store, config: &Config, caller: &Caller, timeout: u64) -> Re
             if store.monitor_has_news()? {
                 let slack = if config.schedule.is_open(chrono::Local::now()) && store.news_on_linked_pr()? {
                     ", then slack_due with force (a PR with a Slack thread moved)"
-                } else if slack_due(config.slack.active_minutes / 2)? {
+                } else if slack_due(config.slack.minutes / 2)? {
                     ", then slack_due"
                 } else {
                     ""
