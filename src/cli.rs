@@ -114,8 +114,30 @@ pub fn task_list(store: &mut Store, caller: &Caller, all: bool) -> Result<String
     if out.is_empty() {
         return Ok("no task messages\n".to_string());
     }
-    out.push_str("answer or ask back: bantou task reply <id> \"<text>\"   finished: add --done\n");
+    out.push_str("answer or ask back: bantou task reply <id> \"<text>\"   finished: add --done   long text: --file <path> or stdin\n");
     Ok(out)
+}
+
+/// The text of a reply: the argument, or `-` or (with no argument and no `--done`) stdin, or the file.
+/// Text that is exactly an unexpanded `$(...)` is refused: the shell did not run it (single quotes).
+pub fn reply_text(text: &str, file: Option<&std::path::Path>, done: bool, stdin: &mut dyn std::io::Read) -> Result<String> {
+    let mut read = |source: &mut dyn std::io::Read| -> Result<String> {
+        let mut buffer = String::new();
+        source.read_to_string(&mut buffer).context("could not read the reply")?;
+        Ok(buffer)
+    };
+    let text = match (file, text) {
+        (Some(_), text) if !text.is_empty() => bail!("give the reply as text or as --file, not both"),
+        (Some(path), _) => std::fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))?,
+        (None, "-") => read(stdin)?,
+        (None, "") if !done && !std::io::IsTerminal::is_terminal(&std::io::stdin()) => read(stdin)?,
+        (None, text) => text.to_string(),
+    };
+    let trimmed = text.trim();
+    if trimmed.starts_with("$(") && trimmed.ends_with(')') && !trimmed[2..trimmed.len() - 1].contains('\n') {
+        bail!("the reply is the unexpanded `{trimmed}`: the shell did not run it (single quotes?). Use --file <path>, or pipe the text to stdin");
+    }
+    Ok(text)
 }
 
 /// Adds the caller's message to a thread; `done` closes it.
@@ -171,6 +193,24 @@ mod tests {
 
     fn named(store: &Store, name: &str) -> Caller {
         caller(store, Some(name)).unwrap()
+    }
+
+    #[test]
+    fn a_reply_comes_from_text_a_file_or_stdin_and_an_unexpanded_substitution_is_refused() {
+        let mut empty: &[u8] = b"";
+        assert_eq!(reply_text("hi", None, false, &mut empty).unwrap(), "hi");
+        assert_eq!(reply_text("-", None, false, &mut &b"from a pipe\nline 2"[..]).unwrap(), "from a pipe\nline 2");
+        let path = std::env::temp_dir().join(format!("bantou-reply-{}.md", std::process::id()));
+        std::fs::write(&path, "from a file\n").unwrap();
+        assert_eq!(reply_text("", Some(&path), false, &mut empty).unwrap(), "from a file\n");
+        assert!(reply_text("text", Some(&path), false, &mut empty).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(reply_text("", Some(&path), false, &mut empty).is_err());
+        let refused = reply_text("$(cat file.md)", None, false, &mut empty).unwrap_err().to_string();
+        assert!(refused.contains("unexpanded") && refused.contains("--file"), "{refused}");
+        assert!(reply_text("-", None, false, &mut &b"$(cat x)\n"[..]).is_err());
+        // Text that merely contains a substitution is the writer's own.
+        assert!(reply_text("run $(cat x) now", None, false, &mut empty).is_ok());
     }
 
     #[test]

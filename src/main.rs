@@ -210,8 +210,12 @@ enum TaskCommand {
     /// Answer or ask back in a task thread
     Reply {
         id: i64,
+        /// The reply; `-` reads it from stdin. Without text, a pipe on stdin or `--file` gives it
         #[arg(default_value = "")]
         text: String,
+        /// Read the reply from this file (for long or multi-line text; shell quoting cannot spoil it)
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
         /// Close the task as done
         #[arg(long)]
         done: bool,
@@ -345,7 +349,8 @@ fn main() -> Result<()> {
             let caller = cli::caller(&store, named)?;
             print!("{}", cli::task_list(&mut store, &caller, all)?);
         }
-        Command::Task { command: TaskCommand::Reply { id, text, done } } => {
+        Command::Task { command: TaskCommand::Reply { id, text, file, done } } => {
+            let text = cli::reply_text(&text, file.as_deref(), done, &mut std::io::stdin())?;
             cli::task_reply(&store, &cli::caller(&store, named)?, id, &text, done)?;
         }
         Command::Task { command: TaskCommand::New { text, pr, kind, to } } => {

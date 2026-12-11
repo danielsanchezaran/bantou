@@ -268,7 +268,7 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
                 let name = (!env.agent.is_empty()).then(|| {
                     format!(
                         "bantou: on the desk you are `{0}`. Run every bantou command with BANTOU_SESSION={0} in its environment. \
-                         Never post on GitHub or Slack yourself: replies go back with `bantou task reply`, and the monitor posts them.",
+                         Never post on GitHub or Slack yourself: replies go back with `bantou task reply <id> \"<text>\"` (long text: `--file <path>` or stdin, never `$(...)` in single quotes), and the monitor posts them.",
                         session.name
                     )
                 });
@@ -371,7 +371,7 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
                  you as tasks. Keep `bantou wait` running in the background; when it returns it prints your task messages; answer them and start it again. \
                  Tell the monitor what it must know about this pull request with `bantou note {pr} \"<text>\"`. \
                  Do not post comments or replies on it yourself: when the monitor asks for a reply, send the text back with \
-                 `bantou task reply`; the monitor posts it after the user approves."
+                 `bantou task reply <id> \"<text>\"` (long text: `--file <path>` or stdin); the monitor posts it after the user approves."
             );
             Ok(Some(json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": context } }).to_string()))
         }
