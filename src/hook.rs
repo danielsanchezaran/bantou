@@ -151,8 +151,8 @@ fn silent_tasks(store: &Store, now: &str) -> Result<Option<String>> {
         .collect();
     Ok((!silent.is_empty()).then(|| {
         format!(
-            "bantou: no answer for {TASK_SILENT_MINUTES} minutes or more: {}. A session that is not running reads nothing; tell the user, \
-             or send the work to a running session.",
+            "bantou: no answer for {TASK_SILENT_MINUTES} minutes or more, and the session has not read the task or has done nothing since: {}. \
+             A session that is not running reads nothing; tell the user, or send the work to a running session.",
             silent.join(", ")
         )
     }))
@@ -296,6 +296,8 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": context } }).to_string()
         })),
         "post-tool-use" => {
+            // A session that uses tools is at work, so its read tasks are not silent.
+            store.touch_session(input["session_id"].as_str().unwrap_or_default(), now)?;
             let command = input["tool_input"]["command"].as_str().unwrap_or_default();
             if !command.contains("gh pr create") {
                 return Ok(None);

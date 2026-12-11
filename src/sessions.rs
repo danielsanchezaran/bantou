@@ -132,6 +132,12 @@ impl Store {
         self.session(name)?.context("the session was just stored")
     }
 
+    /// Records that a session is at work, without changing anything else about it.
+    pub fn touch_session(&self, id: &str, now: &str) -> Result<()> {
+        self.conn.execute("UPDATE session SET last_seen = ?2 WHERE id = ?1", params![id, now])?;
+        Ok(())
+    }
+
     pub fn end_session(&self, id: &str, now: &str) -> Result<()> {
         self.conn.execute("UPDATE session SET ended_at = ?2 WHERE id = ?1", params![id, now])?;
         Ok(())
@@ -323,12 +329,15 @@ impl Store {
     /// The task mark of every pull request that has an open task sent by the monitor or the desk.
     /// Open tasks whose last message is the monitor's and older than `before`: the session has not
     /// answered, read or not. Each is `(task, session name, pull request, sent at, read)`.
+    /// Open tasks whose last message is the monitor's and older than `before`, and that are either unread
+    /// or with a session that has done nothing since `before` (stopped, or gone).
     pub fn unanswered_tasks(&self, before: &str) -> Result<Vec<(i64, String, String, String, bool)>> {
         let mut statement = self.conn.prepare(
             "SELECT t.id, COALESCE(s.name, t.to_session), t.pr, m.at, m.read_at != '' FROM task t \
              JOIN task_msg m ON m.id = (SELECT MAX(id) FROM task_msg WHERE task_id = t.id) \
              LEFT JOIN session s ON s.id = t.to_session \
-             WHERE t.status = 'open' AND t.kind != 'notice' AND m.from_session = 'monitor' AND m.at < ?1 ORDER BY m.at",
+             WHERE t.status = 'open' AND t.kind != 'notice' AND m.from_session = 'monitor' AND m.at < ?1 \
+             AND NOT (m.read_at != '' AND s.ended_at = '' AND s.last_seen >= ?1) ORDER BY m.at",
         )?;
         let rows = statement
             .query_map(params![before], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
