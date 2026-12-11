@@ -54,6 +54,8 @@ enum Command {
     },
     /// Search GitHub for pull requests to watch, as configured
     Discover,
+    /// Print the guide to working with the desk (docs/workflow.md)
+    Guide,
     /// Serve the desk's tools to the monitor session over standard input and output
     Mcp {
         /// How this session is named in what it writes
@@ -284,6 +286,7 @@ fn main() -> Result<()> {
             }
         }
         Command::Poll { once: false } => poller::run(&mut store, &config)?,
+        Command::Guide => print!("{}", include_str!("../docs/workflow.md")),
         Command::Discover => println!("{} new pull requests", poller::discover(&store, &config)?),
         Command::Pr { command: PrCommand::Add { prs, group } } => {
             let now = poller::now();

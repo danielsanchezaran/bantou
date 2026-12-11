@@ -1,0 +1,130 @@
+# Working with bantou
+
+For someone who has never seen it. The monitor Claude on your desk can answer questions from this
+page: ask it "how do I use this?". `bantou guide` prints the page.
+
+## What it is
+
+- **One desk**: a terminal window with a board of your pull requests, an inbox of what needs you,
+  and a chat.
+- **One monitor**: a Claude Code session beside the board. It reads what happens on your pull
+  requests, tells you what matters, drafts replies and posts them after your go. It never writes
+  code.
+- **Developer sessions**: your other Claude Code sessions. The one that opened a pull request owns
+  it and does the code work when the monitor sends it a task.
+
+You talk to the monitor; it talks to the sessions. You never copy session ids.
+
+## First start
+
+1. Needs: Rust, the GitHub CLI `gh` (logged in), Claude Code (logged in).
+2. `cargo install --path .`, then `bantou install` (adds the hooks to Claude Code; `bantou uninstall`
+   removes them).
+3. `bantou up` (or `bantou desk --chat` for one window). With no config yet, it asks the setup
+   questions first: watch days and hours, merge rules, which posts need your approval, Slack.
+   `bantou init` asks them again later.
+4. Add pull requests by asking the monitor ("watch owner/repo#12 and #13, merge 12 first"), or by
+   hand: `bantou pr add owner/repo#12 --group "my topic"`. Pull requests you open, and reviews asked
+   of you, are found by themselves.
+
+Try it without consequences: `bantou --dry-run up`. Nothing leaves the desk; `bantou tried` lists
+what the monitor would have done.
+
+## Reading the board
+
+One coloured light per pull request, GitHub's colours: green open, yellow checks running, red failed
+or conflicting, grey draft, bright green ✔ ready to merge, purple merged.
+
+| Mark | Meaning |
+|---|---|
+| `▶` | your move: something waits for you |
+| `·` | waiting on others (a reviewer, a session, CI) |
+| spinner | a session is working on a task for this pull request (yellow: not read yet, cyan: in work) |
+| `◆n` | n inbox items need you |
+| `•n` | n events you have not seen |
+| `●` | the light |
+
+Select a row: the **details** show the monitor's summary (what you need to know or do), then the
+open inbox items about it. Under it is **the conversation** about that row: type to the monitor
+about exactly that pull request or group, and it answers there. The **inbox** ("Needs you") lists
+decisions, posts to approve and merge questions.
+
+| Key | Does |
+|---|---|
+| `↑` `↓`, `←` `→` | move, change tab |
+| `t` | type to the monitor about the selected row |
+| `i` | go to the inbox and back; there `1`–`9` choose an answer, `t` types one, `x` drops the item |
+| `m` | change the merge mode of the pull request: `M` manual, `?` ask, `A` auto |
+| `PgUp` `PgDn` | scroll the conversation |
+| `F2` | move the keys between the board and Claude Code (`c` also goes there) |
+| `Enter` | fold a group, or mark a pull request's events as seen |
+| `q` | quit |
+
+## A day's loop
+
+1. Something happens on a pull request: a review, a comment, a failed check, a push to its base.
+   The poller sees it without any model.
+2. The monitor is woken and judges it: whose move is it, does it matter. Code work goes to the
+   owning session as a task; a question for you goes to the inbox.
+3. The session fixes and pushes, then replies to the monitor with the commit.
+4. The monitor drafts the reply to the reviewer, shows it in the inbox, and posts it after your go.
+5. When the turn is the reviewer's, the monitor asks them to review again.
+6. When a pull request is ready, the monitor asks you ("merge?") or merges, by the mode you set. It
+   merges only on your go for that exact commit.
+
+Slack, when connected, is read by the monitor through Claude's own connector: threads that name a
+watched pull request are tied to it, and what people decide there is kept with their words.
+
+## Developer sessions
+
+- `bantou install` puts the hooks in Claude Code. After that every session registers itself, and the
+  one that runs `gh pr create` owns the pull request.
+- A session is told when a task waits, and keeps `bantou wait` running in the background to hear
+  tasks while idle. It reads them with `bantou task list`.
+- It answers with `bantou task reply <id> "text"`, or `--file <path>` for long text, or text on
+  stdin. `--done` closes the task. Never `$(...)` in single quotes: the desk refuses it.
+- It asks the owner something with `bantou task new --pr owner/repo#12 "question"`, and tells the
+  monitor a fact with `bantou note owner/repo#12 "text"`.
+- **A session never posts on GitHub or Slack.** It sends the text back; the monitor posts it after
+  your approval.
+- Tasks close by themselves: a question when it is answered, a notice when it is read, a fix when
+  its reply names a commit that becomes the head, any task when the pull request merges or closes.
+
+## Standing words
+
+Tell the monitor once and it keeps the rule, on the desk as a mark you can see:
+
+- "Reply to reviewers on this pull request without asking" (posting, per pull request, group or
+  everything).
+- "Merge this when it is approved and the checks pass" (a go with a condition).
+- "Drive this set of pull requests": the monitor sends the fixes, answers reviewers and re-requests
+  review until each is ready, and asks you only for what is yours.
+
+Your own long-lived rules (when to merge, whom to ask, how to write) go in `monitor.md` in your
+config folder (`~/.config/bantou/monitor.md`). The monitor reads it after the built-in rules, and it
+wins over them. Repositories can bring their own review rules; without them `rules/default.md`
+applies.
+
+## Codex and other agents
+
+`bantou install --codex` adds the same hooks to Codex (trust them in `/hooks`). An agent without
+hooks joins by hand: `bantou join <name>`, `BANTOU_SESSION=<name>` in its environment, and
+`bantou task list` before and after each piece of work. See the README.
+
+## When something is wrong
+
+- **A conversation box says "thinking" for ever**: the monitor answered in the chat pane instead of
+  on the desk. Its answer must go to the same row with `say`. The monitor's stop hook now blocks until
+  it does; if it persists, tell the monitor to answer with `say` on that row.
+- **A summary looks old**: the monitor's stop hook names summaries older than what changed (an event,
+  a task message, a closed item, a conversation line). Ask the monitor to renew it.
+- **A session does not receive tasks**: it needs the hooks (`bantou install`, then a new session)
+  and a running `bantou wait`. `bantou task list` shows what waits for it; a task with no answer
+  for 15 minutes is named to the monitor.
+- **The monitor role**: the monitor is the Claude Code that `bantou desk --chat` or `bantou up`
+  starts. In another shell, pass `--as monitor`, for example `bantou wait --as monitor`.
+- **No config**: with no `config.toml`, `bantou up` and `bantou desk` ask the questions on a
+  terminal, and otherwise run on defaults (every day, all hours) and say so. Run `bantou init`, then
+  restart the poller.
+- **The board is behind**: the footer shows when GitHub was last read; `bantou poll --once` reads
+  now.

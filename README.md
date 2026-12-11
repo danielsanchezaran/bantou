@@ -39,7 +39,9 @@ rules and policies are configured outside it.
 
 The poller, the board, the merge questions and the notices use no model. The design, with the
 reasons, is in [docs/design.md](docs/design.md); what was asked for and where it stands is in
-[docs/requirements.md](docs/requirements.md).
+[docs/requirements.md](docs/requirements.md). How to work with it day to day is in
+[docs/workflow.md](docs/workflow.md); `bantou guide` prints it, and the monitor answers "how do I
+use this?" from it.
 
 ## Marks
 
