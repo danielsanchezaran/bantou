@@ -86,14 +86,21 @@ fn needs_span(count: usize) -> Span<'static> {
     }
 }
 
+/// The frames of the symbol of a pull request a session is working on.
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
 fn pr_line(item: &PrItem) -> Line<'static> {
     // Whose move it is comes first; the light after it is GitHub's state, which says nothing about that.
-    let turn = if item.is_yours() {
-        Span::styled("▶ ", Style::new().fg(ORANGE).add_modifier(Modifier::BOLD))
-    } else if item.is_theirs() {
-        Span::styled("· ", Style::new().fg(Color::DarkGray))
-    } else {
-        Span::raw("  ")
+    // An open inbox item is the user's move; otherwise a task with a session spins (yellow until the
+    // session has read it, cyan while it works on it); otherwise the agent's turn mark decides.
+    let frame = SPINNER[(Utc::now().timestamp_millis() / 100) as usize % SPINNER.len()];
+    let turn = match item.task {
+        _ if item.needs_you > 0 => Span::styled("▶ ", Style::new().fg(ORANGE).add_modifier(Modifier::BOLD)),
+        Some(TaskMark::Sent) => Span::styled(format!("{frame} "), Style::new().fg(Color::Yellow)),
+        Some(TaskMark::InWork) => Span::styled(format!("{frame} "), Style::new().fg(Color::Cyan)),
+        None if item.is_yours() => Span::styled("▶ ", Style::new().fg(ORANGE).add_modifier(Modifier::BOLD)),
+        None if item.is_theirs() => Span::styled("· ", Style::new().fg(Color::DarkGray)),
+        None => Span::raw("  "),
     };
     let mut spans = vec![turn, light_span(item.light), Span::raw(" "), mode_span(&item.merge_mode), Span::raw(" ")];
     spans.push(Span::styled(format!("{:<14}", short(&item.pr)), Style::new().add_modifier(Modifier::BOLD)));
@@ -101,12 +108,6 @@ fn pr_line(item: &PrItem) -> Line<'static> {
     if item.open_points > 0 {
         // Review points raised and not settled yet.
         spans.push(Span::styled(format!(" ▲{}", item.open_points), Style::new().fg(Color::Yellow)));
-    }
-    // A task with a session: yellow until that session has read it, cyan while it works on it.
-    match item.task {
-        Some(TaskMark::Sent) => spans.push(Span::styled(" ⇢", Style::new().fg(Color::Yellow))),
-        Some(TaskMark::InWork) => spans.push(Span::styled(" ⇄", Style::new().fg(Color::Cyan))),
-        None => {}
     }
     spans.push(news_span(item.news));
     if let Some(waiting) = item.waiting.filter(|waiting| waiting.is_stale() && item.light != Light::Ready) {
@@ -614,6 +615,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Span::styled(" your move   ", dim),
         Span::styled("·", dim),
         Span::styled(" waiting on others   ", dim),
+        Span::styled("⠹", Style::new().fg(Color::Cyan)),
+        Span::styled(" a session is working on it   ", dim),
         Span::styled("◆n", Style::new().fg(ORANGE).add_modifier(Modifier::BOLD)),
         Span::styled(" questions for you in the inbox   ", dim),
         Span::styled("•n", Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD)),
@@ -825,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn a_task_with_a_session_shows_whether_it_was_read() {
+    fn a_task_with_a_session_spins_yellow_until_read_and_cyan_while_worked_on() {
         let mut store = sample_store();
         let pr = crate::model::PrRef::parse("acme/widgets#3").unwrap();
         store.register_session("dev-id", "developer", "/work/widgets", "", "t").unwrap();
@@ -833,13 +836,19 @@ mod tests {
         store.add_task("fix", "acme/widgets#3", crate::sessions::MONITOR, "dev-id", "Fix the failing check.", "t").unwrap();
         let mut app = App::new();
         app.refresh(&store).unwrap();
-        assert!(screen(&app).contains("widgets#3      ⇢"), "{}", screen(&app));
+        let colour_of_row = |app: &App| {
+            let row = app.rows.iter().find_map(|row| match row {
+                Row::Pr(item) if item.pr == pr => Some(pr_line(item)),
+                _ => None,
+            });
+            let first = row.expect("the row is on the board").spans[0].clone();
+            assert!(SPINNER.contains(&first.content.trim()), "{first:?}");
+            first.style.fg
+        };
+        assert_eq!(colour_of_row(&app), Some(Color::Yellow));
         store.take_messages("dev-id", "t").unwrap();
-        for _ in 0..3 {
-            app.on_key(&store, KeyCode::Down).unwrap();
-        }
-        let text = screen(&app);
-        assert!(text.contains("widgets#3      ⇄"), "{text}");
+        app.refresh(&store).unwrap();
+        assert_eq!(colour_of_row(&app), Some(Color::Cyan));
     }
 
     #[test]
