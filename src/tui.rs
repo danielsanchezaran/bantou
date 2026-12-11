@@ -311,8 +311,8 @@ impl App {
             return Ok(());
         }
         match key {
-            KeyCode::Down | KeyCode::Char('j') => self.item_selected = (self.item_selected + 1).min(self.items.len().saturating_sub(1)),
-            KeyCode::Up | KeyCode::Char('k') => self.item_selected = self.item_selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.item_selected = (self.item_selected + 1) % self.items.len().max(1),
+            KeyCode::Up | KeyCode::Char('k') => self.item_selected = (self.item_selected + self.items.len().max(1) - 1) % self.items.len().max(1),
             KeyCode::Char('i') | KeyCode::Esc => self.pane = Pane::Board,
             KeyCode::Char('t') => self.input = Some(String::new()),
             KeyCode::Char('x') => {
@@ -368,8 +368,9 @@ impl App {
             KeyCode::Char('t') if !self.focus.is_empty() => self.input = Some(String::new()),
             KeyCode::Char('q') => return Ok(false),
             KeyCode::Char('i') if !self.items.is_empty() => self.pane = Pane::Inbox,
-            KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1)),
-            KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
+            // The list wraps around: down from the last row is the first, up from the first is the last.
+            KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1) % self.rows.len().max(1),
+            KeyCode::Up | KeyCode::Char('k') => self.selected = (self.selected + self.rows.len().max(1) - 1) % self.rows.len().max(1),
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => self.switch(1),
             KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => self.switch(Tab::ALL.len() - 1),
             KeyCode::Char(digit @ '1'..='4') => {
@@ -791,6 +792,12 @@ mod tests {
         let Row::Pr(item) = &app.rows[1] else { panic!("expected a pull request") };
         assert_eq!(item.merge_mode, "auto");
         assert!(app.details.iter().any(|line| line.to_string().contains("Change 1")));
+        // The list wraps around at both ends.
+        app.selected = 0;
+        app.on_key(&store, KeyCode::Up).unwrap();
+        assert_eq!(app.selected, app.rows.len() - 1);
+        app.on_key(&store, KeyCode::Down).unwrap();
+        assert_eq!(app.selected, 0);
         app.on_key(&store, KeyCode::Char('2')).unwrap();
         assert_eq!(app.tab, Tab::Review);
         assert!(screen(&app).contains("widgets#4"));
