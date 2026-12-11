@@ -254,11 +254,12 @@ CREATE TABLE forgotten (repo TEXT NOT NULL, number INTEGER NOT NULL, PRIMARY KEY
 CREATE TABLE desk_msg (
   id INTEGER PRIMARY KEY,
   target TEXT NOT NULL,
-  by TEXT NOT NULL,
   text TEXT NOT NULL,
   at TEXT NOT NULL,
   delivered INTEGER NOT NULL DEFAULT 0
 );
+"#, r#"
+ALTER TABLE desk_msg ADD COLUMN by TEXT NOT NULL DEFAULT 'user';
 "#];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.

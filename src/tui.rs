@@ -193,6 +193,8 @@ pub struct App {
     pub details: Vec<Line<'static>>,
     /// The conversation with the agent about the selected pull request or group.
     pub conversation: Vec<Line<'static>>,
+    /// The last error of a key or a read, shown in the footer until a read succeeds.
+    pub error: String,
     pub last_poll: String,
     /// What the board last told the store is selected.
     focus: String,
@@ -214,6 +216,7 @@ impl App {
             input: None,
             details: Vec::new(),
             conversation: Vec::new(),
+            error: String::new(),
             last_poll: String::new(),
             focus: String::new(),
             chat: None,
@@ -557,6 +560,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
         ]),
         (None, Pane::Inbox) => Line::from(Span::styled(" ↑↓ move  1-9 choose  t type  x drop  i back to board", Style::new().fg(Color::DarkGray))),
         (None, Pane::Chat) => Line::from(Span::styled(" F2 back to the board  shift+PgUp/PgDn scroll  every other key goes to claude", Style::new().fg(Color::DarkGray))),
+        (None, Pane::Board) if !app.error.is_empty() => {
+            Line::from(Span::styled(format!(" error: {}", app.error), Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)))
+        }
         (None, Pane::Board) => {
             let poll = if app.last_poll.is_empty() { "never".to_string() } else { local_time(&app.last_poll) };
             let chat = if app.chat.is_some() { "F2 claude  " } else { "" };
@@ -656,8 +662,13 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, store: &Store, monitor: Opt
             redraw = true;
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if !on_chat_key(&mut app, key, (rows / 2) as isize)? && !app.on_key(store, key.code)? {
-                        return Ok(());
+                    if !on_chat_key(&mut app, key, (rows / 2) as isize)? {
+                        // A failing key or read is shown in the footer; it never closes the desk.
+                        match app.on_key(store, key.code) {
+                            Ok(false) => return Ok(()),
+                            Ok(true) => {}
+                            Err(error) => app.error = format!("{error:#}"),
+                        }
                     }
                 }
                 Event::Paste(text) if app.pane == Pane::Chat => {
@@ -669,7 +680,7 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, store: &Store, monitor: Opt
             }
         }
         if refreshed.elapsed() >= REFRESH {
-            app.refresh(store)?;
+            app.error = app.refresh(store).err().map(|error| format!("{error:#}")).unwrap_or_default();
             refreshed = Instant::now();
             redraw = true;
         }
