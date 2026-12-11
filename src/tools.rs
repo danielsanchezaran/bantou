@@ -146,7 +146,7 @@ pub fn tools() -> Vec<Tool> {
             name: "say",
             description: "Answer the user in the conversation of one pull request or group on the desk, which they see when they select it. Use it for every line the user wrote there (get_changes gives them as `user_on_the_desk`); your chat stays for what is about no single target.",
             schema: object(
-                json!({ "about": { "type": "string", "description": "owner/name#number or group:<name>, as the user's line gave it" },
+                json!({ "about": { "type": "string", "description": "owner/name#number, group:<name> or desk:<mark name>, as the user's line gave it" },
                         "text": { "type": "string", "description": "Short and plain, as you would answer in the chat" } }),
                 &["about", "text"],
             ),
