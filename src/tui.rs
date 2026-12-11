@@ -212,6 +212,8 @@ pub struct App {
     focus: String,
     /// When the selection last changed.
     focus_since: Instant,
+    /// Lines the conversation is scrolled up from its newest line.
+    pub conversation_scroll: usize,
     /// The monitor's Claude Code, when the desk runs it in its own window.
     pub chat: Option<Chat>,
     chat_ended: bool,
@@ -234,6 +236,7 @@ impl App {
             last_poll: String::new(),
             focus: String::new(),
             focus_since: Instant::now(),
+            conversation_scroll: 0,
             chat: None,
             chat_ended: false,
         }
@@ -283,6 +286,7 @@ impl App {
             store.set_meta("focus", &focus)?;
             self.focus = focus;
             self.focus_since = Instant::now();
+            self.conversation_scroll = 0;
         }
         // A pull request looked at for a moment has been seen; passing over it while moving does not count.
         if let Some(Row::Pr(item)) = self.rows.get(self.selected) {
@@ -375,6 +379,9 @@ impl App {
         }
         match key {
             KeyCode::Char('t') if !self.focus.is_empty() => self.input = Some(String::new()),
+            // PgUp / PgDn scroll the conversation of the selection; a new selection starts at its newest line.
+            KeyCode::PageUp => self.conversation_scroll += 5,
+            KeyCode::PageDown => self.conversation_scroll = self.conversation_scroll.saturating_sub(5),
             KeyCode::Char('q') => return Ok(false),
             KeyCode::Char('i') if !self.items.is_empty() => self.pane = Pane::Inbox,
             // The list wraps around: down from the last row is the first, up from the first is the last.
@@ -603,10 +610,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
         let block = Block::new()
             .borders(Borders::ALL)
             .border_style(if typing { Style::new().fg(Color::Cyan) } else { Style::new() })
-            .title(" Conversation  (t to write) ");
+            .title(" Conversation  (t to write, PgUp/PgDn to scroll) ");
         let inner_width = talk_area.width.saturating_sub(2).max(1) as usize;
         let height: usize = app.conversation.iter().map(|line| line.width().div_ceil(inner_width).max(1)).sum();
-        let scroll = height.saturating_sub(talk_area.height.saturating_sub(2) as usize) as u16;
+        let bottom = height.saturating_sub(talk_area.height.saturating_sub(2) as usize);
+        let scroll = bottom.saturating_sub(app.conversation_scroll) as u16;
         frame.render_widget(Paragraph::new(app.conversation.clone()).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(block), talk_area);
     }
 
@@ -929,8 +937,15 @@ mod tests {
         app.refresh(&store).unwrap();
         let text = screen(&app);
         assert!(text.contains("agent: Pinged the reviewer.") && !text.contains("(not read yet)"), "{text}");
+        // PgUp scrolls the conversation back; a new selection starts at its newest line.
+        app.on_key(&store, KeyCode::PageUp).unwrap();
+        assert_eq!(app.conversation_scroll, 5);
+        app.on_key(&store, KeyCode::PageDown).unwrap();
+        assert_eq!(app.conversation_scroll, 0);
+        app.on_key(&store, KeyCode::PageUp).unwrap();
         // Another pull request has its own conversation.
         app.on_key(&store, KeyCode::Down).unwrap();
+        assert_eq!(app.conversation_scroll, 0);
         assert!(!screen(&app).contains("Pinged the reviewer."));
         // A mark on the desk has its own conversation too.
         store.set_mark(crate::marks::DESK, &Mark { name: "today".into(), text: "Two reviews wait.".into(), ..Default::default() }).unwrap();
