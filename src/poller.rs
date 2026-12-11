@@ -148,7 +148,10 @@ pub fn run(store: &mut Store, config: &Config) -> Result<()> {
             }
             round += 1;
         }
-        std::thread::sleep(Duration::from_secs(config.schedule.interval_seconds));
+        // A rest asked for in the working hours slows the poller down; events still go into the store.
+        let resting = crate::rest::asked_until(store, chrono::Utc::now()).ok().flatten().is_some();
+        let seconds = if resting { config.schedule.rest_interval_seconds } else { config.schedule.interval_seconds };
+        std::thread::sleep(Duration::from_secs(seconds));
     }
 }
 

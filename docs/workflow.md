@@ -123,6 +123,33 @@ config folder (`~/.config/bantou/monitor.md`). The monitor reads it after the bu
 wins over them. Repositories can bring their own review rules; without them `rules/default.md`
 applies.
 
+## Working hours and rest
+
+Set the hours in `config.toml` (`bantou init` asks): the days, the hours, and an earlier end on some
+weekdays, for example weekdays 08:00 to 20:00 and Fridays at 17:00:
+
+```toml
+[schedule]
+days = [1, 2, 3, 4, 5]
+start_hour = 8
+end_hour = 20
+day_ends = [{ day = 5, end_hour = 17 }]
+rest_interval_seconds = 600
+```
+
+Outside those hours, and from `bantou rest --until "Mon 08:57"` until that time (also `17:00`,
+`tomorrow 08:00` or a full time; `bantou rest --off` ends it; the monitor can do the same with its
+`rest` tool), the monitor rests. The desk shows `☾ resting until …` in the footer. While it rests:
+
+- the monitor's stop hook asks nothing: no `bantou wait`, no changes to read, no summaries to renew;
+- `bantou wait --as monitor` does not wake it, and it posts, pushes and merges nothing (such actions
+  are denied with the reason);
+- events still go into the store and show on the desk, and the poller reads GitHub every
+  `rest_interval_seconds` instead of every `interval_seconds`.
+
+When the rest ends, everything that came in meanwhile is delivered once, as at any other time.
+Restart the desk after editing `config.toml`.
+
 ## Codex and other agents
 
 `bantou install --codex` adds the same hooks to Codex (trust them in `/hooks`). An agent without

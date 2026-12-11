@@ -45,6 +45,7 @@ rules and policies are configured outside it.
   changes.
 - **Slack.** The monitor reads Slack through its own connector; threads that name a watched pull
   request are tied to it, and decisions are kept with their words.
+- **Rest.** Working hours in `config.toml`, and `bantou rest --until "Mon 08:57"`: while the monitor rests it is asked nothing and posts nothing; what comes in waits and is delivered once at the end.
 - **Merging and reviews.** Per pull request: you merge, the desk asks you, or the monitor merges
   when it is ready. Reviews follow the repository's own rule files, or `rules/default.md`.
 

@@ -217,6 +217,9 @@ pub struct App {
     /// The last error of a key or a read, shown in the footer until a read succeeds.
     pub error: String,
     pub last_poll: String,
+    /// "resting until Mon 08:57" while the monitor rests.
+    pub rest: Option<String>,
+    schedule: crate::config::Schedule,
     /// What the board last told the store is selected.
     focus: String,
     /// When the selection last changed.
@@ -245,6 +248,8 @@ impl App {
             conversation: Vec::new(),
             error: String::new(),
             last_poll: String::new(),
+            rest: None,
+            schedule: crate::rest::current_schedule(),
             focus: String::new(),
             focus_since: Instant::now(),
             conversation_scroll: 0,
@@ -302,6 +307,7 @@ impl App {
             self.details.extend(waiting_items(&self.items, &target));
         }
         self.last_poll = store.meta("last_poll")?.unwrap_or_default();
+        self.rest = crate::rest::status(store, &self.schedule, Utc::now())?;
         // The chat asks the store what "this" is, so the selection is written when it changes.
         let focus = match self.rows.get(self.selected) {
             Some(Row::Pr(item)) => item.pr.to_string(),
@@ -764,7 +770,12 @@ pub fn draw(frame: &mut Frame, app: &App) {
                 .is_ok_and(|at| (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).num_minutes() >= crate::view::OLD_AFTER_MINUTES);
             let poll_style = if old { Style::new().fg(Color::Red).add_modifier(Modifier::BOLD) } else { Style::new().fg(Color::DarkGray) };
             let poll_text = if old { format!("GitHub last read {poll}: the board is old") } else { format!("last poll {poll}") };
-            Line::from(vec![Span::styled(help, Style::new().fg(Color::DarkGray)), Span::styled(poll_text, poll_style)])
+            let mut spans = Vec::new();
+            if let Some(rest) = &app.rest {
+                spans.push(Span::styled(format!(" ☾ {rest}  "), Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD)));
+            }
+            spans.extend([Span::styled(help, Style::new().fg(Color::DarkGray)), Span::styled(poll_text, poll_style)]);
+            Line::from(spans)
         }
     };
     // What the row symbols mean, always in view.
@@ -1098,6 +1109,20 @@ mod tests {
         let full = screen_of(&app);
         assert!(full.iter().any(|line| line.contains('▏')), "the cursor stays in view: {full:#?}");
         assert!(rows(&full) == 0, "the oldest words have scrolled out of the box");
+    }
+
+    #[test]
+    fn the_footer_says_when_the_monitor_rests() {
+        let store = sample_store();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        assert!(!screen(&app).contains("resting"));
+        crate::rest::start(&store, Utc::now() + chrono::Duration::hours(3)).unwrap();
+        app.refresh(&store).unwrap();
+        assert!(screen(&app).contains("☾ resting until"), "{}", screen(&app));
+        crate::rest::stop(&store).unwrap();
+        app.refresh(&store).unwrap();
+        assert!(!screen(&app).contains("resting"));
     }
 
     #[test]

@@ -60,6 +60,15 @@ pub fn wait(store: &mut Store, config: &Config, caller: &Caller, timeout: u64) -
             };
             // Each wake-up is one turn of the model: a Slack read that is nearly due rides along with
             // changes, so the two do not cost two turns. News on a PR with a linked thread reads Slack at once.
+            // While resting, nothing wakes the monitor; what came in is delivered when the rest ends.
+            if crate::rest::resting(store, &config.schedule, chrono::Utc::now())? {
+                if timeout > 0 && started.elapsed().as_secs() >= timeout {
+                    println!("bantou: nothing new");
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
             if store.monitor_has_news()? {
                 let slack = if config.schedule.is_open(chrono::Local::now()) && store.news_on_linked_pr()? {
                     "\nThen call slack_due with force: a PR with a Slack thread moved."

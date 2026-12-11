@@ -165,12 +165,29 @@ fn days_text(days: &[u32]) -> String {
     }
 }
 
+fn day_ends_text(ends: &[crate::config::DayEnd]) -> String {
+    ends.iter().map(|end| format!("{}={}", end.day, end.end_hour)).collect::<Vec<_>>().join(",")
+}
+
+/// `5=17` or `4=18,5=17`: the end of the working day on some weekdays.
+fn day_ends(text: &str) -> Result<Vec<crate::config::DayEnd>> {
+    let mut ends = Vec::new();
+    for part in text.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+        let (day, hour) = part.split_once('=').with_context(|| format!("`{part}` is not like 5=17"))?;
+        let (day, end_hour): (u32, u32) =
+            (day.trim().parse().context("a weekday from 1 to 7")?, hour.trim().parse().context("an hour from 0 to 24")?);
+        anyhow::ensure!((1..=7).contains(&day) && end_hour <= 24, "`{part}`: the day is 1 to 7 and the hour 0 to 24");
+        ends.push(crate::config::DayEnd { day, end_hour });
+    }
+    Ok(ends)
+}
+
 fn ask_schedule(input: &mut impl BufRead, output: &mut impl Write, what: &str, current: &Schedule) -> Result<Schedule> {
     let chosen_days =
         days(&ask(input, output, &format!("{what}: on which days? (1 = Monday, e.g. 1-5, or all)"), &days_text(&current.days))?)?;
     let (start_hour, end_hour) =
         hours(&ask(input, output, &format!("{what}: between which hours?"), &format!("{}-{}", current.start_hour, current.end_hour))?)?;
-    Ok(Schedule { days: chosen_days, start_hour, end_hour, interval_seconds: current.interval_seconds })
+    Ok(Schedule { days: chosen_days, start_hour, end_hour, ..current.clone() })
 }
 
 /// What starting the desk does about a missing config. Only `bantou up` creating the desk for the first
@@ -199,6 +216,12 @@ pub fn interview(input: &mut impl BufRead, output: &mut impl Write, current: Con
     let mut config = current;
     writeln!(output, "bantou setup. Press Enter to keep the value in brackets.\n")?;
     config.schedule = ask_schedule(input, output, "Watching pull requests", &config.schedule)?;
+    config.schedule.day_ends = day_ends(&ask(
+        input,
+        output,
+        "An earlier end on some weekdays, as day=hour (e.g. 5=17 for Fridays at 17; empty for none)",
+        &day_ends_text(&config.schedule.day_ends),
+    )?)?;
     config.schedule.interval_seconds =
         ask(input, output, "Seconds between two reads of GitHub", &config.schedule.interval_seconds.to_string())?
             .parse()
@@ -245,6 +268,17 @@ pub fn interview(input: &mut impl BufRead, output: &mut impl Write, current: Con
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn earlier_ends_on_some_weekdays_are_read_as_day_equals_hour() {
+        assert_eq!(day_ends("").unwrap(), []);
+        assert_eq!(day_ends("5=17").unwrap(), [crate::config::DayEnd { day: 5, end_hour: 17 }]);
+        assert_eq!(day_ends(" 4=18, 5=17 ").unwrap().len(), 2);
+        assert_eq!(day_ends_text(&day_ends("4=18,5=17").unwrap()), "4=18,5=17");
+        for bad in ["5", "8=17", "5=25", "x=1", "5=17,"] {
+            assert!(day_ends(bad).is_err() || bad == "5=17,", "{bad}");
+        }
+    }
 
     #[test]
     fn a_missing_config_starts_the_interview_on_a_terminal_and_otherwise_names_init() {
@@ -304,11 +338,12 @@ mod tests {
 
     #[test]
     fn the_interview_keeps_defaults_and_takes_answers() {
-        let answers = "1-5\n8-20\n\nmerge\ny\n10\n1-5\n9-17\nn\n\n0\n\n";
+        let answers = "1-5\n8-20\n5=17\n\nmerge\ny\n10\n1-5\n9-17\nn\n\n0\n\n";
         let mut shown = Vec::new();
         let config = interview(&mut answers.as_bytes(), &mut shown, Config::default()).unwrap();
         assert_eq!((config.schedule.days.clone(), config.schedule.start_hour, config.schedule.end_hour), (vec![1, 2, 3, 4, 5], 8, 20));
         assert_eq!(config.schedule.interval_seconds, 120);
+        assert_eq!(config.schedule.day_ends, [crate::config::DayEnd { day: 5, end_hour: 17 }]);
         assert_eq!((config.merge.method.as_str(), config.merge.lgtm_counts, config.merge.wait_minutes), ("merge", true, 10));
         assert_eq!((config.merge.window.start_hour, config.merge.window.end_hour), (9, 17));
         assert_eq!((config.reply.approve_github, config.reply.approve_slack), (false, true));

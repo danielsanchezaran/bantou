@@ -30,18 +30,33 @@ pub struct Schedule {
     pub start_hour: u32,
     pub end_hour: u32,
     pub interval_seconds: u64,
+    /// An earlier (or later) end on some weekdays, such as Friday at 17: `{ day = 5, end_hour = 17 }`.
+    pub day_ends: Vec<DayEnd>,
+    /// Seconds between two reads of GitHub while resting on request, in the working hours.
+    pub rest_interval_seconds: u64,
+}
+
+/// The end of the working day on one weekday.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DayEnd {
+    /// ISO weekday, 1 = Monday.
+    pub day: u32,
+    pub end_hour: u32,
 }
 
 impl Default for Schedule {
     fn default() -> Self {
-        Self { days: Vec::new(), start_hour: 0, end_hour: 24, interval_seconds: 120 }
+        Self { days: Vec::new(), start_hour: 0, end_hour: 24, interval_seconds: 120, day_ends: Vec::new(), rest_interval_seconds: 600 }
     }
 }
 
 impl Schedule {
     pub fn is_open(&self, at: DateTime<Local>) -> bool {
-        let day_ok = self.days.is_empty() || self.days.contains(&at.weekday().number_from_monday());
-        day_ok && (self.start_hour..self.end_hour).contains(&at.hour())
+        let weekday = at.weekday().number_from_monday();
+        let day_ok = self.days.is_empty() || self.days.contains(&weekday);
+        let end = self.day_ends.iter().find(|end| end.day == weekday).map_or(self.end_hour, |end| end.end_hour);
+        day_ok && (self.start_hour..end).contains(&at.hour())
     }
 }
 
@@ -188,7 +203,7 @@ mod tests {
 
     #[test]
     fn schedule_gates_days_and_hours() {
-        let schedule = Schedule { days: vec![1, 2, 3, 4, 5], start_hour: 8, end_hour: 20, interval_seconds: 120 };
+        let schedule = Schedule { days: vec![1, 2, 3, 4, 5], start_hour: 8, end_hour: 20, ..Schedule::default() };
         let at = |day, hour| Local.with_ymd_and_hms(2030, 1, day, hour, 0, 0).unwrap();
         // 2030-01-07 is a Monday, 2030-01-05 a Saturday.
         assert!(schedule.is_open(at(7, 8)));

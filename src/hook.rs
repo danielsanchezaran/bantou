@@ -337,6 +337,10 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             if input["stop_hook_active"].as_bool() == Some(true) {
                 return Ok(None);
             }
+            // While resting, the monitor is asked nothing: what came in waits for the end of the rest.
+            if session.role == MONITOR && crate::rest::resting_at(store, &crate::rest::current_schedule(), now)? {
+                return Ok(None);
+            }
             let mut reasons: Vec<String> = waiting_line(store, &session)?.into_iter().collect();
             reasons.extend(wait_reminder(store, &session, now)?);
             if session.role == MONITOR {
@@ -358,6 +362,14 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             let tool = input["tool_name"].as_str().unwrap_or_default();
             if env.role != MONITOR {
                 return Ok(None);
+            }
+            // Nothing is posted or merged while resting.
+            if outward(tool, &input["tool_input"]).is_some() && crate::rest::resting_at(store, &crate::rest::current_schedule(), now)? {
+                let until = crate::rest::status(store, &crate::rest::current_schedule(), chrono::Utc::now())?.unwrap_or_default();
+                let reason = format!("You are resting ({until}): nothing is posted, merged or pushed now. Tell the user, or end the rest with `bantou rest --off` when they say so.");
+                return Ok(Some(
+                    json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason } }).to_string(),
+                ));
             }
             let tried = if env.dry_run { outward(tool, &input["tool_input"]) } else { None };
             let whole_channel = tool.ends_with("slack_read_channel");
@@ -519,6 +531,39 @@ mod tests {
         store.reply_task(task, "dev-id", "Done again.", "2030-01-02T02:10:00Z").unwrap();
         store.close_task(task, "done", "2030-01-02T03:00:00Z").unwrap();
         assert_eq!(answered_tasks(&store, "2030-01-02T05:00:00Z").unwrap(), None);
+    }
+
+    #[test]
+    fn while_resting_the_monitor_is_asked_nothing_and_posts_nothing_and_afterwards_all_comes_at_once() {
+        let store = sample_store();
+        store.add_desk_msg("acme/widgets#1", "user", "why?", "2030-01-02T09:00:00Z").unwrap();
+        store.take_desk_msgs().unwrap();
+        let stop = |at: &str| handle(&store, "stop", &json!({ "session_id": "m1" }), &monitor(), at).unwrap();
+        let bash = |command: &str| json!({ "tool_name": "Bash", "tool_input": { "command": command } });
+        let post = bash("gh pr comment 3 --repo acme/widgets -b hi");
+        let slack = json!({ "tool_name": "mcp__claude_ai_Slack__slack_send_message", "tool_input": { "text": "hi" } });
+        let pre = |input: &Value, at: &str| handle(&store, "pre-tool-use", input, &monitor(), at).unwrap();
+        // Awake: an unanswered line of the user blocks the stop, and posting is let through.
+        let awake = stop("2030-01-02T10:00:00Z").unwrap();
+        assert!(awake.contains("say on"), "{awake}");
+        assert_eq!(pre(&post, "2030-01-02T10:00:00Z"), None);
+        // Resting until the next morning: no demand, and every outward action is denied.
+        crate::rest::start(&store, chrono::DateTime::parse_from_rfc3339("2030-01-03T08:00:00Z").unwrap().to_utc()).unwrap();
+        assert_eq!(stop("2030-01-02T18:00:00Z"), None);
+        for outward in [&post, &slack, &bash("git push origin master"), &bash("gh pr merge 3 --squash")] {
+            let denied = pre(outward, "2030-01-02T18:00:00Z").expect("denied while resting");
+            assert!(denied.contains("deny") && denied.contains("resting"), "{denied}");
+        }
+        // Reading, and the desk's own commands, are not stopped.
+        assert_eq!(pre(&bash("gh pr view 3 --repo acme/widgets"), "2030-01-02T18:00:00Z"), None);
+        assert_eq!(pre(&bash("bantou rest --off"), "2030-01-02T18:00:00Z"), None);
+        // The event of the rest is still in the store, undelivered, and comes once the rest is over.
+        store.add_desk_msg("acme/widgets#2", "user", "and this?", "2030-01-02T19:00:00Z").unwrap();
+        assert!(store.monitor_has_news().unwrap());
+        assert!(stop("2030-01-03T09:00:00Z").is_some(), "after the rest, what came in is asked for again");
+        let changes = store.take_desk_msgs().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert!(store.take_desk_msgs().unwrap().is_empty(), "delivered once");
     }
 
     #[test]

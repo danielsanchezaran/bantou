@@ -12,6 +12,7 @@ mod mcp;
 mod merge;
 mod model;
 mod poller;
+mod rest;
 mod review;
 mod sessions;
 mod setup;
@@ -82,6 +83,15 @@ enum Command {
         /// Give up after this many seconds; zero waits without limit
         #[arg(long, default_value_t = 0)]
         timeout: u64,
+    },
+    /// Rest until a time (the monitor is asked nothing and posts nothing), end the rest, or show it
+    Rest {
+        /// 17:00, Mon 08:57, tomorrow 08:00 or an RFC 3339 time, in local time
+        #[arg(long)]
+        until: Option<String>,
+        /// End the rest now
+        #[arg(long)]
+        off: bool,
     },
     /// Read and answer the tasks of the calling session
     Task {
@@ -361,6 +371,17 @@ fn main() -> Result<()> {
         Command::Wait { timeout } => {
             let caller = cli::caller(&store, named)?;
             cli::wait(&mut store, &config, &caller, timeout)?
+        }
+        Command::Rest { until, off } => {
+            let now = chrono::Utc::now();
+            if off {
+                rest::stop(&store)?;
+            } else if let Some(until) = until {
+                let until = rest::parse_until(&until, chrono::Local::now())?;
+                anyhow::ensure!(until > now, "that time is already past");
+                rest::start(&store, until)?;
+            }
+            println!("{}", rest::status(&store, &config.schedule, now)?.unwrap_or_else(|| "working".to_string()));
         }
         Command::Task { command: TaskCommand::List { all } } => {
             let caller = cli::caller(&store, named)?;
