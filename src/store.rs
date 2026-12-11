@@ -1003,6 +1003,16 @@ impl Store {
         Ok(rows)
     }
 
+    /// Targets whose conversation ends on a line of the user's that the monitor has had and not answered.
+    pub fn unanswered_desk_targets(&self) -> Result<Vec<String>> {
+        let mut statement = self.conn.prepare(
+            "SELECT target FROM desk_msg m WHERE id = (SELECT MAX(id) FROM desk_msg WHERE target = m.target) \
+             AND by = 'user' AND delivered = 1 ORDER BY target",
+        )?;
+        let rows = statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// The last lines of the conversation about `target`, oldest first.
     pub fn desk_msgs(&self, target: &str, limit: i64) -> Result<Vec<DeskMsg>> {
         let mut statement = self.conn.prepare("SELECT by, text, at, delivered FROM desk_msg WHERE target = ?1 ORDER BY id DESC LIMIT ?2")?;

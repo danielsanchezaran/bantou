@@ -291,6 +291,13 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             if session.role == MONITOR {
                 reasons.extend(outdated_marks(store)?);
                 reasons.extend(stale_summaries(store)?);
+                let unanswered = store.unanswered_desk_targets()?;
+                if !unanswered.is_empty() {
+                    reasons.push(format!(
+                        "bantou: the user wrote on the desk and got no answer there (a reply in the chat does not reach their conversation box). Answer with say on: {}.",
+                        unanswered.join(", ")
+                    ));
+                }
                 reasons.extend(silent_tasks(store, now)?);
             }
             Ok((!reasons.is_empty()).then(|| json!({ "decision": "block", "reason": reasons.join("\n") }).to_string()))
@@ -388,6 +395,25 @@ mod tests {
         // A pull request outside the group does not make the group's summary old.
         set("acme/widgets#5", "summary", "2030-01-02T14:00:00Z");
         assert!(!stale().unwrap().contains("group:chain"));
+    }
+
+    #[test]
+    fn the_monitor_cannot_stop_while_a_desk_line_of_the_user_is_unanswered() {
+        let store = sample_store();
+        let stop = |store: &Store| handle(store, "stop", &json!({ "session_id": "m1" }), &monitor(), "t").unwrap().unwrap_or_default();
+        assert!(!stop(&store).contains("say on"));
+        store.add_desk_msg("acme/widgets#1", "user", "why?", "t").unwrap();
+        store.add_desk_msg("group:chain", "user", "and this?", "t").unwrap();
+        // Not yet delivered: the waiting line speaks for it, and the new check stays silent.
+        assert!(store.unanswered_desk_targets().unwrap().is_empty());
+        store.take_desk_msgs().unwrap();
+        let reason = stop(&store);
+        assert!(reason.contains("say on: acme/widgets#1, group:chain"), "{reason}");
+        store.add_desk_msg("acme/widgets#1", "agent", "because", "t").unwrap();
+        let reason = stop(&store);
+        assert!(reason.contains("say on: group:chain") && !reason.contains("widgets#1"), "{reason}");
+        store.add_desk_msg("group:chain", "agent", "this", "t").unwrap();
+        assert!(!stop(&store).contains("say on"));
     }
 
     #[test]
