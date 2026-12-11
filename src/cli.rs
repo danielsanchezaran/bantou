@@ -121,7 +121,7 @@ pub fn task_list(store: &mut Store, caller: &Caller, all: bool) -> Result<String
 /// The text of a reply: the argument, or `-` or (with no argument and no `--done`) stdin, or the file.
 /// Text that is exactly an unexpanded `$(...)` is refused: the shell did not run it (single quotes).
 pub fn reply_text(text: &str, file: Option<&std::path::Path>, done: bool, stdin: &mut dyn std::io::Read) -> Result<String> {
-    let mut read = |source: &mut dyn std::io::Read| -> Result<String> {
+    let read = |source: &mut dyn std::io::Read| -> Result<String> {
         let mut buffer = String::new();
         source.read_to_string(&mut buffer).context("could not read the reply")?;
         Ok(buffer)

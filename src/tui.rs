@@ -199,6 +199,10 @@ pub struct App {
     /// Inbox items still open, then the answered ones the monitor has not closed.
     pub items: Vec<ItemRow>,
     pub item_selected: usize,
+    /// The row the user is on, by identity, per tab: a refresh or a change of rows keeps it there.
+    anchors: Vec<String>,
+    /// The inbox item the user is on, by id.
+    item_anchor: Option<i64>,
     /// The answer being typed, while the user types one.
     pub input: Option<String>,
     /// Lines of the details pane for the selection.
@@ -229,6 +233,8 @@ impl App {
             rows: Vec::new(),
             items: Vec::new(),
             item_selected: 0,
+            anchors: vec![String::new(); Tab::ALL.len()],
+            item_anchor: None,
             input: None,
             details: Vec::new(),
             conversation: Vec::new(),
@@ -246,10 +252,21 @@ impl App {
     pub fn refresh(&mut self, store: &Store) -> Result<()> {
         let board = Board::load(store, Utc::now())?;
         self.rows = board.rows(store, self.tab, &self.collapsed)?;
+        // The selection stays on the same pull request, group or mark; only when it is gone does the
+        // nearest row take over.
+        let tab = self.tab_index();
+        if let Some(found) = self.rows.iter().position(|row| !self.anchors[tab].is_empty() && row_key(row) == self.anchors[tab]) {
+            self.selected = found;
+        }
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.anchors[tab] = self.rows.get(self.selected).map(row_key).unwrap_or_default();
         self.items = store.items(Some("open"))?;
         self.items.extend(store.items(Some("answered"))?);
+        if let Some(found) = self.items.iter().position(|item| Some(item.id) == self.item_anchor) {
+            self.item_selected = found;
+        }
         self.item_selected = self.item_selected.min(self.items.len().saturating_sub(1));
+        self.item_anchor = self.items.get(self.item_selected).map(|item| item.id);
         if self.items.is_empty() && self.pane == Pane::Inbox {
             self.pane = Pane::Board;
         }
@@ -324,8 +341,14 @@ impl App {
             return Ok(());
         }
         match key {
-            KeyCode::Down | KeyCode::Char('j') => self.item_selected = (self.item_selected + 1) % self.items.len().max(1),
-            KeyCode::Up | KeyCode::Char('k') => self.item_selected = (self.item_selected + self.items.len().max(1) - 1) % self.items.len().max(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.item_selected = (self.item_selected + 1) % self.items.len().max(1);
+                self.item_anchor = self.items.get(self.item_selected).map(|item| item.id);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.item_selected = (self.item_selected + self.items.len().max(1) - 1) % self.items.len().max(1);
+                self.item_anchor = self.items.get(self.item_selected).map(|item| item.id);
+            }
             KeyCode::Char('i') | KeyCode::Esc => self.pane = Pane::Board,
             KeyCode::Char('t') => self.input = Some(String::new()),
             KeyCode::Char('x') => {
@@ -385,13 +408,14 @@ impl App {
             KeyCode::Char('q') => return Ok(false),
             KeyCode::Char('i') if !self.items.is_empty() => self.pane = Pane::Inbox,
             // The list wraps around: down from the last row is the first, up from the first is the last.
-            KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1) % self.rows.len().max(1),
-            KeyCode::Up | KeyCode::Char('k') => self.selected = (self.selected + self.rows.len().max(1) - 1) % self.rows.len().max(1),
+            KeyCode::Down | KeyCode::Char('j') => self.select((self.selected + 1) % self.rows.len().max(1)),
+            KeyCode::Up | KeyCode::Char('k') => self.select((self.selected + self.rows.len().max(1) - 1) % self.rows.len().max(1)),
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => self.switch(1),
             KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => self.switch(Tab::ALL.len() - 1),
             KeyCode::Char(digit @ '1'..='4') => {
                 self.tab = Tab::ALL[digit as usize - '1' as usize];
                 self.selected = 0;
+                self.rows.clear();
             }
             KeyCode::Enter | KeyCode::Char(' ') => match self.rows.get(self.selected) {
                 Some(Row::Group { name, .. }) => {
@@ -418,7 +442,39 @@ impl App {
         let current = Tab::ALL.iter().position(|tab| *tab == self.tab).unwrap_or(0);
         self.tab = Tab::ALL[(current + step) % Tab::ALL.len()];
         self.selected = 0;
+        // The rows of the other tab are not this tab's: the refresh finds the row this tab was left on.
+        self.rows.clear();
     }
+
+    fn tab_index(&self) -> usize {
+        Tab::ALL.iter().position(|tab| *tab == self.tab).unwrap_or(0)
+    }
+
+    /// Moves the selection to row `index` and remembers which row that is.
+    fn select(&mut self, index: usize) {
+        self.selected = index;
+        let tab = self.tab_index();
+        self.anchors[tab] = self.rows.get(index).map(row_key).unwrap_or_default();
+    }
+}
+
+/// What a row is, independent of where it stands in the list.
+fn row_key(row: &Row) -> String {
+    match row {
+        Row::Group { name, .. } => format!("group:{name}"),
+        Row::Pr(item) => item.pr.to_string(),
+        Row::Mark { target, mark } => format!("mark:{target}:{}", mark.name),
+        Row::Event { pr, kind, at, actor, .. } => format!("event:{pr}:{kind}:{actor}:{at}"),
+    }
+}
+
+/// The selected row stands out on a dark terminal: a bright background, bold text, a strong bar.
+fn highlight() -> Style {
+    Style::new().bg(Color::Rgb(62, 74, 112)).add_modifier(Modifier::BOLD)
+}
+
+fn highlight_bar() -> Line<'static> {
+    Line::from(Span::styled("▌", Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)))
 }
 
 /// The agent's update on its target: what the details show under the title.
@@ -589,8 +645,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Block::new().borders(Borders::ALL).border_style(border).title(Span::styled(format!(" Needs you ({open}) "), title_style));
     let inbox = List::new(app.items.iter().map(|item| ListItem::new(item_line(item))))
         .block(inbox_block)
-        .highlight_style(Style::new().bg(Color::Rgb(40, 44, 52)))
-        .highlight_symbol("▌");
+        .highlight_style(highlight())
+        .highlight_symbol(highlight_bar());
     let selected = (app.pane == Pane::Inbox && !app.items.is_empty()).then_some(app.item_selected);
     frame.render_stateful_widget(inbox, inbox_area, &mut ListState::default().with_selected(selected));
 
@@ -670,8 +726,8 @@ fn draw_board(frame: &mut Frame, app: &App, area: Rect) {
         .highlight_style(Style::new().fg(Color::Black).bg(Color::Cyan));
     frame.render_widget(tabs, tabs_area);
     let list = List::new(app.rows.iter().map(|row| ListItem::new(row_line(row))))
-        .highlight_style(Style::new().bg(Color::Rgb(40, 44, 52)))
-        .highlight_symbol("▌");
+        .highlight_style(highlight())
+        .highlight_symbol(highlight_bar());
     let mut state = ListState::default().with_selected(if app.rows.is_empty() { None } else { Some(app.selected) });
     frame.render_stateful_widget(list, list_area, &mut state);
 }
@@ -825,7 +881,7 @@ mod tests {
         assert_eq!(item.merge_mode, "auto");
         assert!(app.details.iter().any(|line| line.to_string().contains("Change 1")));
         // The list wraps around at both ends.
-        app.selected = 0;
+        app.select(0);
         app.on_key(&store, KeyCode::Up).unwrap();
         assert_eq!(app.selected, app.rows.len() - 1);
         app.on_key(&store, KeyCode::Down).unwrap();
@@ -889,6 +945,50 @@ mod tests {
     }
 
     #[test]
+    fn the_selection_stays_on_its_target_when_rows_change_and_when_tabs_are_switched() {
+        let store = sample_store();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        let name_of = |app: &App| row_key(&app.rows[app.selected]);
+        while name_of(&app) != "acme/widgets#2" {
+            app.on_key(&store, KeyCode::Down).unwrap();
+        }
+        // Marks appear above it: the index moves, the target does not.
+        let mark = Mark { name: "open".into(), text: "two things".into(), ..Default::default() };
+        store.set_mark(crate::marks::DESK, &mark).unwrap();
+        store.set_mark("group:chain", &Mark { name: "risk".into(), text: "x".into(), ..Default::default() }).unwrap();
+        app.refresh(&store).unwrap();
+        assert_eq!(name_of(&app), "acme/widgets#2");
+        // Another tab and back: the row it was left on is selected again.
+        app.on_key(&store, KeyCode::Right).unwrap();
+        app.on_key(&store, KeyCode::Left).unwrap();
+        assert_eq!(name_of(&app), "acme/widgets#2");
+        // When the target is gone, the nearest row (the same place) takes over.
+        let index = app.selected;
+        store.remove_pr(&crate::model::PrRef::parse("acme/widgets#2").unwrap()).unwrap();
+        app.refresh(&store).unwrap();
+        assert_eq!(app.selected, index.min(app.rows.len() - 1));
+    }
+
+    #[test]
+    fn the_inbox_selection_stays_on_its_item() {
+        let store = sample_store();
+        for title in ["first", "second"] {
+            store.add_item(&crate::store::NewItem { kind: "fyi".into(), title: title.into(), ..Default::default() }, "t").unwrap();
+        }
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        app.on_key(&store, KeyCode::Char('i')).unwrap();
+        app.on_key(&store, KeyCode::Down).unwrap();
+        let id = app.items[app.item_selected].id;
+        // An older item is answered away above it: the index moves, the item does not.
+        store.answer_item(app.items[0].id, "ok", "inbox", "t").unwrap();
+        store.close_item(app.items[0].id, "done", "t").unwrap();
+        app.refresh(&store).unwrap();
+        assert_eq!(app.items[app.item_selected].id, id);
+    }
+
+    #[test]
     fn a_task_with_a_session_spins_yellow_until_read_and_cyan_while_worked_on() {
         let mut store = sample_store();
         let pr = crate::model::PrRef::parse("acme/widgets#3").unwrap();
@@ -949,7 +1049,8 @@ mod tests {
         assert!(!screen(&app).contains("Pinged the reviewer."));
         // A mark on the desk has its own conversation too.
         store.set_mark(crate::marks::DESK, &Mark { name: "today".into(), text: "Two reviews wait.".into(), ..Default::default() }).unwrap();
-        app.selected = 0;
+        app.refresh(&store).unwrap();
+        app.select(0);
         app.refresh(&store).unwrap();
         for key in [KeyCode::Char('t'), KeyCode::Char('o'), KeyCode::Char('k'), KeyCode::Enter] {
             app.on_key(&store, key).unwrap();
@@ -1014,7 +1115,7 @@ mod tests {
         app.refresh(&store).unwrap();
         assert!(screen(&app).contains("•2"), "{}", screen(&app));
         // Passing over it does not count; staying on it for a moment does.
-        app.selected = app.rows.len() - 1;
+        app.select(app.rows.len() - 1);
         app.refresh(&store).unwrap();
         app.refresh(&store).unwrap();
         assert!(screen(&app).contains("•2"));
