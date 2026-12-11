@@ -260,6 +260,15 @@ impl App {
             }
             _ => Vec::new(),
         };
+        // What waits for the user on the selection is shown with it, in full: the reason for its ▶.
+        let target = match (self.pane, self.rows.get(self.selected)) {
+            (Pane::Board | Pane::Chat, Some(Row::Pr(item))) => Some(item.pr.to_string()),
+            (Pane::Board | Pane::Chat, Some(Row::Group { name, .. })) => Some(format!("group:{name}")),
+            _ => None,
+        };
+        if let Some(target) = target {
+            self.details.extend(waiting_items(&self.items, &target));
+        }
         self.last_poll = store.meta("last_poll")?.unwrap_or_default();
         // The chat asks the store what "this" is, so the selection is written when it changes.
         let focus = match self.rows.get(self.selected) {
@@ -465,6 +474,21 @@ fn group_summary(store: &Store, name: &str, below: &[Row]) -> Result<Vec<Line<'s
         }
     }
     Ok(lines)
+}
+
+/// The open inbox items about `target`, each with its whole body (context and draft) and its answer keys.
+fn waiting_items(items: &[ItemRow], target: &str) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for item in items.iter().filter(|item| item.status == "open" && item.refs.iter().any(|reference| reference == target)) {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("▶ waiting for you: ", Style::new().fg(ORANGE).add_modifier(Modifier::BOLD)),
+            Span::styled(item.title.clone(), Style::new().add_modifier(Modifier::BOLD)),
+        ]));
+        lines.extend(item.body.lines().map(|line| Line::from(line.to_string())));
+        lines.push(Line::from(Span::styled("  answer in the inbox (i), or with t here", Style::new().fg(Color::DarkGray))));
+    }
+    lines
 }
 
 /// A pull request: its title and link, the agent's update, and what the user said about it.
@@ -802,6 +826,28 @@ mod tests {
         assert_eq!(app.tab, Tab::Review);
         assert!(screen(&app).contains("widgets#4"));
         assert!(!app.on_key(&store, KeyCode::Char('q')).unwrap());
+    }
+
+    #[test]
+    fn the_details_show_what_waits_for_the_user_in_full() {
+        let store = sample_store();
+        let item = crate::store::NewItem {
+            kind: "approve_post".to_string(),
+            title: "Reply to the reviewer".to_string(),
+            body: "Context: the reviewer asked about the cache.\nDraft: Fixed in abc.".to_string(),
+            refs: vec!["acme/widgets#1".to_string()],
+            ..Default::default()
+        };
+        store.add_item(&item, "2030-01-02T06:00:00Z").unwrap();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        app.on_key(&store, KeyCode::Down).unwrap();
+        let text = screen(&app);
+        assert!(text.contains("waiting for you: Reply to the reviewer"), "{text}");
+        assert!(app.details.iter().any(|line| line.to_string() == "Draft: Fixed in abc."));
+        // Another pull request does not show it.
+        app.on_key(&store, KeyCode::Down).unwrap();
+        assert!(!screen(&app).contains("Reply to the reviewer"));
     }
 
     fn add_item(store: &Store, kind: &str, title: &str, refs: &[&str]) -> i64 {
