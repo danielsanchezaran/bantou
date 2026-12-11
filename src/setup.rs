@@ -231,7 +231,7 @@ mod tests {
         assert_eq!((config.merge.method.as_str(), config.merge.lgtm_counts, config.merge.wait_minutes), ("merge", true, 10));
         assert_eq!((config.merge.window.start_hour, config.merge.window.end_hour), (9, 17));
         assert_eq!((config.reply.approve_github, config.reply.approve_slack), (false, true));
-        assert_eq!((config.slack.active_minutes, config.slack.idle_minutes, config.slack.ping_cooldown_hours), (10, 0, 24));
+        assert_eq!((config.slack.active_minutes, config.slack.idle_minutes, config.slack.ping_cooldown_hours), (30, 0, 24));
         // What is written can be read back.
         let text = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
