@@ -248,6 +248,8 @@ DELETE FROM pr_flag WHERE flag IN ('hold', 'waiting_on', 'excused_checks');
 "#, r#"
 ALTER TABLE mark ADD COLUMN by TEXT NOT NULL DEFAULT '';
 DELETE FROM pr_flag WHERE flag = 'threads_unanswered';
+"#, r#"
+CREATE TABLE forgotten (repo TEXT NOT NULL, number INTEGER NOT NULL, PRIMARY KEY (repo, number));
 "#];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.
@@ -503,8 +505,9 @@ impl Store {
         Ok(Self { conn })
     }
 
-    /// Starts watching `pr`; returns its row id. Adding a watched pull request again changes nothing.
+    /// Starts watching `pr`, also one forgotten before; returns its row id. Adding a watched pull request again changes nothing.
     pub fn add_pr(&self, pr: &PrRef, now: &str) -> Result<i64> {
+        self.conn.execute("DELETE FROM forgotten WHERE repo = ?1 AND number = ?2", params![pr.repo, pr.number])?;
         self.conn.execute(
             "INSERT INTO pr (repo, number, added_at) VALUES (?1, ?2, ?3) ON CONFLICT (repo, number) DO NOTHING",
             params![pr.repo, pr.number, now],
@@ -547,8 +550,14 @@ impl Store {
         Ok(self.list_prs()?.into_iter().filter(|row| row.watch).map(|row| row.pr).collect())
     }
 
+    /// Forgets `pr`: discovery no longer adds it back; only adding it by hand does.
     pub fn remove_pr(&self, pr: &PrRef) -> Result<bool> {
+        self.conn.execute("INSERT OR IGNORE INTO forgotten (repo, number) VALUES (?1, ?2)", params![pr.repo, pr.number])?;
         Ok(self.conn.execute("DELETE FROM pr WHERE repo = ?1 AND number = ?2", params![pr.repo, pr.number])? > 0)
+    }
+
+    pub fn is_forgotten(&self, pr: &PrRef) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS (SELECT 1 FROM forgotten WHERE repo = ?1 AND number = ?2)", params![pr.repo, pr.number], |row| row.get(0))?)
     }
 
     /// Writes one poll of a pull request: its fields, checks, head and events, in one transaction.
@@ -1013,6 +1022,17 @@ mod tests {
             at: "2030-01-02T00:00:00Z".to_string(),
             own: false,
         }
+    }
+
+    #[test]
+    fn a_removed_pull_request_stays_forgotten_until_added_by_hand() {
+        let store = Store::in_memory().unwrap();
+        let pr = PrRef::parse("acme/widgets#1").unwrap();
+        store.add_pr(&pr, "t").unwrap();
+        assert!(store.remove_pr(&pr).unwrap());
+        assert!(store.is_forgotten(&pr).unwrap());
+        store.add_pr(&pr, "t").unwrap();
+        assert!(!store.is_forgotten(&pr).unwrap());
     }
 
     #[test]

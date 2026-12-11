@@ -100,6 +100,9 @@ pub fn discover(store: &Store, config: &Config) -> Result<usize> {
     let mut added = 0;
     for search in &config.discover {
         for pr in github::search(&config.gh, &search.query)? {
+            if store.is_forgotten(&pr)? {
+                continue;
+            }
             let known = store.pr_id(&pr)?.is_some();
             let id = store.add_pr(&pr, &now)?;
             if !known {
