@@ -92,6 +92,8 @@ enum Command {
     /// Join the desk as a named agent session without Claude Code hooks (Codex or any other agent); afterwards run
     /// commands with `--as <name>` or with BANTOU_SESSION=<name> in the environment
     Join { name: String },
+    /// The agent answers in the conversation of a pull request (owner/name#number) or group (group:<name>) on the desk
+    Say { about: String, text: String },
     /// Handle a Claude Code hook event read from standard input
     Hook {
         /// session-start, session-end, stop, pre-tool-use or post-tool-use
@@ -362,6 +364,7 @@ fn main() -> Result<()> {
             let session = store.join_session(&name, &cwd, &poller::now())?;
             println!("joined as {}: run bantou with --as {} or BANTOU_SESSION={}", session.name, session.name, session.name);
         }
+        Command::Say { about, text } => store.add_desk_msg(&about, "agent", &text, &poller::now())?,
         Command::Hook { event } => {
             let input: serde_json::Value = serde_json::from_reader(std::io::stdin().lock()).context("the hook input is not JSON")?;
             if let Some(output) = hook::handle(&store, &event, &input, &hook::Env::read(), &poller::now())? {

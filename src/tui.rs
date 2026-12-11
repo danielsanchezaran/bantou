@@ -395,11 +395,15 @@ fn update_lines(marks: &[Mark], head: &str) -> Vec<Line<'static>> {
     lines
 }
 
+/// The words shown while the agent works on the user's line, in the manner of Claude Code's own.
+const THINKING: &[&str] = &["Pondering", "Mulling", "Brewing", "Percolating", "Cogitating", "Noodling", "Ruminating", "Simmering", "Untangling", "Conjuring"];
+
 /// The conversation about `target`: the user's lines and the agent's answers, oldest first.
 fn conversation(store: &Store, target: &str) -> Result<Vec<Line<'static>>> {
     let dim = Style::new().fg(Color::DarkGray);
     let mut lines = Vec::new();
-    for message in store.desk_msgs(target, 30)? {
+    let messages = store.desk_msgs(target, 30)?;
+    for message in messages.iter().cloned() {
         let (who, colour) = if message.by == "user" { ("you", Color::Cyan) } else { ("agent", ORANGE) };
         let waiting = if message.by == "user" && !message.delivered { "  (not read yet)" } else { "" };
         let mut text = message.text.lines();
@@ -412,6 +416,11 @@ fn conversation(store: &Store, target: &str) -> Result<Vec<Line<'static>>> {
     }
     if lines.is_empty() {
         lines.push(Line::from(Span::styled("Press t to write to the agent about this.", dim)));
+    }
+    // The agent has the user's last line and has not answered yet: it is at work, as Claude Code shows it.
+    if messages.last().is_some_and(|message| message.by == "user" && message.delivered) {
+        let word = THINKING[(Utc::now().timestamp() / 2) as usize % THINKING.len()];
+        lines.push(Line::from(Span::styled(format!("✻ {word}…"), Style::new().fg(ORANGE).add_modifier(Modifier::ITALIC))));
     }
     Ok(lines)
 }
@@ -812,6 +821,9 @@ mod tests {
         assert!(text.contains("you: ping") && text.contains("(not read yet)"), "{text}");
         let changes = crate::tools::call(&mut store, &crate::config::Config::default(), "monitor", "get_changes", &serde_json::json!({})).unwrap();
         assert_eq!(changes["user_on_the_desk"][0], serde_json::json!({ "about": "acme/widgets#1", "text": "ping" }));
+        // Read and not answered yet: the agent shows it is at work.
+        app.refresh(&store).unwrap();
+        assert!(screen(&app).contains("✻ "));
         crate::tools::call(&mut store, &crate::config::Config::default(), "monitor", "say", &serde_json::json!({ "about": "acme/widgets#1", "text": "Pinged the reviewer." }))
             .unwrap();
         app.refresh(&store).unwrap();

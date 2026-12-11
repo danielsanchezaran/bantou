@@ -984,6 +984,10 @@ impl Store {
     /// Adds a line to the conversation about `target` (a pull request or `group:<name>`); `by` is `user`
     /// or `agent`. A line of the user's waits for the monitor; one of the agent's is delivered as written.
     pub fn add_desk_msg(&self, target: &str, by: &str, text: &str, now: &str) -> Result<()> {
+        if by != "user" {
+            // An answer means the user's lines before it were read.
+            self.conn.execute("UPDATE desk_msg SET delivered = 1 WHERE target = ?1 AND delivered = 0", params![target])?;
+        }
         self.conn.execute(
             "INSERT INTO desk_msg (target, by, text, at, delivered) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![target, by, text, now, by != "user"],
