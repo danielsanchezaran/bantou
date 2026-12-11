@@ -351,7 +351,7 @@ fn overview(store: &Store, config: &Config) -> Result<Value> {
                         prs.push(pr_json(&item));
                     }
                 }
-                Row::Mark(_) | Row::Event { .. } => {}
+                Row::Mark { .. } | Row::Event { .. } => {}
             }
         }
     }

@@ -140,7 +140,7 @@ fn row_line(row: &Row) -> Line<'static> {
             Line::from(spans)
         }
         Row::Pr(item) => pr_line(item),
-        Row::Mark(mark) => Line::from(vec![
+        Row::Mark { mark, .. } => Line::from(vec![
             Span::styled(format!("  [{}] ", mark.name), Style::new().fg(mark_colour(mark)).add_modifier(Modifier::BOLD)),
             Span::raw(mark.text.lines().next().unwrap_or_default().to_string()),
         ]),
@@ -239,7 +239,7 @@ impl App {
             (Pane::Inbox, _, Some(item)) => item_details(item),
             (Pane::Board | Pane::Chat, Some(Row::Pr(item)), _) => details(item),
             (Pane::Board | Pane::Chat, Some(Row::Group { name, .. }), _) => group_summary(store, name, &self.rows[self.selected + 1..])?,
-            (Pane::Board | Pane::Chat, Some(Row::Mark(mark)), _) => {
+            (Pane::Board | Pane::Chat, Some(Row::Mark { mark, .. }), _) => {
                 let title = Line::from(Span::styled(mark.name.clone(), Style::new().fg(mark_colour(mark)).add_modifier(Modifier::BOLD)));
                 std::iter::once(title).chain(mark.text.lines().map(|line| Line::from(line.to_string()))).collect()
             }
@@ -250,6 +250,9 @@ impl App {
         let focus = match self.rows.get(self.selected) {
             Some(Row::Pr(item)) => item.pr.to_string(),
             Some(Row::Group { name, .. }) => format!("group:{name}"),
+            // A desk mark has its own conversation; a group's mark shares the group's.
+            Some(Row::Mark { target, mark }) if target == crate::marks::DESK => format!("desk:{}", mark.name),
+            Some(Row::Mark { target, .. }) => target.clone(),
             _ => String::new(),
         };
         if focus != self.focus {
@@ -832,6 +835,15 @@ mod tests {
         // Another pull request has its own conversation.
         app.on_key(&store, KeyCode::Down).unwrap();
         assert!(!screen(&app).contains("Pinged the reviewer."));
+        // A mark on the desk has its own conversation too.
+        store.set_mark(crate::marks::DESK, &Mark { name: "today".into(), text: "Two reviews wait.".into(), ..Default::default() }).unwrap();
+        app.selected = 0;
+        app.refresh(&store).unwrap();
+        for key in [KeyCode::Char('t'), KeyCode::Char('o'), KeyCode::Char('k'), KeyCode::Enter] {
+            app.on_key(&store, key).unwrap();
+        }
+        let changes = crate::tools::call(&mut store, &crate::config::Config::default(), "monitor", "get_changes", &serde_json::json!({})).unwrap();
+        assert_eq!(changes["user_on_the_desk"][0], serde_json::json!({ "about": "desk:today", "text": "ok" }));
     }
 
     #[test]

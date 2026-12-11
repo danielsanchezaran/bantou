@@ -509,7 +509,7 @@ fn print_status(store: &Store) -> Result<()> {
                     let why = if item.blockers.is_empty() { String::new() } else { format!("  \x1b[2m{}\x1b[0m", item.blockers.join(", ")) };
                     println!("  {} {} {}{news}{why}", paint(item.light), item.pr, item.title);
                 }
-                view::Row::Mark(mark) => println!("  \x1b[2m[{}] {}\x1b[0m", mark.name, mark.text),
+                view::Row::Mark { mark, .. } => println!("  \x1b[2m[{}] {}\x1b[0m", mark.name, mark.text),
                 view::Row::Event { .. } => {}
             }
         }

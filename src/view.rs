@@ -88,8 +88,8 @@ pub enum Row {
         collapsed: bool,
     },
     Pr(PrItem),
-    /// A mark of the agent on the whole desk or on a group.
-    Mark(Mark),
+    /// A mark of the agent on the whole desk (`target` is `desk`) or on a group (`group:<name>`).
+    Mark { target: String, mark: Mark },
     Event {
         pr: PrRef,
         kind: String,
@@ -270,9 +270,11 @@ impl Board {
         }
         let marks = store.marks()?;
         // The summary is the details of its target, not a row of its own.
-        let marks_of =
-            |target: &str| marks.get(target).cloned().unwrap_or_default().into_iter().filter(|mark| mark.name != SUMMARY).map(Row::Mark);
-        let mut rows: Vec<Row> = if tab == Tab::Groups { marks_of(DESK).collect() } else { Vec::new() };
+        let marks_of = |target: &str| -> Vec<Row> {
+            let own = marks.get(target).cloned().unwrap_or_default().into_iter().filter(|mark| mark.name != SUMMARY);
+            own.map(|mark| Row::Mark { target: target.to_string(), mark }).collect()
+        };
+        let mut rows: Vec<Row> = if tab == Tab::Groups { marks_of(DESK) } else { Vec::new() };
         for (name, kind, ids) in sections {
             let mut members: Vec<&PrItem> = ids.iter().filter_map(|id| self.items.get(id)).collect();
             if members.is_empty() {
@@ -281,7 +283,7 @@ impl Board {
             // Merge order first; members without an order keep the order they were added in.
             members.sort_by_key(|item| self.order.get(&item.id).copied().unwrap_or(0));
             let is_collapsed = collapsed.contains(&name);
-            let group_marks: Vec<Row> = marks_of(&format!("group:{name}")).collect();
+            let group_marks: Vec<Row> = marks_of(&format!("group:{name}"));
             rows.push(Row::Group {
                 light: members.iter().map(|item| item.light).max().unwrap_or(Light::Unknown),
                 members: members.len(),
