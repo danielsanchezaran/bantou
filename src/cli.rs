@@ -42,10 +42,16 @@ pub fn caller(store: &Store, named: Option<&str>) -> Result<Caller> {
     Ok(Caller::of(store.register_session(&id, role, &cwd, &env.socket, &now())?))
 }
 
-/// Blocks until something waits for the caller; `timeout` of zero waits without limit.
-pub fn wait(store: &Store, config: &Config, caller: &Caller, timeout: u64) -> Result<()> {
+/// The store key, before the session's address, of the last time its `bantou wait` looked.
+pub const WAIT_SEEN: &str = "wait_seen:";
+
+/// Blocks until something waits for the caller, then prints it, taken from the desk as get_changes or
+/// `task list` would, so the wake-up itself carries the news; `timeout` of zero waits without limit.
+pub fn wait(store: &mut Store, config: &Config, caller: &Caller, timeout: u64) -> Result<()> {
     let started = Instant::now();
     loop {
+        // The hooks read this to tell a session whose wait is not running to start one.
+        store.set_meta(&format!("{WAIT_SEEN}{}", caller.address), &now())?;
         if caller.address == MONITOR {
             // Slack is read by the monitor itself, so it is woken when a channel is due, inside the schedule only.
             let slack_due = |ahead: i64| -> Result<bool> {
@@ -56,13 +62,14 @@ pub fn wait(store: &Store, config: &Config, caller: &Caller, timeout: u64) -> Re
             // changes, so the two do not cost two turns. News on a PR with a linked thread reads Slack at once.
             if store.monitor_has_news()? {
                 let slack = if config.schedule.is_open(chrono::Local::now()) && store.news_on_linked_pr()? {
-                    ", then slack_due with force (a PR with a Slack thread moved)"
+                    "\nThen call slack_due with force: a PR with a Slack thread moved."
                 } else if slack_due(config.slack.minutes / 2)? {
-                    ", then slack_due"
+                    "\nThen call slack_due."
                 } else {
                     ""
                 };
-                println!("bantou: changes wait: call get_changes{slack}");
+                let changes = crate::tools::call(store, config, MONITOR, "get_changes", &serde_json::json!({}))?;
+                println!("bantou: these changes are taken from the desk already (get_changes again would be empty):\n{changes}{slack}");
                 return Ok(());
             }
             if slack_due(0)? {
@@ -70,9 +77,9 @@ pub fn wait(store: &Store, config: &Config, caller: &Caller, timeout: u64) -> Re
                 return Ok(());
             }
         } else {
-            let unread = store.unread_count(&caller.address)?;
-            if unread > 0 {
-                println!("bantou: {unread} task message(s) wait: run `bantou task list`");
+            if store.unread_count(&caller.address)? > 0 {
+                print!("bantou: task messages for you (now marked read):\n{}", task_list(store, caller, false)?);
+                println!("Afterwards start `bantou wait` in the background again.");
                 return Ok(());
             }
         }

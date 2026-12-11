@@ -114,7 +114,7 @@ impl Store {
         let name = format!("{folder}-{}", id.chars().take(4).collect::<String>());
         self.conn.execute(
             "INSERT INTO session (id, name, role, cwd, socket, started_at, last_seen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) \
-             ON CONFLICT (id) DO UPDATE SET role = ?3, cwd = ?4, last_seen = ?6, ended_at = '', \
+             ON CONFLICT (id) DO UPDATE SET role = CASE WHEN role = 'monitor' THEN role ELSE ?3 END, cwd = ?4, last_seen = ?6, ended_at = '', \
              socket = CASE WHEN ?5 = '' THEN socket ELSE ?5 END",
             params![id, name, role, cwd, socket, now],
         )?;

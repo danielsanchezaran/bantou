@@ -105,10 +105,36 @@ fn register(store: &Store, input: &Value, env: &Env, now: &str) -> Result<Sessio
 /// One line that tells a session what waits for it, or nothing.
 fn waiting_line(store: &Store, session: &SessionRow) -> Result<Option<String>> {
     if session.role == MONITOR {
-        return Ok(store.monitor_has_news()?.then(|| "bantou: changes wait for you: call get_changes.".to_string()));
+        return Ok(store.monitor_has_news()?.then(|| "bantou: changes wait for you: call get_changes (or read what your returned `bantou wait` printed).".to_string()));
     }
     let unread = store.unread_count(session.address())?;
     Ok((unread > 0).then(|| format!("bantou: {unread} task message(s) wait for you: run `bantou task list`.")))
+}
+
+/// Seconds since its last look after which a session's `bantou wait` counts as not running (it looks every 2 s).
+const WAIT_STALE_SECONDS: i64 = 30;
+
+/// A line telling a session to start `bantou wait` when it has work on the desk and none runs, since an
+/// idle session hears of a task only through it.
+fn wait_reminder(store: &Store, session: &SessionRow, now: &str) -> Result<Option<String>> {
+    let monitor = session.role == MONITOR;
+    let has_work = monitor
+        || !store.owned_by(&session.id)?.is_empty()
+        || store.tasks_of(session.address())?.iter().any(|task| task.status == "open");
+    let seen = store.meta(&format!("{}{}", crate::cli::WAIT_SEEN, session.address()))?;
+    let running = match (seen.as_deref().map(chrono::DateTime::parse_from_rfc3339), chrono::DateTime::parse_from_rfc3339(now)) {
+        (Some(Ok(seen)), Ok(now)) => (now - seen).num_seconds() < WAIT_STALE_SECONDS,
+        _ => false,
+    };
+    if !has_work || running {
+        return Ok(None);
+    }
+    let exe = std::env::current_exe().map(|path| path.to_string_lossy().to_string()).unwrap_or_else(|_| "bantou".to_string());
+    let role = if monitor { " --as monitor" } else { "" };
+    Ok(Some(format!(
+        "bantou: no `bantou wait` runs for you, so desk messages reach you only when you are prompted. Start `{exe} wait{role}` \
+         in the background now (run_in_background); when it returns it prints what came. Act on that, then start it again."
+    )))
 }
 
 /// Minutes after which a task the session has not answered is named to the monitor.
@@ -146,6 +172,12 @@ fn outdated_marks(store: &Store) -> Result<Option<String>> {
 
 /// Handles one hook event and returns what to print, if anything.
 pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -> Result<Option<String>> {
+    // The monitor's own hooks carry its role. The user-wide hooks fire for it too, without the role:
+    // those say nothing, so nothing is said twice.
+    let id = input["session_id"].as_str().unwrap_or_default();
+    if env.role != MONITOR && store.session(id)?.is_some_and(|session| session.role == MONITOR) {
+        return Ok(None);
+    }
     match event {
         "session-start" => {
             let session = register(store, input, env, now)?;
@@ -160,7 +192,7 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
                         session.name
                     )
                 });
-                let lines: Vec<String> = name.into_iter().chain(waiting).collect();
+                let lines: Vec<String> = name.into_iter().chain(waiting).chain(wait_reminder(store, &session, now)?).collect();
                 return Ok((!lines.is_empty()).then(|| lines.join("\n")));
             }
             // After a compaction the chat's memory is a summary; the desk is what is true.
@@ -195,6 +227,7 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
                 return Ok(None);
             }
             let mut reasons: Vec<String> = waiting_line(store, &session)?.into_iter().collect();
+            reasons.extend(wait_reminder(store, &session, now)?);
             if session.role == MONITOR {
                 reasons.extend(outdated_marks(store)?);
                 reasons.extend(silent_tasks(store, now)?);
@@ -245,7 +278,7 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             store.set_owner(&pr, &session.id)?;
             let context = format!(
                 "bantou: {pr} is now watched and yours. The monitor follows its reviewers and threads and sends you what needs \
-                 you as tasks. Keep `bantou wait` running in the background; when it returns, run `bantou task list`. \
+                 you as tasks. Keep `bantou wait` running in the background; when it returns it prints your task messages; answer them and start it again. \
                  Tell the monitor what it must know about this pull request with `bantou note {pr} \"<text>\"`. \
                  Do not post comments or replies on it yourself: when the monitor asks for a reply, send the text back with \
                  `bantou task reply`; the monitor posts it after the user approves."
@@ -335,6 +368,31 @@ mod tests {
         assert!(handle(&store, "stop", &again, &developer(), "t4").unwrap().is_none());
         // A session that starts with a task waiting is told at once.
         assert!(handle(&store, "session-start", &input, &developer(), "t5").unwrap().unwrap().contains("bantou task list"));
+    }
+
+    #[test]
+    fn a_session_with_work_and_no_wait_is_told_to_start_one() {
+        let store = sample_store();
+        let input = json!({ "session_id": "s1", "cwd": "/work/gears", "stop_hook_active": false });
+        // No work on the desk: nothing to say.
+        assert!(handle(&store, "stop", &input, &developer(), "2030-01-01T00:00:00Z").unwrap().is_none());
+        store.set_owner(&crate::model::PrRef::parse("acme/widgets#1").unwrap(), "s1").unwrap();
+        let told = handle(&store, "stop", &input, &developer(), "2030-01-01T00:00:00Z").unwrap().unwrap();
+        assert!(told.contains("\"decision\":\"block\"") && told.contains(" wait` in the background"), "{told}");
+        // A wait that looked a moment ago is running: nothing to say.
+        store.set_meta(&format!("{}s1", crate::cli::WAIT_SEEN), "2030-01-01T00:00:00Z").unwrap();
+        assert!(handle(&store, "stop", &input, &developer(), "2030-01-01T00:00:10Z").unwrap().is_none());
+        assert!(handle(&store, "stop", &input, &developer(), "2030-01-01T00:01:00Z").unwrap().is_some());
+    }
+
+    #[test]
+    fn the_user_wide_hooks_say_nothing_to_the_monitor_and_never_make_it_a_developer() {
+        let store = sample_store();
+        let input = json!({ "session_id": "m1", "cwd": "/work", "source": "startup" });
+        assert!(handle(&store, "session-start", &input, &monitor(), "2030-01-01T00:00:00Z").unwrap().unwrap().contains("monitor"));
+        assert!(handle(&store, "session-start", &input, &developer(), "2030-01-01T00:00:00Z").unwrap().is_none());
+        store.register_session("m1", "developer", "/work", "", "t").unwrap();
+        assert_eq!(store.session("m1").unwrap().unwrap().role, MONITOR);
     }
 
     #[test]

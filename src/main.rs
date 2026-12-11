@@ -337,7 +337,10 @@ fn main() -> Result<()> {
             drop(store);
             up(detached, &args)?;
         }
-        Command::Wait { timeout } => cli::wait(&store, &config, &cli::caller(&store, named)?, timeout)?,
+        Command::Wait { timeout } => {
+            let caller = cli::caller(&store, named)?;
+            cli::wait(&mut store, &config, &caller, timeout)?
+        }
         Command::Task { command: TaskCommand::List { all } } => {
             let caller = cli::caller(&store, named)?;
             print!("{}", cli::task_list(&mut store, &caller, all)?);
@@ -477,7 +480,7 @@ fn up(detached: bool, monitor_args: &[String]) -> Result<()> {
 fn monitor_command(args: &[String]) -> Result<Vec<String>> {
     let exe = std::env::current_exe()?.to_string_lossy().to_string();
     let servers = serde_json::json!({ "mcpServers": { "bantou": { "command": exe, "args": ["mcp"] } } });
-    let mut argv = vec!["claude".to_string(), "--mcp-config".to_string(), servers.to_string(), "--settings".to_string(), setup::hook_settings(&exe, std::env::var_os("BANTOU_DRY_RUN").is_some()).to_string()];
+    let mut argv = vec!["claude".to_string(), "--mcp-config".to_string(), servers.to_string(), "--settings".to_string(), setup::monitor_hook_settings(&exe, std::env::var_os("BANTOU_DRY_RUN").is_some()).to_string()];
     argv.extend(args.iter().cloned());
     Ok(argv)
 }

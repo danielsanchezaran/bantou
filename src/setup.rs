@@ -12,7 +12,17 @@ use crate::config::{Config, Schedule};
 ///
 /// For a dry run the guard also sees commands and connector tools, to stop the ones that change something.
 pub fn hook_settings(exe: &str, dry_run: bool) -> Value {
-    let run = |event: &str| json!([{ "type": "command", "command": format!("{exe} hook {event}") }]);
+    hooks_for(exe, dry_run, "")
+}
+
+/// The hooks of the monitor's own Claude Code, with its role in each command: the environment of a
+/// hook may not be the one `claude` was started with, so the role does not depend on it.
+pub fn monitor_hook_settings(exe: &str, dry_run: bool) -> Value {
+    hooks_for(exe, dry_run, "BANTOU_ROLE=monitor ")
+}
+
+fn hooks_for(exe: &str, dry_run: bool, prefix: &str) -> Value {
+    let run = |event: &str| json!([{ "type": "command", "command": format!("{prefix}{exe} hook {event}") }]);
     let guarded = if dry_run { "Edit|Write|NotebookEdit|Bash|mcp__.*" } else { "Edit|Write|NotebookEdit|mcp__.*slack_read_channel" };
     json!({ "hooks": {
         "SessionStart": [{ "hooks": run("session-start") }],
