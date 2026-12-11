@@ -1,5 +1,10 @@
 # Working with bantou
 
+bantou is a canvas that Claude, or another agent, uses to show you, in a lasting way, what you need
+to handle on your pull requests and your reviews, and a channel for you to answer it. The agent does
+all the judging; the desk only shows and relays. Everything below is guidance on using it, not a
+required process.
+
 For someone who has never seen it. The monitor Claude on your desk can answer questions from this
 page: ask it "how do I use this?". `bantou guide` prints the page.
 
