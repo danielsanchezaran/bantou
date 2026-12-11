@@ -27,6 +27,8 @@ const ORANGE: Color = Color::Rgb(255, 140, 0);
 const PURPLE: Color = Color::Rgb(163, 113, 247);
 /// How often the screen re-reads the store.
 const REFRESH: Duration = Duration::from_secs(2);
+/// How long a pull request stays selected before its news counts as seen.
+const SEEN_AFTER: Duration = Duration::from_secs(2);
 
 /// The symbol and colour of a light.
 pub fn light_span(light: Light) -> Span<'static> {
@@ -207,6 +209,8 @@ pub struct App {
     pub last_poll: String,
     /// What the board last told the store is selected.
     focus: String,
+    /// When the selection last changed.
+    focus_since: Instant,
     /// The monitor's Claude Code, when the desk runs it in its own window.
     pub chat: Option<Chat>,
     chat_ended: bool,
@@ -228,6 +232,7 @@ impl App {
             error: String::new(),
             last_poll: String::new(),
             focus: String::new(),
+            focus_since: Instant::now(),
             chat: None,
             chat_ended: false,
         }
@@ -267,6 +272,13 @@ impl App {
         if focus != self.focus {
             store.set_meta("focus", &focus)?;
             self.focus = focus;
+            self.focus_since = Instant::now();
+        }
+        // A pull request looked at for a moment has been seen; passing over it while moving does not count.
+        if let Some(Row::Pr(item)) = self.rows.get(self.selected) {
+            if item.news > 0 && self.focus_since.elapsed() >= SEEN_AFTER {
+                store.mark_seen(item.id)?;
+            }
         }
         self.conversation = if self.focus.is_empty() { Vec::new() } else { conversation(store, &self.focus)? };
         Ok(())
@@ -605,7 +617,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Span::styled("◆n", Style::new().fg(ORANGE).add_modifier(Modifier::BOLD)),
         Span::styled(" questions for you in the inbox   ", dim),
         Span::styled("•n", Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD)),
-        Span::styled(" new GitHub activity you have not opened (⏎ marks it seen)   ", dim),
+        Span::styled(" new GitHub activity you have not opened (seen once you select the PR)   ", dim),
         Span::styled("●", Style::new().fg(Color::Green)),
         Span::styled(" GitHub state: checks, approval, conflicts", dim),
     ]);
@@ -915,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_pull_request_clears_its_news() {
+    fn a_pull_request_selected_for_a_moment_has_its_news_seen() {
         let mut store = sample_store();
         let mut newer = crate::github::tests::snapshot("def", "MERGEABLE", "SUCCESS");
         newer.pr.number = 5;
@@ -924,8 +936,14 @@ mod tests {
         let mut app = App::new();
         app.refresh(&store).unwrap();
         assert!(screen(&app).contains("•2"), "{}", screen(&app));
+        // Passing over it does not count; staying on it for a moment does.
         app.selected = app.rows.len() - 1;
-        app.on_key(&store, KeyCode::Enter).unwrap();
+        app.refresh(&store).unwrap();
+        app.refresh(&store).unwrap();
+        assert!(screen(&app).contains("•2"));
+        app.focus_since = Instant::now() - SEEN_AFTER;
+        app.refresh(&store).unwrap();
+        app.refresh(&store).unwrap();
         assert!(!screen(&app).contains("•2"));
     }
 }
