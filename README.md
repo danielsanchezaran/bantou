@@ -149,6 +149,13 @@ bantou pr own owner/name#12           # take over a pull request opened elsewher
 bantou pr follow owner/name#9         # be told when it merges or changes
 ```
 
+## Warning
+
+bantou and its monitor act with your own accounts and rights: they can merge pull requests and post
+on GitHub and Slack as you. Review what they do, keep the default of asking before every post and
+merge unless you have chosen otherwise, and try the desk first with `--dry-run`. The software is
+provided as is, without warranty; see the license.
+
 ## License
 
 Apache License 2.0; see [LICENSE](LICENSE).
