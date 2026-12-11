@@ -455,6 +455,11 @@ fn up(detached: bool, monitor_args: &[String]) -> Result<()> {
         tmux(&["new-session", "-d", "-s", TMUX_SESSION, "-n", "desk", &exe])?;
         tmux(&["split-window", "-h", "-l", "45%", "-t", &format!("{TMUX_SESSION}:desk"), &monitor])?;
         tmux(&["new-window", "-d", "-t", TMUX_SESSION, "-n", "poller", &format!("{exe} poll")])?;
+        // Moving between the desk and the chat: a click, or Alt with an arrow, no tmux prefix to learn.
+        tmux(&["set-option", "-t", TMUX_SESSION, "mouse", "on"])?;
+        tmux(&["set-option", "-t", TMUX_SESSION, "status-right", " click or Alt+←/→: desk / chat "])?;
+        tmux(&["bind-key", "-n", "M-Left", "select-pane", "-L"])?;
+        tmux(&["bind-key", "-n", "M-Right", "select-pane", "-R"])?;
     }
     if detached {
         println!("tmux attach -t {TMUX_SESSION}");
