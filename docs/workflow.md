@@ -160,6 +160,38 @@ max_alive = 4
 tools = ["Read", "Grep", "Glob"]
 ```
 
+### Running tests and cluster jobs (off by default)
+
+A reviewer has no shell. If you turn on `[reviewer.exec]`, it can run the repository's tests and time
+the branch against its base, but only through two wrappers of the desk that enforce the limits, never
+with a raw shell (it runs with `dontAsk`, so any other command is refused, and without your own
+settings and hooks):
+
+- `bantou reviewer-exec head|base -- <command>` runs in the snapshot of the head, or of the base
+  branch (fetched when this is on), behind your memory guard (by default `systemd-run --user --scope -q
+  -p MemoryMax=4G -p MemorySwapMax=0`), with a time limit per command and in all, no GPU (the CUDA and
+  ROCm devices are hidden), and without your GitHub, ssh, Slack and Anthropic credentials in its
+  environment. A command that mentions `gh`, `ssh`, `curl`, `push`, `sbatch` and the like is refused.
+  That word list is a best effort, not a sandbox: a pull request's tests are its own code, so turn this
+  on only for code you would run yourself.
+- `bantou reviewer-job submit <script>|status <job>|log <job>` is the only way to the cluster, for GPU
+  timing: it submits a script from the reviewer's own folder to `cluster_host` over ssh with
+  `submit_options` (by default `--export=ALL,PYTHONDONTWRITEBYTECODE=1`), refuses more than `jobs_max`
+  jobs, reads status and the job's output only for jobs it submitted, and records every job id as a note
+  on the pull request. The reviewer is told to follow the repository's own job rules and to report a
+  branch-versus-base timing table.
+
+```toml
+[reviewer.exec]
+enabled = false
+guard = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=4G", "-p", "MemorySwapMax=0"]
+command_seconds = 1800     # one command
+total_seconds = 7200       # all commands of one reviewer
+cluster_host = ""          # an ssh name; empty means no jobs
+jobs_max = 3
+submit_options = ["--export=ALL,PYTHONDONTWRITEBYTECODE=1"]
+```
+
 Restart the desk after editing `config.toml`. To follow what a reviewer did, resume its session by id
 from the folder it works in (`reviewers` shows the id).
 

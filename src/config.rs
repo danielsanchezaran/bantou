@@ -135,6 +135,49 @@ pub struct Reviewer {
     pub max_alive: usize,
     /// The tools a reviewer has: read-only ones. It has no shell, no editor and none of your MCP servers.
     pub tools: Vec<String>,
+    /// Running the pull request's tests and cluster jobs; off unless you turn it on.
+    pub exec: Exec,
+}
+
+/// What a reviewer may run, only through `bantou reviewer-exec` and `bantou reviewer-job`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Exec {
+    pub enabled: bool,
+    /// Put in front of every command: the memory guard of the machine.
+    pub guard: Vec<String>,
+    /// Seconds one command may run.
+    pub command_seconds: u64,
+    /// Seconds all commands of one reviewer may run together.
+    pub total_seconds: u64,
+    /// The cluster host for jobs (an ssh name); empty means no jobs.
+    pub cluster_host: String,
+    /// The ssh program.
+    pub ssh: String,
+    /// Options given to the cluster's submit command for every job, such as the environment it exports.
+    pub submit_options: Vec<String>,
+    /// Jobs one reviewer may submit.
+    pub jobs_max: u32,
+    /// Words a command may not contain (a best-effort list, not a sandbox).
+    pub deny: Vec<String>,
+}
+
+impl Default for Exec {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            guard: ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=4G", "-p", "MemorySwapMax=0"].map(String::from).to_vec(),
+            command_seconds: 1800,
+            total_seconds: 7200,
+            cluster_host: String::new(),
+            ssh: "ssh".to_string(),
+            submit_options: vec!["--export=ALL,PYTHONDONTWRITEBYTECODE=1".to_string()],
+            jobs_max: 3,
+            deny: ["gh", "ssh", "scp", "sftp", "rsync", "sbatch", "srun", "salloc", "sudo", "curl", "wget", "nc", "push", "systemctl"]
+                .map(String::from)
+                .to_vec(),
+        }
+    }
 }
 
 impl Default for Reviewer {
@@ -148,6 +191,7 @@ impl Default for Reviewer {
             diff_bytes: 60_000,
             max_alive: 4,
             tools: ["Read", "Grep", "Glob"].map(String::from).to_vec(),
+            exec: Exec::default(),
         }
     }
 }

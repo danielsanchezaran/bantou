@@ -298,6 +298,14 @@ CREATE TABLE reviewer (
   cost_usd REAL NOT NULL DEFAULT 0,
   runner_pid INTEGER NOT NULL DEFAULT 0
 );
+ALTER TABLE reviewer ADD COLUMN exec_seconds INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE reviewer_job (
+  reviewer_id TEXT NOT NULL REFERENCES reviewer(id) ON DELETE CASCADE,
+  job TEXT NOT NULL,
+  submitted_at TEXT NOT NULL,
+  script TEXT NOT NULL,
+  PRIMARY KEY (reviewer_id, job)
+);
 CREATE TABLE reviewer_msg (
   id INTEGER PRIMARY KEY,
   reviewer_id TEXT NOT NULL REFERENCES reviewer(id) ON DELETE CASCADE,

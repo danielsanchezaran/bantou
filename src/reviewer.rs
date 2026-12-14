@@ -97,6 +97,10 @@ impl Store {
         Ok(self.reviewers()?.into_iter().find(|row| row.pr == pr))
     }
 
+    pub fn reviewer_by_id(&self, id: &str) -> Result<Option<(ReviewerRow, bool)>> {
+        self.reviewer(id)
+    }
+
     fn reviewer(&self, id: &str) -> Result<Option<(ReviewerRow, bool)>> {
         let found = self
             .conn
@@ -371,8 +375,13 @@ pub fn points_in(answer: &str) -> Vec<(String, String)> {
 }
 
 /// The command line of one reviewer turn: the first one starts the fixed session, later ones resume it.
-pub fn command_args(settings: &Settings, id: &str, resume: bool) -> Vec<String> {
-    let mut args: Vec<String> = ["-p", "--output-format", "json", "--strict-mcp-config"].map(String::from).to_vec();
+pub fn command_args(settings: &Settings, id: &str, resume: bool, bin: Option<&str>) -> Vec<String> {
+    // Anything not explicitly allowed is refused (`dontAsk`), and none of the user's own settings, with
+    // their broad permissions and hooks, are read: without this a command outside the list still runs.
+    let mut args: Vec<String> =
+        ["-p", "--output-format", "json", "--strict-mcp-config", "--setting-sources=", "--permission-mode", "dontAsk"]
+            .map(String::from)
+            .to_vec();
     args.push(if resume { "--resume" } else { "--session-id" }.to_string());
     args.push(id.to_string());
     args.extend(["--model".to_string(), settings.model.clone(), "--max-turns".to_string(), settings.max_turns.to_string()]);
@@ -381,7 +390,13 @@ pub fn command_args(settings: &Settings, id: &str, resume: bool) -> Vec<String> 
     }
     // Only these tools exist for it; an empty list means none at all. One token: the option takes many
     // values and would swallow the prompt, which is why `--` ends the options.
-    args.push(format!("--tools={}", settings.tools.join(",")));
+    let mut tools = settings.tools.clone();
+    if let Some(bin) = bin {
+        // The shell exists for the desk's two wrappers and nothing else.
+        tools.push("Bash".to_string());
+        args.push(format!("--allowedTools=Bash({bin} reviewer-exec:*),Bash({bin} reviewer-job:*)"));
+    }
+    args.push(format!("--tools={}", tools.join(",")));
     args.push("--".to_string());
     args
 }
@@ -521,6 +536,9 @@ fn turn(store: &Store, config: &Config, reviewer: &ReviewerRow, question: &str) 
     std::fs::create_dir_all(&work).with_context(|| format!("could not create {}", work.display()))?;
     let prompt = if !started {
         fetch_tree(&config.gh, &pr.repo, &row.head_sha, &work.join("head"))?;
+        if settings.exec.enabled {
+            fetch_tree(&config.gh, &pr.repo, &row.base_branch, &work.join("base"))?;
+        }
         let diff = gh_text(&config.gh, &["pr", "diff", &pr.number.to_string(), "--repo", &pr.repo])?;
         let files = write_diffs(&work.join("diff"), &diff, settings.diff_bytes)?;
         brief(&row, &rules_text(store, config, &pr, &row.base_branch)?, &files, question)
@@ -533,8 +551,16 @@ fn turn(store: &Store, config: &Config, reviewer: &ReviewerRow, question: &str) 
     } else {
         follow_up(&row, &reviewer.head, None, question)
     };
+    let bin = std::env::current_exe().ok().map(|path| path.to_string_lossy().to_string()).filter(|_| settings.exec.enabled);
+    let prompt = match (&bin, !started) {
+        (Some(bin), true) => format!("{prompt}{}", crate::reviewer_exec::instructions(config, bin)),
+        _ => prompt,
+    };
     let mut command = Command::new(&settings.command);
-    command.args(command_args(settings, &reviewer.id, started)).arg(&prompt).current_dir(work).env("BANTOU_ROLE", ROLE);
+    command.args(command_args(settings, &reviewer.id, started, bin.as_deref())).arg(&prompt).current_dir(work).env("BANTOU_ROLE", ROLE);
+    if bin.is_some() {
+        command.env(crate::reviewer_exec::ENV_ID, &reviewer.id).env("BANTOU_DB", crate::config::store_path()?);
+    }
     let result = parse_output(&run_limited(command, settings.timeout_seconds)?)?;
     store.conn.execute("UPDATE reviewer SET head = ?2 WHERE id = ?1", params![reviewer.id, row.head_sha])?;
     Ok(result)
@@ -584,13 +610,17 @@ mod tests {
     #[test]
     fn the_command_line_is_cheap_read_only_and_resumable() {
         let settings = Settings::default();
-        let first = command_args(&settings, "abc", false).join(" ");
+        let first = command_args(&settings, "abc", false, None).join(" ");
         assert!(first.contains("-p") && first.contains("--session-id abc") && !first.contains("--resume"), "{first}");
         assert!(first.contains("--model sonnet") && first.contains("--max-turns 12") && first.contains("--max-budget-usd 1.00"), "{first}");
         assert!(first.contains("--tools=Read,Grep,Glob") && first.contains("--strict-mcp-config"), "{first}");
-        let later = command_args(&Settings { max_budget_cents: 0, tools: vec![], ..settings }, "abc", true).join(" ");
+        assert!(first.contains("--setting-sources= ") && first.contains("--permission-mode dontAsk"), "{first}");
+        let later = command_args(&Settings { max_budget_cents: 0, tools: vec![], ..settings.clone() }, "abc", true, None).join(" ");
         assert!(later.contains("--resume abc") && !later.contains("--session-id") && !later.contains("--max-budget-usd"), "{later}");
         assert!(later.ends_with("--tools= --"), "{later}");
+        let running = command_args(&settings, "abc", false, Some("/bin/bantou")).join(" ");
+        assert!(running.contains("--tools=Read,Grep,Glob,Bash"), "{running}");
+        assert!(running.contains("--allowedTools=Bash(/bin/bantou reviewer-exec:*),Bash(/bin/bantou reviewer-job:*)"), "{running}");
     }
 
     #[test]
@@ -672,7 +702,7 @@ printf '{"type":"result","is_error":false,"result":"%s","num_turns":2,"total_cos
                 tarball.display()
             ),
         );
-        std::env::set_var("BANTOU_REVIEWERS_DIR", folder.path().join("reviewers"));
+        std::env::set_var("BANTOU_REVIEWERS_DIR", std::env::temp_dir().join(format!("bantou-reviewers-test-{}", std::process::id())));
         let store = sample_store();
         let config = Config { gh, reviewer: Settings { command: claude, ..Settings::default() }, ..Config::default() };
         let pr = PrRef::parse("acme/widgets#1").unwrap();

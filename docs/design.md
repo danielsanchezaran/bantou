@@ -237,6 +237,14 @@ cannot post, merge or write. The answer is stored, its fenced `json` block of po
 `review_points`, and a `reviewer_answer` event reaches the monitor. The poller ends a reviewer when its
 pull request merges or closes; an answer that arrives after the end is dropped.
 
+With `[reviewer.exec]` enabled (`src/reviewer_exec.rs`) the runner also fetches the base branch to `base/`,
+gives the reviewer `Bash` limited by `--allowedTools` to two wrappers, and runs it with
+`--permission-mode dontAsk --setting-sources=` (without these, a command outside the list still runs
+under the user's own broad settings). `reviewer-exec` runs a command in `head/` or `base/` behind the
+configured memory guard with per-command and total time limits, the GPU hidden and credentials removed
+from the environment; `reviewer-job` submits a script from the reviewer's folder over ssh, caps the number
+of jobs, records each id (`reviewer_job`, a note on the pull request) and reads only those jobs.
+
 ## 7. Inbox
 
 An item is something that waits for the user. Types:

@@ -15,6 +15,7 @@ mod poller;
 mod rest;
 mod review;
 mod reviewer;
+mod reviewer_exec;
 mod sessions;
 mod setup;
 mod slack;
@@ -88,6 +89,24 @@ enum Command {
     /// Answer the questions queued for a headless reviewer (started by the monitor's ask_reviewer)
     #[command(hide = true)]
     ReviewerRun { id: String },
+    /// What a reviewer may run, for the reviewer only: a command in the head or base of its pull request
+    #[command(hide = true)]
+    ReviewerExec {
+        /// `head` or `base`
+        which: String,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// What a reviewer may do on the cluster, for the reviewer only: submit, status, log
+    #[command(hide = true)]
+    ReviewerJob {
+        action: String,
+        /// A script under the reviewer's folder (submit) or a job number
+        target: String,
+        /// Lines of the log to show
+        #[arg(long, default_value_t = 80)]
+        lines: u32,
+    },
     /// Rest until a time (the monitor is asked nothing and posts nothing), end the rest, or show it
     Rest {
         /// 17:00, Mon 08:57, tomorrow 08:00 or an RFC 3339 time, in local time
@@ -378,6 +397,12 @@ fn main() -> Result<()> {
         }
         Command::ReviewerRun { id } => {
             reviewer::run(&store, &config, &id)?;
+        }
+        Command::ReviewerExec { which, command } => {
+            std::process::exit(reviewer_exec::exec(&store, &config, &which, &command)?);
+        }
+        Command::ReviewerJob { action, target, lines } => {
+            print!("{}", reviewer_exec::job(&store, &config, &action, &target, lines)?);
         }
         Command::Rest { until, off } => {
             let now = chrono::Utc::now();
