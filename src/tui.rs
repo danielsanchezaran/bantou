@@ -325,6 +325,7 @@ impl App {
             self.focus = focus;
             self.focus_since = Instant::now();
             self.conversation_scroll = 0;
+            self.item_scroll = 0;
         }
         // A pull request looked at for a moment has been seen; passing over it while moving does not count.
         if let Some(Row::Pr(item)) = self.rows.get(self.selected) {
@@ -428,9 +429,12 @@ impl App {
         }
         match key {
             KeyCode::Char('t') if !self.focus.is_empty() => self.input = Some(String::new()),
-            // PgUp / PgDn scroll the conversation of the selection; a new selection starts at its newest line.
-            KeyCode::PageUp => self.conversation_scroll += 5,
-            KeyCode::PageDown => self.conversation_scroll = self.conversation_scroll.saturating_sub(5),
+            // [ / ] scroll the conversation of the selection; a new selection starts at its newest line.
+            KeyCode::Char('[') => self.conversation_scroll += 5,
+            KeyCode::Char(']') => self.conversation_scroll = self.conversation_scroll.saturating_sub(5),
+            // PgUp / PgDn scroll the details: a long summary is read to its last line.
+            KeyCode::PageUp => self.item_scroll = self.item_scroll.saturating_sub(5),
+            KeyCode::PageDown => self.item_scroll += 5,
             KeyCode::Char('q') => return Ok(false),
             KeyCode::Char('i') if !self.items.is_empty() => {
                 self.pane = Pane::Inbox;
@@ -737,32 +741,30 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     let title = match (app.pane, app.rows.get(app.selected)) {
         (Pane::Inbox, _) => " Item  (PgUp/PgDn to scroll) ".to_string(),
-        (Pane::Board | Pane::Chat, Some(Row::Pr(item))) => format!(" {} ", short(&item.pr)),
-        _ => " Details ".to_string(),
+        (Pane::Board | Pane::Chat, Some(Row::Pr(item))) => format!(" {}  (PgUp/PgDn to scroll) ", short(&item.pr)),
+        _ => " Details  (PgUp/PgDn to scroll) ".to_string(),
     };
-    // The text of an inbox item scrolls, but never past its last line.
-    let item_scroll = if app.pane == Pane::Inbox {
-        let width = details_area.width.saturating_sub(2).max(1) as usize;
+    // The details scroll, but never past their last line; the area is the one they are drawn in.
+    let details_widget = |area: Rect| {
+        let width = area.width.saturating_sub(2).max(1) as usize;
         let height: usize = app.details.iter().map(|line| line.width().div_ceil(width).max(1)).sum();
-        app.item_scroll.min(height.saturating_sub(details_area.height.saturating_sub(2) as usize)) as u16
-    } else {
-        0
+        let scroll = app.item_scroll.min(height.saturating_sub(area.height.saturating_sub(2) as usize)) as u16;
+        Paragraph::new(app.details.clone())
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0))
+            .block(Block::new().borders(Borders::ALL).title(title.clone()))
     };
-    let details = Paragraph::new(app.details.clone())
-        .wrap(Wrap { trim: false })
-        .scroll((item_scroll, 0))
-        .block(Block::new().borders(Borders::ALL).title(title));
     if app.pane == Pane::Inbox || app.focus.is_empty() {
-        frame.render_widget(details, details_area);
+        frame.render_widget(details_widget(details_area), details_area);
     } else {
         // The conversation about the selection under its details; the newest lines stay in view.
         let [details_area, talk_area] = Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(details_area);
-        frame.render_widget(details, details_area);
+        frame.render_widget(details_widget(details_area), details_area);
         let typing = app.input.is_some();
         let block = Block::new()
             .borders(Borders::ALL)
             .border_style(if typing { Style::new().fg(Color::Cyan) } else { Style::new() })
-            .title(" Conversation  (t to write, PgUp/PgDn to scroll) ");
+            .title(" Conversation  (t to write, [ ] to scroll) ");
         let inner_width = talk_area.width.saturating_sub(2).max(1) as usize;
         let height: usize = app.conversation.iter().map(|line| line.width().div_ceil(inner_width).max(1)).sum();
         let bottom = height.saturating_sub(talk_area.height.saturating_sub(2) as usize);
@@ -1148,6 +1150,26 @@ mod tests {
     }
 
     #[test]
+    fn a_long_summary_on_the_board_is_read_to_its_last_line_and_a_new_selection_starts_at_the_top() {
+        let store = sample_store();
+        let text: String = (1..=30).map(|n| format!("summary line {n}\n")).collect();
+        let mark = crate::marks::Mark { name: "summary".into(), text, at: "2030-01-01T00:00:00Z".into(), ..Default::default() };
+        store.set_mark("acme/widgets#1", &mark).unwrap();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        app.on_key(&store, KeyCode::Down).unwrap();
+        let shown = screen(&app);
+        assert!(shown.contains("summary line 1") && !shown.contains("summary line 30"), "{shown}");
+        for _ in 0..30 {
+            app.on_key(&store, KeyCode::PageDown).unwrap();
+        }
+        let shown = screen(&app);
+        assert!(shown.contains("summary line 30") && !shown.contains("summary line 1\n"), "{shown}");
+        app.on_key(&store, KeyCode::Down).unwrap();
+        assert_eq!(app.item_scroll, 0, "a new selection starts at the top");
+    }
+
+    #[test]
     fn a_long_draft_in_the_inbox_is_read_in_full_by_scrolling() {
         let store = sample_store();
         let long: String = (1..=60).map(|n| format!("line {n} of the draft\n")).collect();
@@ -1259,12 +1281,12 @@ mod tests {
         app.refresh(&store).unwrap();
         let text = screen(&app);
         assert!(text.contains("agent: Pinged the reviewer.") && !text.contains("(not read yet)"), "{text}");
-        // PgUp scrolls the conversation back; a new selection starts at its newest line.
-        app.on_key(&store, KeyCode::PageUp).unwrap();
+        // [ scrolls the conversation back; a new selection starts at its newest line.
+        app.on_key(&store, KeyCode::Char('[')).unwrap();
         assert_eq!(app.conversation_scroll, 5);
-        app.on_key(&store, KeyCode::PageDown).unwrap();
+        app.on_key(&store, KeyCode::Char(']')).unwrap();
         assert_eq!(app.conversation_scroll, 0);
-        app.on_key(&store, KeyCode::PageUp).unwrap();
+        app.on_key(&store, KeyCode::Char('[')).unwrap();
         // Another pull request has its own conversation.
         app.on_key(&store, KeyCode::Down).unwrap();
         assert_eq!(app.conversation_scroll, 0);
