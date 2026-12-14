@@ -53,7 +53,9 @@ or conflicting, grey draft, bright green ✔ ready to merge, purple merged.
 | `•n` | n events you have not seen |
 | `●` | the light |
 
-Select a row: the **details** show the monitor's summary (what you need to know or do), then the
+Select a row: the **details** show the monitor's summary (what you need to know or do; it should say
+what the pull request is about in its first line, then your open point, what changed and what was
+found, without shorthand you were not given), then the
 open inbox items about it. Under it is **the conversation** about that row: type to the monitor
 about exactly that pull request or group, and it answers there. The **inbox** ("Needs you") lists
 decisions, posts to approve and merge questions.
@@ -64,7 +66,7 @@ decisions, posts to approve and merge questions.
 | `t` | type to the monitor about the selected row |
 | `i` | go to the inbox and back; there `1`–`9` choose an answer, `t` types one, `x` drops the item |
 | `m` | change the merge mode of the pull request: `M` manual, `?` ask, `A` auto |
-| `PgUp` `PgDn` | scroll the conversation |
+| `PgUp` `PgDn` | scroll the conversation; in the inbox, scroll the text of the item (a long draft is read in full) |
 | `F2` | move the keys between the board and Claude Code (`c` also goes there) |
 | `Enter` | fold a group, or mark a pull request's events as seen |
 | `q` | quit |

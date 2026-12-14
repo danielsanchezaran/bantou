@@ -204,6 +204,8 @@ pub struct App {
     /// Inbox items still open, then the answered ones the monitor has not closed.
     pub items: Vec<ItemRow>,
     pub item_selected: usize,
+    /// Lines the text of the selected inbox item is scrolled down from its first line.
+    pub item_scroll: usize,
     /// The row the user is on, by identity, per tab: a refresh or a change of rows keeps it there.
     anchors: Vec<String>,
     /// The inbox item the user is on, by id.
@@ -241,6 +243,7 @@ impl App {
             rows: Vec::new(),
             items: Vec::new(),
             item_selected: 0,
+            item_scroll: 0,
             anchors: vec![String::new(); Tab::ALL.len()],
             item_anchor: None,
             input: None,
@@ -360,13 +363,18 @@ impl App {
         }
         match key {
             KeyCode::Down | KeyCode::Char('j') => {
+                self.item_scroll = 0;
                 self.item_selected = (self.item_selected + 1) % self.items.len().max(1);
                 self.item_anchor = self.items.get(self.item_selected).map(|item| item.id);
             }
             KeyCode::Up | KeyCode::Char('k') => {
+                self.item_scroll = 0;
                 self.item_selected = (self.item_selected + self.items.len().max(1) - 1) % self.items.len().max(1);
                 self.item_anchor = self.items.get(self.item_selected).map(|item| item.id);
             }
+            // The text of the item scrolls, so a long draft can be read in full.
+            KeyCode::PageUp => self.item_scroll = self.item_scroll.saturating_sub(5),
+            KeyCode::PageDown => self.item_scroll += 5,
             KeyCode::Char('i') | KeyCode::Esc => self.pane = Pane::Board,
             KeyCode::Char('t') => self.input = Some(String::new()),
             KeyCode::Char('x') => {
@@ -424,7 +432,10 @@ impl App {
             KeyCode::PageUp => self.conversation_scroll += 5,
             KeyCode::PageDown => self.conversation_scroll = self.conversation_scroll.saturating_sub(5),
             KeyCode::Char('q') => return Ok(false),
-            KeyCode::Char('i') if !self.items.is_empty() => self.pane = Pane::Inbox,
+            KeyCode::Char('i') if !self.items.is_empty() => {
+                self.pane = Pane::Inbox;
+                self.item_scroll = 0;
+            }
             // During the walkthrough, n tells the agent the user is ready for the next step.
             KeyCode::Char('n') if store.meta(crate::tour::STEP_KEY)?.is_some_and(|step| step != "0") => {
                 store.add_desk_msg(&format!("desk:{}", crate::tour::TOUR_MARK), "user", "next", &now())?;
@@ -725,11 +736,22 @@ pub fn draw(frame: &mut Frame, app: &App) {
     frame.render_stateful_widget(inbox, inbox_area, &mut ListState::default().with_selected(selected));
 
     let title = match (app.pane, app.rows.get(app.selected)) {
-        (Pane::Inbox, _) => " Item ".to_string(),
+        (Pane::Inbox, _) => " Item  (PgUp/PgDn to scroll) ".to_string(),
         (Pane::Board | Pane::Chat, Some(Row::Pr(item))) => format!(" {} ", short(&item.pr)),
         _ => " Details ".to_string(),
     };
-    let details = Paragraph::new(app.details.clone()).wrap(Wrap { trim: false }).block(Block::new().borders(Borders::ALL).title(title));
+    // The text of an inbox item scrolls, but never past its last line.
+    let item_scroll = if app.pane == Pane::Inbox {
+        let width = details_area.width.saturating_sub(2).max(1) as usize;
+        let height: usize = app.details.iter().map(|line| line.width().div_ceil(width).max(1)).sum();
+        app.item_scroll.min(height.saturating_sub(details_area.height.saturating_sub(2) as usize)) as u16
+    } else {
+        0
+    };
+    let details = Paragraph::new(app.details.clone())
+        .wrap(Wrap { trim: false })
+        .scroll((item_scroll, 0))
+        .block(Block::new().borders(Borders::ALL).title(title));
     if app.pane == Pane::Inbox || app.focus.is_empty() {
         frame.render_widget(details, details_area);
     } else {
@@ -1123,6 +1145,37 @@ mod tests {
         crate::rest::stop(&store).unwrap();
         app.refresh(&store).unwrap();
         assert!(!screen(&app).contains("resting"));
+    }
+
+    #[test]
+    fn a_long_draft_in_the_inbox_is_read_in_full_by_scrolling() {
+        let store = sample_store();
+        let long: String = (1..=60).map(|n| format!("line {n} of the draft\n")).collect();
+        let item = crate::store::NewItem {
+            kind: "approve_post".to_string(),
+            title: "Post to the thread?".to_string(),
+            body: long,
+            refs: vec!["acme/widgets#1".to_string()],
+            options: vec!["post".to_string()],
+            ..crate::store::NewItem::default()
+        };
+        store.add_item(&item, "2030-01-01T00:00:00Z").unwrap();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        app.pane = Pane::Inbox;
+        app.refresh(&store).unwrap();
+        let shown = screen(&app);
+        assert!(shown.contains("line 1 of the draft") && !shown.contains("line 60 of the draft"), "{shown}");
+        for _ in 0..40 {
+            app.on_key(&store, KeyCode::PageDown).unwrap();
+        }
+        let shown = screen(&app);
+        assert!(
+            shown.contains("line 60 of the draft") && !shown.contains("line 1 of the draft"),
+            "the end is reachable, not past it: {shown}"
+        );
+        app.on_key(&store, KeyCode::PageUp).unwrap();
+        assert!(app.item_scroll < 200);
     }
 
     #[test]
