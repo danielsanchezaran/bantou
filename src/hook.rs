@@ -303,6 +303,10 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
     // The monitor may have two copies of each hook: its own, which carry its role, and the user-wide
     // ones. The first copy to claim an event answers it, the other says nothing, so nothing is said
     // twice and nothing is lost. A copy without the role lets the one with it claim first.
+    // A headless reviewer is the desk's own child: it is registered when asked for, and nothing is said to it.
+    if env.role == crate::reviewer::ROLE {
+        return Ok(None);
+    }
     if !claim(store, event, input, env, now)? {
         return Ok(None);
     }

@@ -115,6 +115,46 @@ impl Default for Review {
     }
 }
 
+/// The headless reviewer sessions the monitor can start: Claude Code run with `-p`, one per pull request.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Reviewer {
+    /// The program to run.
+    pub command: String,
+    /// A cheaper model than the monitor's.
+    pub model: String,
+    /// Turns one answer may take.
+    pub max_turns: u32,
+    /// Cents one answer may cost; zero means no limit.
+    pub max_budget_cents: u32,
+    /// Seconds before one answer is given up.
+    pub timeout_seconds: u64,
+    /// Bytes of diff put into a brief; the rest is cut and says so.
+    pub diff_bytes: usize,
+    /// Reviewers alive at once.
+    pub max_alive: usize,
+    /// The tools a reviewer has: read-only ones. It has no shell, no editor and none of your MCP servers.
+    pub tools: Vec<String>,
+    /// The folder a reviewer works in; with a checkout here it can read files. Empty means an empty folder of its own.
+    pub workdir: String,
+}
+
+impl Default for Reviewer {
+    fn default() -> Self {
+        Self {
+            command: "claude".to_string(),
+            model: "sonnet".to_string(),
+            max_turns: 12,
+            max_budget_cents: 100,
+            timeout_seconds: 900,
+            diff_bytes: 60_000,
+            max_alive: 4,
+            tools: ["Read", "Grep", "Glob"].map(String::from).to_vec(),
+            workdir: String::new(),
+        }
+    }
+}
+
 /// Which posts wait for the user's approval in the inbox.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
@@ -139,6 +179,7 @@ pub struct Config {
     pub slack: Slack,
     pub merge: Merge,
     pub review: Review,
+    pub reviewer: Reviewer,
     pub reply: Reply,
 }
 
@@ -153,6 +194,7 @@ impl Default for Config {
             slack: Slack::default(),
             merge: Merge::default(),
             review: Review::default(),
+            reviewer: Reviewer::default(),
             reply: Reply::default(),
         }
     }

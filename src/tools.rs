@@ -181,6 +181,21 @@ pub fn tools() -> Vec<Tool> {
             ),
         },
         Tool {
+            name: "ask_reviewer",
+            description: "Ask the headless reviewer of a pull request a question; the first question starts it (a cheaper model, a short brief of review_rules and the diff, read-only tools; it cannot post, merge or write code). Later questions resume it with its context, and carry only the diff of new commits if the head moved. Use it when the user asks for a review (`review this pull request`) or a follow-up (`is the fix right?`, `re-check on the new head`). It answers in the background: the answer comes as a `reviewer_answer` change, its points are recorded as review points, and you relay both to the user. Reviewers are reached only through you.",
+            schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT }, "text": { "type": "string", "description": "The question, or `review this pull request`" } }), &["pr", "text"]),
+        },
+        Tool {
+            name: "reviewers",
+            description: "The reviewers alive: pull request, model, state (working, queued, idle), turns, cost so far, and the last answer in full.",
+            schema: object(json!({}), &[]),
+        },
+        Tool {
+            name: "end_reviewer",
+            description: "End the reviewer of a pull request now. They also end by themselves when the pull request merges or closes.",
+            schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT } }), &["pr"]),
+        },
+        Tool {
             name: "set_summary",
             description: "Renew a pull request's `summary` mark and, in the same call, the `summary` of its group and the desk's `today`, so the three cannot drift apart. `text` is the pull request's summary (tied to its current head; `turn` as in set_mark); `group_text` renews the summary of every group the pull request is in; `today` renews the desk's `today` mark. Leave out what did not change.",
             schema: object(
@@ -637,6 +652,19 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             store.set_mark(target, &mark)?;
             Ok(json!({ "target": target, "mark": mark.name, "shown": !mark.text.trim().is_empty() }))
         }
+        "ask_reviewer" => {
+            let pr = PrRef::parse(text(args, "pr")?)?;
+            let (id, fresh) = crate::reviewer::ask(store, config, &pr, text(args, "text")?, &now())?;
+            crate::reviewer::spawn_runner(&id)?;
+            Ok(
+                json!({ "pr": pr.to_string(), "reviewer": id, "started": fresh, "note": "It answers in the background; the answer comes as a reviewer_answer change." }),
+            )
+        }
+        "reviewers" => crate::reviewer::list(store),
+        "end_reviewer" => {
+            let pr = PrRef::parse(text(args, "pr")?)?;
+            Ok(json!({ "pr": pr.to_string(), "ended": store.end_reviewer(&pr.to_string(), "ended by the monitor", &now())? }))
+        }
         "set_summary" => {
             let pr = PrRef::parse(text(args, "pr")?)?;
             let row = store.get_pr(&pr)?.with_context(|| format!("{pr} is not watched"))?;
@@ -977,6 +1005,25 @@ mod tests {
 
     fn run(store: &mut Store, name: &str, args: Value) -> Value {
         call(store, &Config::default(), "monitor", name, &args).unwrap()
+    }
+
+    #[test]
+    fn the_monitor_asks_lists_and_ends_a_reviewer_through_tools() {
+        let mut store = sample_store();
+        let config = Config::default();
+        let asked =
+            call(&mut store, &config, "monitor", "ask_reviewer", &json!({ "pr": "acme/widgets#1", "text": "review this pull request" }))
+                .unwrap();
+        assert_eq!(asked["started"], true);
+        let listed = call(&mut store, &config, "monitor", "reviewers", &json!({})).unwrap();
+        assert_eq!(
+            (listed["reviewers"][0]["pr"].as_str(), listed["reviewers"][0]["state"].as_str()),
+            (Some("acme/widgets#1"), Some("queued"))
+        );
+        assert_eq!(call(&mut store, &config, "monitor", "end_reviewer", &json!({ "pr": "acme/widgets#1" })).unwrap()["ended"], true);
+        let none = call(&mut store, &config, "monitor", "reviewers", &json!({})).unwrap();
+        assert!(none["reviewers"].is_null() || none["reviewers"] == json!([]), "{none}");
+        assert!(call(&mut store, &config, "monitor", "ask_reviewer", &json!({ "pr": "acme/widgets#1", "text": " " })).is_err());
     }
 
     #[test]

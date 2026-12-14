@@ -284,6 +284,30 @@ ALTER TABLE task ADD COLUMN commit_sha TEXT NOT NULL DEFAULT '';
 ALTER TABLE task ADD COLUMN wait_pr TEXT NOT NULL DEFAULT '';
 ALTER TABLE task ADD COLUMN wait_until TEXT NOT NULL DEFAULT '';
 "#,
+    r#"
+CREATE TABLE reviewer (
+  id TEXT PRIMARY KEY,
+  pr TEXT NOT NULL,
+  model TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  last_used TEXT NOT NULL DEFAULT '',
+  ended_at TEXT NOT NULL DEFAULT '',
+  ended_reason TEXT NOT NULL DEFAULT '',
+  head TEXT NOT NULL DEFAULT '',
+  turns INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  runner_pid INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE reviewer_msg (
+  id INTEGER PRIMARY KEY,
+  reviewer_id TEXT NOT NULL REFERENCES reviewer(id) ON DELETE CASCADE,
+  asked_at TEXT NOT NULL,
+  question TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  answered_at TEXT NOT NULL DEFAULT '',
+  answer TEXT NOT NULL DEFAULT ''
+);
+"#,
 ];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.

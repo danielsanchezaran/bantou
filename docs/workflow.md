@@ -123,6 +123,40 @@ config folder (`~/.config/bantou/monitor.md`). The monitor reads it after the bu
 wins over them. Repositories can bring their own review rules; without them `rules/default.md`
 applies.
 
+## Headless reviewers
+
+When you ask the monitor for a review ("review #12"), it can start a reviewer: a separate Claude Code
+run with `-p`, one per pull request, with a fixed session id. It lives on after the first review, so
+you can ask follow-ups ("is the fix right?", "re-check on the new head") and it keeps what it
+learned. You never talk to it: you ask the monitor, which asks the reviewer (`ask_reviewer`) and tells
+you the answer when it arrives (a `reviewer_answer` change; the answer comes in the background, so the
+monitor is not blocked).
+
+- **Cheap.** It runs on a cheaper model (`sonnet` by default), gets a short brief (the review rules and
+  the diff, cut at `diff_bytes`), and a follow-up carries only the diff of the commits since its last
+  look. Each answer is limited in turns and cost.
+- **Safe.** It has read-only tools, no shell, none of your MCP servers and no desk hooks: it cannot post
+  on GitHub or Slack, merge, or write code. Its open points are recorded as review points by the desk.
+- **Visible.** It shows in the Sessions tab as `reviewer-<repo><number>-…`; `reviewers` lists them with
+  state (working, queued, idle), turns, cost and the last answer; `end_reviewer` ends one. A reviewer
+  ends by itself when its pull request merges or closes. At most `max_alive` live at once.
+
+```toml
+[reviewer]
+command = "claude"
+model = "sonnet"
+max_turns = 12
+max_budget_cents = 100     # per answer; 0 means no limit
+timeout_seconds = 900
+diff_bytes = 60000
+max_alive = 4
+tools = ["Read", "Grep", "Glob"]
+workdir = ""               # a checkout here lets it read files; empty is an empty folder of its own
+```
+
+Restart the desk after editing `config.toml`. To follow what a reviewer did, resume its session by id
+from the folder it works in (`reviewers` shows the id).
+
 ## Working hours and rest
 
 Set the hours in `config.toml` (`bantou init` asks): the days, the hours, and an earlier end on some

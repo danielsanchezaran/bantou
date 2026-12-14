@@ -14,6 +14,7 @@ mod model;
 mod poller;
 mod rest;
 mod review;
+mod reviewer;
 mod sessions;
 mod setup;
 mod slack;
@@ -84,6 +85,9 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         timeout: u64,
     },
+    /// Answer the questions queued for a headless reviewer (started by the monitor's ask_reviewer)
+    #[command(hide = true)]
+    ReviewerRun { id: String },
     /// Rest until a time (the monitor is asked nothing and posts nothing), end the rest, or show it
     Rest {
         /// 17:00, Mon 08:57, tomorrow 08:00 or an RFC 3339 time, in local time
@@ -371,6 +375,9 @@ fn main() -> Result<()> {
         Command::Wait { timeout } => {
             let caller = cli::caller(&store, named)?;
             cli::wait(&mut store, &config, &caller, timeout)?
+        }
+        Command::ReviewerRun { id } => {
+            reviewer::run(&store, &config, &id)?;
         }
         Command::Rest { until, off } => {
             let now = chrono::Utc::now();

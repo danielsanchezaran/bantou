@@ -223,6 +223,19 @@ with the reason, while reads and the desk's own commands pass. Nothing is droppe
 as at any other time, so the first hook or wait after the rest delivers them once. The desk footer
 shows `☾ resting until …`. Developer sessions are not affected.
 
+### 6b. Headless reviewers
+
+`ask_reviewer` (`src/reviewer.rs`) queues a question in `reviewer_msg` for the reviewer of a pull request,
+creating the `reviewer` row, and a session row with role `reviewer`, on the first question, and starts
+`bantou reviewer-run <id>` in the background. The runner (one per reviewer at a time, claimed by pid)
+answers the queue in order with `claude -p --session-id <id>` the first time (a brief of the rules at the
+base branch and the diff) and `--resume <id>` later (the question, plus the diff between the last head
+it saw and the current one). It runs with `--tools=<read-only list>`, `--strict-mcp-config` with no config
+(none of the user's MCP servers) and `BANTOU_ROLE=reviewer`, which makes the hooks do nothing, so it
+cannot post, merge or write. The answer is stored, its fenced `json` block of points goes to
+`review_points`, and a `reviewer_answer` event reaches the monitor. The poller ends a reviewer when its
+pull request merges or closes; an answer that arrives after the end is dropped.
+
 ## 7. Inbox
 
 An item is something that waits for the user. Types:

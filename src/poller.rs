@@ -58,6 +58,7 @@ pub fn apply(store: &mut Store, snapshots: &[PrSnapshot], me: &str, now: &str) -
             if matches!(event.kind.as_str(), "merged" | "closed") {
                 store.unpark_waiting_on(&snapshot.pr, if event.kind == "merged" { "merged" } else { "was closed" }, now)?;
                 store.close_tasks_of(&snapshot.pr, if event.kind == "merged" { "merged" } else { "closed" }, now)?;
+                store.end_reviewer(&snapshot.pr.to_string(), if event.kind == "merged" { "merged" } else { "closed" }, now)?;
             }
         }
     }
