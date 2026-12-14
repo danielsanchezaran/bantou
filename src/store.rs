@@ -553,6 +553,27 @@ fn event_from_row(row: &Row<'_>) -> rusqlite::Result<EventRow> {
     })
 }
 
+/// A store made while the reviewer tables were new has them without what came into the same schema
+/// change later (`exec_seconds`, `reviewer_job`): the change was already counted as done. This adds
+/// what is missing, whatever state the file is in.
+fn repair_reviewer_tables(conn: &Connection) -> Result<()> {
+    let has_column: bool = conn.prepare("SELECT 1 FROM pragma_table_info('reviewer') WHERE name = 'exec_seconds'")?.exists([])?;
+    let has_table: bool = conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reviewer'")?.exists([])?;
+    if has_table && !has_column {
+        conn.execute_batch("ALTER TABLE reviewer ADD COLUMN exec_seconds INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS reviewer_job (
+           reviewer_id TEXT NOT NULL REFERENCES reviewer(id) ON DELETE CASCADE,
+           job TEXT NOT NULL,
+           submitted_at TEXT NOT NULL,
+           script TEXT NOT NULL,
+           PRIMARY KEY (reviewer_id, job)
+         );",
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Opens the store at `path`, creating the file and running any schema changes not yet applied.
     pub fn open(path: &Path) -> Result<Self> {
@@ -578,6 +599,7 @@ impl Store {
             conn.execute_batch(&format!("BEGIN;\n{migration}\nPRAGMA user_version = {};\nCOMMIT;", index + 1))
                 .with_context(|| format!("schema change {} failed", index + 1))?;
         }
+        repair_reviewer_tables(&conn)?;
         let store = Self { conn };
         // Once, when the closing rules arrived: tasks left open by the old way are closed by them.
         if store.meta("zombie_tasks_closed")?.is_none() {
@@ -1175,6 +1197,28 @@ mod tests {
             at: "2030-01-02T00:00:00Z".to_string(),
             own: false,
         }
+    }
+
+    #[test]
+    fn a_store_made_before_the_exec_columns_is_repaired_when_opened() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("old.db");
+        {
+            let store = Store::open(&path).unwrap();
+            // What the store looked like after the first reviewers commit.
+            store.conn.execute_batch("DROP TABLE reviewer_job; ALTER TABLE reviewer DROP COLUMN exec_seconds;").unwrap();
+            store
+                .conn
+                .execute("INSERT INTO reviewer (id, pr, model, started_at) VALUES ('r', 'acme/widgets#1', 'sonnet', 't')", [])
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let seconds: i64 = store.conn.query_row("SELECT exec_seconds FROM reviewer WHERE id = 'r'", [], |row| row.get(0)).unwrap();
+        assert_eq!(seconds, 0, "the column exists and the row kept its data");
+        store.conn.execute("INSERT INTO reviewer_job (reviewer_id, job, submitted_at, script) VALUES ('r', '1', 't', 's')", []).unwrap();
+        // Opening again changes nothing.
+        drop(store);
+        assert!(Store::open(&path).is_ok());
     }
 
     #[test]
