@@ -162,7 +162,13 @@ hooks joins by hand: `bantou join <name>`, `BANTOU_SESSION=<name>` in its enviro
   on the desk. Its answer must go to the same row with `say`. The monitor's stop hook now blocks until
   it does; if it persists, tell the monitor to answer with `say` on that row.
 - **A summary looks old**: the monitor's stop hook names summaries older than what changed (an event,
-  a task message, a closed item, a conversation line). Ask the monitor to renew it.
+  a task message, a closed item, a conversation line). Ask the monitor to renew it. Three things keep
+  that quiet where nothing real changed: summaries written within ten seconds of each other count as
+  one batch (a group's or the desk's `today` is not demanded again because a member's landed a moment
+  later); `behind`, `ci_passed` and `ready_for_review` events, and the `merged` of a merge the monitor
+  started on that head (`mark_merging`), do not make a summary old; and the monitor's `set_summary`
+  tool renews a pull request's summary, its group's and the desk's `today` in one call, so the three
+  cannot drift apart.
 - **A session does not receive tasks**: it needs the hooks (`bantou install`, then a new session)
   and a running `bantou wait`. `bantou task list` shows what waits for it; a task with no answer
   for 15 minutes is named to the monitor.

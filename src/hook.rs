@@ -203,8 +203,28 @@ fn outdated_marks(store: &Store) -> Result<Option<String>> {
 
 /// One line naming the summaries that an update after them has made old: a group's summary older than
 /// a member's, and the desk's `today` older than any summary.
+/// Seconds within which summaries written one after the other count as written together: one batch of
+/// parallel calls does not land in the same instant.
+const BATCH_SECONDS: i64 = 10;
+
+/// Whether `later` is after `earlier` by more than a batch.
+fn after_batch(later: &str, earlier: &str) -> bool {
+    match (chrono::DateTime::parse_from_rfc3339(later), chrono::DateTime::parse_from_rfc3339(earlier)) {
+        (Ok(later), Ok(earlier)) => (later - earlier).num_seconds() > BATCH_SECONDS,
+        _ => later > earlier,
+    }
+}
+
+/// Events that need no new summary: a push that left the branch behind, checks that passed, a draft made
+/// ready, and the merge the monitor itself started on that head.
+fn low_signal(what: &str, merging_head: Option<&str>, head: &str) -> bool {
+    let kind = what.split(" by ").next().unwrap_or_default();
+    matches!(kind, "behind" | "ci_passed" | "ready_for_review") || (kind == "merged" && merging_head == Some(head))
+}
+
 fn stale_summaries(store: &Store) -> Result<Option<String>> {
     let marks = store.marks()?;
+    let merging = store.flags(crate::store::FLAG_MERGING)?;
     let summary_at = |target: &str| {
         marks.get(target).and_then(|list| list.iter().find(|mark| mark.name == crate::marks::SUMMARY)).map(|mark| mark.at.clone())
     };
@@ -216,7 +236,13 @@ fn stale_summaries(store: &Store) -> Result<Option<String>> {
     for row in store.list_prs()? {
         let target = row.pr.to_string();
         let Some(own) = summary_at(&target) else { continue };
-        let mut since: Vec<&(String, String)> = causes.get(&target).into_iter().flatten().filter(|(at, _)| *at > own).collect();
+        let merging_head = merging.get(&row.id).map(String::as_str);
+        let mut since: Vec<&(String, String)> = causes
+            .get(&target)
+            .into_iter()
+            .flatten()
+            .filter(|(at, what)| *at > own && !low_signal(what, merging_head, &row.head_sha))
+            .collect();
         if since.is_empty() {
             continue;
         }
@@ -239,7 +265,7 @@ fn stale_summaries(store: &Store) -> Result<Option<String>> {
         let mut newer = false;
         for id in store.group_members(group.id)? {
             let Some(row) = store.list_prs()?.into_iter().find(|row| row.id == id) else { continue };
-            newer |= summary_at(&row.pr.to_string()).is_some_and(|at| at > own);
+            newer |= summary_at(&row.pr.to_string()).is_some_and(|at| after_batch(&at, &own));
         }
         if newer {
             stale.push(format!("renew the summary of {target}: a member's summary is newer"));
@@ -247,7 +273,7 @@ fn stale_summaries(store: &Store) -> Result<Option<String>> {
         newest = newest.max(own);
     }
     let today = marks.get(crate::marks::DESK).and_then(|list| list.iter().find(|mark| mark.name == "today"));
-    if today.is_some_and(|mark| mark.at < newest) {
+    if today.is_some_and(|mark| after_batch(&newest, &mark.at)) {
         stale.push("renew the desk's today: a summary is newer".to_string());
     }
     Ok((!stale.is_empty()).then(|| format!("bantou: {}.", stale.join(". "))))
@@ -459,6 +485,44 @@ mod tests {
         // A pull request outside the group does not make the group's summary old.
         set("acme/widgets#5", "summary", "2031-01-02T14:00:00Z");
         assert!(!stale().unwrap().contains("group:chain"));
+    }
+
+    #[test]
+    fn summaries_written_in_one_batch_count_as_current() {
+        let store = sample_store();
+        let set = |target: &str, name: &str, at: &str| {
+            let mark = crate::marks::Mark { name: name.into(), text: "x".into(), at: at.into(), ..Default::default() };
+            store.set_mark(target, &mark).unwrap();
+        };
+        set("group:chain", "summary", "2031-01-02T10:00:00Z");
+        set("desk", "today", "2031-01-02T10:00:02Z");
+        set("acme/widgets#1", "summary", "2031-01-02T10:00:05Z");
+        assert_eq!(stale_summaries(&store).unwrap(), None, "the member's mark landed seconds after the group's");
+        set("acme/widgets#2", "summary", "2031-01-02T10:00:30Z");
+        let line = stale_summaries(&store).unwrap().unwrap();
+        assert!(line.contains("group:chain") && line.contains("today"), "half a minute later is a new update: {line}");
+    }
+
+    #[test]
+    fn events_that_change_no_claim_do_not_make_a_summary_old() {
+        let store = sample_store();
+        let mark = crate::marks::Mark { name: "summary".into(), text: "x".into(), at: "2030-06-01T00:00:00Z".into(), ..Default::default() };
+        store.set_mark("acme/widgets#1", &mark).unwrap();
+        let id = store.get_pr(&PrRef::parse("acme/widgets#1").unwrap()).unwrap().unwrap();
+        let event = |kind: &str, n: &str| {
+            store.add_desk_event(id.id, kind, "text", n, "2030-06-02T00:00:00Z", false).unwrap();
+        };
+        for kind in ["behind", "ci_passed", "ready_for_review"] {
+            event(kind, kind);
+        }
+        assert_eq!(stale_summaries(&store).unwrap(), None);
+        // A merge the monitor started on this head is expected; any other merge is news.
+        event("merged", "m");
+        assert!(stale_summaries(&store).unwrap().unwrap().contains("merged"));
+        store.set_flag(id.id, crate::store::FLAG_MERGING, Some(&id.head_sha)).unwrap();
+        assert_eq!(stale_summaries(&store).unwrap(), None);
+        event("review", "r");
+        assert!(stale_summaries(&store).unwrap().unwrap().contains("review"));
     }
 
     #[test]

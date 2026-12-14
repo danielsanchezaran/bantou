@@ -181,6 +181,20 @@ pub fn tools() -> Vec<Tool> {
             ),
         },
         Tool {
+            name: "set_summary",
+            description: "Renew a pull request's `summary` mark and, in the same call, the `summary` of its group and the desk's `today`, so the three cannot drift apart. `text` is the pull request's summary (tied to its current head; `turn` as in set_mark); `group_text` renews the summary of every group the pull request is in; `today` renews the desk's `today` mark. Leave out what did not change.",
+            schema: object(
+                json!({
+                    "pr": { "type": "string", "description": PR_FORMAT },
+                    "text": { "type": "string", "description": "The pull request's summary" },
+                    "turn": { "type": "string", "enum": crate::marks::TURNS },
+                    "group_text": { "type": "string", "description": "The summary of the group or groups it is in" },
+                    "today": { "type": "string", "description": "The desk's `today` mark" }
+                }),
+                &["pr", "text"],
+            ),
+        },
+        Tool {
             name: "set_merge_mode",
             description: "How a pull request is merged once it is ready: `manual` (the user merges), `ask` (the desk asks the user in the inbox, the default) or `auto` (you are told to merge it). Set `auto` when the user says to merge it once it is ready.",
             schema: object(json!({ "pr": { "type": "string", "description": PR_FORMAT }, "mode": { "type": "string", "enum": crate::store::MERGE_MODES } }), &["pr", "mode"]),
@@ -623,6 +637,37 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             store.set_mark(target, &mark)?;
             Ok(json!({ "target": target, "mark": mark.name, "shown": !mark.text.trim().is_empty() }))
         }
+        "set_summary" => {
+            let pr = PrRef::parse(text(args, "pr")?)?;
+            let row = store.get_pr(&pr)?.with_context(|| format!("{pr} is not watched"))?;
+            let at = now();
+            let mark = |name: &str, text: &str, head: &str, turn: &str| crate::marks::Mark {
+                name: name.to_string(),
+                text: text.to_string(),
+                head: head.to_string(),
+                turn: turn.to_string(),
+                at: at.clone(),
+                by: session.to_string(),
+                ..Default::default()
+            };
+            store
+                .set_mark(&pr.to_string(), &mark(crate::marks::SUMMARY, text(args, "text")?, &row.head_sha, optional_text(args, "turn")))?;
+            let mut renewed = vec![pr.to_string()];
+            if !optional_text(args, "group_text").is_empty() {
+                for group in store.groups()? {
+                    if store.group_members(group.id)?.contains(&row.id) {
+                        let target = format!("group:{}", group.name);
+                        store.set_mark(&target, &mark(crate::marks::SUMMARY, optional_text(args, "group_text"), "", ""))?;
+                        renewed.push(target);
+                    }
+                }
+            }
+            if !optional_text(args, "today").is_empty() {
+                store.set_mark(crate::marks::DESK, &mark("today", optional_text(args, "today"), "", ""))?;
+                renewed.push("desk:today".to_string());
+            }
+            Ok(json!({ "renewed": renewed }))
+        }
         "set_merge_mode" => {
             let pr = PrRef::parse(text(args, "pr")?)?;
             store.set_merge_mode(store.require_pr_id(&pr)?, text(args, "mode")?)?;
@@ -932,6 +977,32 @@ mod tests {
 
     fn run(store: &mut Store, name: &str, args: Value) -> Value {
         call(store, &Config::default(), "monitor", name, &args).unwrap()
+    }
+
+    #[test]
+    fn one_call_renews_the_summary_of_a_pull_request_its_group_and_the_desks_today() {
+        let mut store = sample_store();
+        let config = Config::default();
+        let out = call(
+            &mut store,
+            &config,
+            "monitor",
+            "set_summary",
+            &json!({ "pr": "acme/widgets#1", "text": "waits on CI", "turn": "theirs", "group_text": "the chain moves", "today": "reviewed #1" }),
+        )
+        .unwrap();
+        assert_eq!(out["renewed"], json!(["acme/widgets#1", "group:chain", "desk:today"]));
+        let marks = store.marks().unwrap();
+        let find = |target: &str, name: &str| marks[target].iter().find(|mark| mark.name == name).unwrap().clone();
+        let (own, group, today) = (find("acme/widgets#1", "summary"), find("group:chain", "summary"), find("desk", "today"));
+        assert_eq!((own.text.as_str(), own.turn.as_str()), ("waits on CI", "theirs"));
+        assert!(!own.head.is_empty(), "tied to the head");
+        assert_eq!((group.text.as_str(), today.text.as_str()), ("the chain moves", "reviewed #1"));
+        assert!(own.at == group.at && group.at == today.at, "written together");
+        // What is left out is left alone.
+        call(&mut store, &config, "monitor", "set_summary", &json!({ "pr": "acme/widgets#1", "text": "done" })).unwrap();
+        assert_eq!(store.marks().unwrap()["group:chain"][0].text, "the chain moves");
+        assert!(call(&mut store, &config, "monitor", "set_summary", &json!({ "pr": "acme/widgets#99", "text": "x" })).is_err());
     }
 
     #[test]
