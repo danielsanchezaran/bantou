@@ -92,6 +92,11 @@ pub fn tools() -> Vec<Tool> {
             schema: object(json!({ "id": { "type": "integer" }, "status": { "type": "string", "enum": ["done", "dropped"] } }), &["id", "status"]),
         },
         Tool {
+            name: "keep_item",
+            description: "Say that an open inbox item still stands although the user wrote on the desk about its pull request since: you read what they wrote and it does not answer or cancel the item. Otherwise answer_item or close_item it.",
+            schema: object(json!({ "id": { "type": "integer" } }), &["id"]),
+        },
+        Tool {
             name: "watch_pr",
             description: "Start watching a pull request, optionally in a group. A review someone asked the user for goes into a group of kind review.",
             schema: object(
@@ -694,7 +699,17 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
                 store.set_mark(crate::marks::DESK, &mark("today", optional_text(args, "today"), "", ""))?;
                 renewed.push("desk:today".to_string());
             }
-            Ok(json!({ "renewed": renewed }))
+            let mut answer = json!({ "renewed": renewed });
+            // `theirs` says somebody else must move, but an open item is the user's move.
+            let open = store.open_items_about(&pr.to_string())?;
+            if optional_text(args, "turn") == "theirs" && !open.is_empty() {
+                let named: Vec<String> = open.iter().map(|(id, title)| format!("#{id} \"{title}\"")).collect();
+                answer["warning"] = json!(format!(
+                    "{pr} still has open inbox items ({}), so the board shows it as waiting on the user although you set turn=theirs. If the user answered them, answer_item or close_item them; if they still stand, say so in the summary.",
+                    named.join(", ")
+                ));
+            }
+            Ok(answer)
         }
         "set_merge_mode" => {
             let pr = PrRef::parse(text(args, "pr")?)?;
@@ -877,6 +892,11 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             store.close_item(id, text(args, "status")?, &now())?;
             Ok(json!({ "id": id, "status": text(args, "status")? }))
         }
+        "keep_item" => {
+            let id = args.get("id").and_then(Value::as_i64).context("`id` is required")?;
+            store.keep_item(id, &now())?;
+            Ok(json!({ "id": id, "kept": true }))
+        }
         "send_task" => {
             let pr = match optional_text(args, "pr") {
                 "" => None,
@@ -1024,6 +1044,31 @@ mod tests {
         let none = call(&mut store, &config, "monitor", "reviewers", &json!({})).unwrap();
         assert!(none["reviewers"].is_null() || none["reviewers"] == json!([]), "{none}");
         assert!(call(&mut store, &config, "monitor", "ask_reviewer", &json!({ "pr": "acme/widgets#1", "text": " " })).is_err());
+    }
+
+    #[test]
+    fn a_summary_that_hands_the_turn_to_others_warns_about_the_open_items_on_that_pull_request() {
+        let mut store = sample_store();
+        let config = Config::default();
+        let item = crate::store::NewItem {
+            kind: "decide".into(),
+            title: "Merge now or wait?".into(),
+            refs: vec!["acme/widgets#1".into()],
+            ..Default::default()
+        };
+        let id = store.add_item(&item, "2030-01-01T00:00:00Z").unwrap();
+        let theirs = json!({ "pr": "acme/widgets#1", "text": "waits on CI", "turn": "theirs" });
+        let out = call(&mut store, &config, "monitor", "set_summary", &theirs).unwrap();
+        let warning = out["warning"].as_str().unwrap();
+        assert!(
+            warning.contains(&format!("#{id}")) && warning.contains("Merge now or wait?") && warning.contains("answer_item"),
+            "{warning}"
+        );
+        // No warning for `ours`, nor once the item is closed.
+        let ours = json!({ "pr": "acme/widgets#1", "text": "needs you", "turn": "ours" });
+        assert!(call(&mut store, &config, "monitor", "set_summary", &ours).unwrap().get("warning").is_none());
+        call(&mut store, &config, "monitor", "close_item", &json!({ "id": id, "status": "done" })).unwrap();
+        assert!(call(&mut store, &config, "monitor", "set_summary", &theirs).unwrap().get("warning").is_none());
     }
 
     #[test]

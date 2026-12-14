@@ -245,6 +245,10 @@ hooks joins by hand: `bantou join <name>`, `BANTOU_SESSION=<name>` in its enviro
 - **A conversation box says "thinking" for ever**: the monitor answered in the chat pane instead of
   on the desk. Its answer must go to the same row with `say`. The monitor's stop hook now blocks until
   it does; if it persists, tell the monitor to answer with `say` on that row.
+- **An inbox item is still open after you answered on the desk**: the board shows an open item as your
+  move. When you write on the desk about a pull request that has open items, the monitor's stop hook
+  makes it `answer_item`, `close_item` or `keep_item` each; `set_summary` warns when a summary hands
+  the turn to others while an item is open; and in the inbox such an item is marked "may be out of date".
 - **A summary looks old**: the monitor's stop hook names summaries older than what changed (an event,
   a task message, a closed item, a conversation line). Ask the monitor to renew it. Three things keep
   that quiet where nothing real changed: summaries written within ten seconds of each other count as

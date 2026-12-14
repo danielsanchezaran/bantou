@@ -316,6 +316,9 @@ CREATE TABLE reviewer_msg (
   answer TEXT NOT NULL DEFAULT ''
 );
 "#,
+    r#"
+ALTER TABLE item ADD COLUMN checked_at TEXT NOT NULL DEFAULT '';
+"#,
 ];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.
@@ -925,6 +928,34 @@ impl Store {
         let mut statement =
             self.conn.prepare(&format!("SELECT {ITEM_COLUMNS} FROM item WHERE (?1 IS NULL OR status = ?1) ORDER BY created_at, id"))?;
         let rows = statement.query_map(params![status], item_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Open items about a target on which the user wrote on the desk after the item was made, or last
+    /// kept: their answer may have been given there, as (id, target, title).
+    pub fn items_overtaken_by_desk_lines(&self) -> Result<Vec<(i64, String, String)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT i.id, j.value, i.title FROM item i, json_each(i.refs) j WHERE i.status = 'open' AND EXISTS ( \
+               SELECT 1 FROM desk_msg d WHERE d.target = j.value AND d.by = 'user' AND d.at > MAX(i.created_at, i.checked_at)) \
+             ORDER BY i.id",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Records that an open item was looked at after the user's last desk line and still stands.
+    pub fn keep_item(&self, id: i64, now: &str) -> Result<()> {
+        let changed = self.conn.execute("UPDATE item SET checked_at = ?2 WHERE id = ?1 AND status = 'open'", params![id, now])?;
+        anyhow::ensure!(changed > 0, "item {id} is not open");
+        Ok(())
+    }
+
+    /// The open items that name `target`, as (id, title).
+    pub fn open_items_about(&self, target: &str) -> Result<Vec<(i64, String)>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT i.id, i.title FROM item i, json_each(i.refs) j WHERE i.status = 'open' AND j.value = ?1 ORDER BY i.id")?;
+        let rows = statement.query_map(params![target], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 

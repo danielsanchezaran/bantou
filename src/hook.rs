@@ -383,6 +383,14 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
                         unanswered.join(", ")
                     ));
                 }
+                let overtaken = store.items_overtaken_by_desk_lines()?;
+                if !overtaken.is_empty() {
+                    let named: Vec<String> = overtaken.iter().map(|(id, target, title)| format!("#{id} on {target} (\"{title}\")")).collect();
+                    reasons.push(format!(
+                        "bantou: the user wrote on the desk after these inbox items were made, and they are still open, so the board still shows them waiting on the user: {}. Read what they wrote, then answer_item (their own words) or close_item each, or keep_item if it still stands.",
+                        named.join("; ")
+                    ));
+                }
                 reasons.extend(silent_tasks(store, now)?);
                 reasons.extend(answered_tasks(store, now)?);
             }
@@ -527,6 +535,39 @@ mod tests {
         assert_eq!(stale_summaries(&store).unwrap(), None);
         event("review", "r");
         assert!(stale_summaries(&store).unwrap().unwrap().contains("review"));
+    }
+
+    #[test]
+    fn an_open_item_the_user_wrote_about_on_the_desk_must_be_answered_closed_or_kept() {
+        let store = sample_store();
+        let item = crate::store::NewItem {
+            kind: "decide".into(),
+            title: "Merge now or wait?".into(),
+            refs: vec!["acme/widgets#1".into()],
+            ..Default::default()
+        };
+        let id = store.add_item(&item, "2030-01-01T10:00:00Z").unwrap();
+        let stop = || handle(&store, "stop", &json!({ "session_id": "m1" }), &monitor(), "t").unwrap().unwrap_or_default();
+        assert!(!stop().contains("still open"), "nothing was written yet");
+        // A line about another pull request changes nothing; one about this one, after the item, does.
+        store.add_desk_msg("acme/widgets#2", "user", "x", "2030-01-01T11:00:00Z").unwrap();
+        assert!(!stop().contains("still open"));
+        store.add_desk_msg("acme/widgets#1", "user", "do the shorter test locally", "2030-01-01T11:30:00Z").unwrap();
+        store.take_desk_msgs().unwrap();
+        store.add_desk_msg("acme/widgets#1", "agent", "ok", "2030-01-01T11:31:00Z").unwrap();
+        let reason = stop();
+        assert!(reason.contains(&format!("#{id} on acme/widgets#1")) && reason.contains("Merge now or wait?"), "{reason}");
+        // Kept: it stands, and is not named again until the user writes again.
+        store.keep_item(id, "2030-01-01T12:00:00Z").unwrap();
+        assert!(!stop().contains("still open"));
+        store.add_desk_msg("acme/widgets#1", "user", "and also this", "2030-01-01T13:00:00Z").unwrap();
+        store.take_desk_msgs().unwrap();
+        store.add_desk_msg("acme/widgets#1", "agent", "ok", "2030-01-01T13:01:00Z").unwrap();
+        assert!(stop().contains(&format!("#{id}")));
+        // Closed: gone.
+        store.close_item(id, "done", "2030-01-01T14:00:00Z").unwrap();
+        assert!(!stop().contains("still open"));
+        assert!(store.keep_item(id, "t").is_err(), "a closed item cannot be kept");
     }
 
     #[test]

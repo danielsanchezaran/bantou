@@ -242,6 +242,8 @@ pub struct App {
     pub rows: Vec<Row>,
     /// Inbox items still open, then the answered ones the monitor has not closed.
     pub items: Vec<ItemRow>,
+    /// Ids of open items the user has since written about on the desk: they may be out of date.
+    pub overtaken: HashSet<i64>,
     pub item_selected: usize,
     /// Lines the text of the selected inbox item is scrolled down from its first line.
     pub item_scroll: usize,
@@ -283,6 +285,7 @@ impl App {
             collapsed: HashSet::new(),
             rows: Vec::new(),
             items: Vec::new(),
+            overtaken: HashSet::new(),
             item_selected: 0,
             item_scroll: 0,
             anchors: vec![String::new(); Tab::ALL.len()],
@@ -322,6 +325,7 @@ impl App {
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
         self.anchors[tab] = self.rows.get(self.selected).map(row_key).unwrap_or_default();
         self.items = store.items(Some("open"))?;
+        self.overtaken = store.items_overtaken_by_desk_lines()?.into_iter().map(|(id, _, _)| id).collect();
         self.items.extend(store.items(Some("answered"))?);
         if let Some(found) = self.items.iter().position(|item| Some(item.id) == self.item_anchor) {
             self.item_selected = found;
@@ -332,7 +336,7 @@ impl App {
             self.pane = Pane::Board;
         }
         self.details = match (self.pane, self.rows.get(self.selected), self.items.get(self.item_selected)) {
-            (Pane::Inbox, _, Some(item)) => item_details(item),
+            (Pane::Inbox, _, Some(item)) => item_details(item, self.overtaken.contains(&item.id)),
             (Pane::Board | Pane::Chat, Some(Row::Pr(item)), _) => details(item),
             (Pane::Board | Pane::Chat, Some(Row::Group { name, .. }), _) => group_summary(store, name, &self.rows[self.selected + 1..])?,
             (Pane::Board | Pane::Chat, Some(Row::Mark { mark, .. }), _) => {
@@ -792,13 +796,19 @@ fn item_line(item: &ItemRow) -> Line<'static> {
     ])
 }
 
-fn item_details(item: &ItemRow) -> Vec<Line<'static>> {
+fn item_details(item: &ItemRow, overtaken: bool) -> Vec<Line<'static>> {
     let dim = Style::new().fg(Color::DarkGray);
     let mut lines = vec![Line::from(Span::styled(item.title.clone(), Style::new().add_modifier(Modifier::BOLD)))];
     if !item.refs.is_empty() {
         lines.push(Line::from(Span::styled(item.refs.join("  "), dim)));
     }
     lines.push(Line::from(""));
+    if overtaken {
+        lines.push(Line::from(Span::styled(
+            "⚠ you wrote on the desk about this after it was asked: it may be out of date (the monitor is asked to close it)",
+            Style::new().fg(Color::Yellow),
+        )));
+    }
     lines.extend(item.body.lines().map(|line| Line::from(line.to_string())));
     lines.push(Line::from(""));
     if item.status == "open" {
@@ -1513,6 +1523,25 @@ mod tests {
         app.on_key(&store, KeyCode::Char('t')).unwrap();
         app.on_mouse(&store, mouse(MouseEventKind::ScrollDown, areas.details)).unwrap();
         assert_eq!(app.item_scroll, 0);
+    }
+
+    #[test]
+    fn an_item_the_user_has_written_about_since_is_marked_as_possibly_out_of_date() {
+        let store = sample_store();
+        let item = crate::store::NewItem {
+            kind: "decide".into(),
+            title: "Merge now or wait?".into(),
+            refs: vec!["acme/widgets#1".into()],
+            ..Default::default()
+        };
+        store.add_item(&item, "2030-01-01T10:00:00Z").unwrap();
+        let mut app = App::new();
+        app.pane = Pane::Inbox;
+        app.refresh(&store).unwrap();
+        assert!(!screen(&app).contains("may be out of date"));
+        store.add_desk_msg("acme/widgets#1", "user", "shorter test locally", "2030-01-01T11:00:00Z").unwrap();
+        app.refresh(&store).unwrap();
+        assert!(screen(&app).contains("may be out of date"), "{}", screen(&app));
     }
 
     #[test]
