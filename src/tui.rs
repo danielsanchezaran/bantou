@@ -1,19 +1,23 @@
 //! The desk on screen: tabs of pull requests on the left, details of the selection on the right.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::Utc;
-use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::crossterm::execute;
 use tui_term::widget::{Cursor, PseudoTerminal};
 
 use crate::chat::Chat;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Tabs, Wrap};
 use ratatui::Frame;
 
 use crate::marks::{Mark, SUMMARY};
@@ -194,8 +198,43 @@ pub enum Pane {
     Chat,
 }
 
+/// Which part of the desk has the keys inside the board or the inbox: Tab and Shift+Tab go round them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    /// The list of rows (or, in the inbox, of items): up and down move the selection.
+    List,
+    /// The details: up and down scroll a line, PgUp and PgDn a page.
+    Details,
+    /// The conversation about the selection: the same, upwards is older.
+    Conversation,
+    /// The typing box.
+    Input,
+}
+
+/// Where each part was drawn last, so the mouse can tell what it points at.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Areas {
+    pub board: Rect,
+    pub inbox: Rect,
+    pub details: Rect,
+    pub conversation: Rect,
+    pub chat: Rect,
+    /// The first row of the board list and of the inbox list that is shown.
+    pub board_offset: usize,
+    pub inbox_offset: usize,
+    /// How far the details and the conversation can be scrolled at most.
+    pub details_max: usize,
+    pub conversation_max: usize,
+}
+
+fn inside(area: Rect, column: u16, row: u16) -> bool {
+    area.width > 0 && column >= area.x && column < area.x + area.width && row >= area.y && row < area.y + area.height
+}
+
 /// What the user is looking at.
 pub struct App {
+    pub section: Section,
+    pub areas: Cell<Areas>,
     pub tab: Tab,
     pub pane: Pane,
     pub selected: usize,
@@ -237,6 +276,8 @@ impl App {
     pub fn new() -> Self {
         Self {
             tab: Tab::Groups,
+            section: Section::List,
+            areas: Cell::new(Areas::default()),
             pane: Pane::Board,
             selected: 0,
             collapsed: HashSet::new(),
@@ -362,7 +403,15 @@ impl App {
             }
             return Ok(());
         }
+        let page = self.page(Section::Details);
         match key {
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.section = if self.section == Section::List { Section::Details } else { Section::List };
+            }
+            KeyCode::Down | KeyCode::Char('j') if self.section == Section::Details => self.scroll_details(1),
+            KeyCode::Up | KeyCode::Char('k') if self.section == Section::Details => self.scroll_details(-1),
+            KeyCode::PageUp => self.scroll_details(-(page as isize)),
+            KeyCode::PageDown => self.scroll_details(page as isize),
             KeyCode::Down | KeyCode::Char('j') => {
                 self.item_scroll = 0;
                 self.item_selected = (self.item_selected + 1) % self.items.len().max(1);
@@ -373,10 +422,10 @@ impl App {
                 self.item_selected = (self.item_selected + self.items.len().max(1) - 1) % self.items.len().max(1);
                 self.item_anchor = self.items.get(self.item_selected).map(|item| item.id);
             }
-            // The text of the item scrolls, so a long draft can be read in full.
-            KeyCode::PageUp => self.item_scroll = self.item_scroll.saturating_sub(5),
-            KeyCode::PageDown => self.item_scroll += 5,
-            KeyCode::Char('i') | KeyCode::Esc => self.pane = Pane::Board,
+            KeyCode::Char('i') | KeyCode::Esc => {
+                self.pane = Pane::Board;
+                self.section = Section::List;
+            }
             KeyCode::Char('t') => self.input = Some(String::new()),
             KeyCode::Char('x') => {
                 if let Some(item) = self.items.get(self.item_selected) {
@@ -413,11 +462,20 @@ impl App {
             match key {
                 KeyCode::Enter => {
                     let message = self.input.take().unwrap_or_default();
+                    self.section = Section::List;
                     if !message.trim().is_empty() && !self.focus.is_empty() {
                         store.add_desk_msg(&self.focus, "user", message.trim(), &now())?;
                     }
                 }
-                KeyCode::Esc => self.input = None,
+                KeyCode::Esc => {
+                    self.input = None;
+                    self.section = Section::List;
+                }
+                // Tab and Shift+Tab leave the box (what was typed is dropped, as with Esc).
+                KeyCode::Tab | KeyCode::BackTab => {
+                    self.input = None;
+                    self.section = if key == KeyCode::BackTab { Section::Conversation } else { Section::List };
+                }
                 KeyCode::Backspace => {
                     text.pop();
                 }
@@ -428,16 +486,30 @@ impl App {
             return Ok(true);
         }
         match key {
-            KeyCode::Char('t') if !self.focus.is_empty() => self.input = Some(String::new()),
-            // [ / ] scroll the conversation of the selection; a new selection starts at its newest line.
-            KeyCode::Char('[') => self.conversation_scroll += 5,
-            KeyCode::Char(']') => self.conversation_scroll = self.conversation_scroll.saturating_sub(5),
-            // PgUp / PgDn scroll the details: a long summary is read to its last line.
-            KeyCode::PageUp => self.item_scroll = self.item_scroll.saturating_sub(5),
-            KeyCode::PageDown => self.item_scroll += 5,
+            KeyCode::Char('t') if !self.focus.is_empty() => {
+                self.input = Some(String::new());
+                self.section = Section::Input;
+            }
+            // Tab and Shift+Tab go round the board, the details, the conversation and the typing box.
+            KeyCode::Tab => self.focus_next(true),
+            KeyCode::BackTab => self.focus_next(false),
+            // In the details and the conversation the arrows scroll a line (upwards is older in the conversation).
+            KeyCode::Down | KeyCode::Char('j') if self.section == Section::Details => self.item_scroll += 1,
+            KeyCode::Up | KeyCode::Char('k') if self.section == Section::Details => self.item_scroll = self.item_scroll.saturating_sub(1),
+            KeyCode::Up | KeyCode::Char('k') if self.section == Section::Conversation => self.scroll_conversation(1),
+            KeyCode::Down | KeyCode::Char('j') if self.section == Section::Conversation => self.scroll_conversation(-1),
+            // PgUp / PgDn scroll a page of the focused pane; from the board they scroll the details.
+            KeyCode::PageUp if self.section == Section::Conversation => self.scroll_conversation(self.page(Section::Conversation) as isize),
+            KeyCode::PageDown if self.section == Section::Conversation => {
+                self.scroll_conversation(-(self.page(Section::Conversation) as isize))
+            }
+            KeyCode::PageUp => self.scroll_details(-(self.page(Section::Details) as isize)),
+            KeyCode::PageDown => self.scroll_details(self.page(Section::Details) as isize),
             KeyCode::Char('q') => return Ok(false),
+            KeyCode::Esc if self.section != Section::List => self.section = Section::List,
             KeyCode::Char('i') if !self.items.is_empty() => {
                 self.pane = Pane::Inbox;
+                self.section = Section::List;
                 self.item_scroll = 0;
             }
             // During the walkthrough, n tells the agent the user is ready for the next step.
@@ -445,10 +517,16 @@ impl App {
                 store.add_desk_msg(&format!("desk:{}", crate::tour::TOUR_MARK), "user", "next", &now())?;
             }
             // The list wraps around: down from the last row is the first, up from the first is the last.
-            KeyCode::Down | KeyCode::Char('j') => self.select((self.selected + 1) % self.rows.len().max(1)),
-            KeyCode::Up | KeyCode::Char('k') => self.select((self.selected + self.rows.len().max(1) - 1) % self.rows.len().max(1)),
-            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => self.switch(1),
-            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => self.switch(Tab::ALL.len() - 1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.section = Section::List;
+                self.select((self.selected + 1) % self.rows.len().max(1))
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.section = Section::List;
+                self.select((self.selected + self.rows.len().max(1) - 1) % self.rows.len().max(1))
+            }
+            KeyCode::Right | KeyCode::Char('l') if self.section == Section::List => self.switch(1),
+            KeyCode::Left | KeyCode::Char('h') if self.section == Section::List => self.switch(Tab::ALL.len() - 1),
             KeyCode::Char(digit @ '1'..='4') => {
                 self.tab = Tab::ALL[digit as usize - '1' as usize];
                 self.selected = 0;
@@ -473,6 +551,88 @@ impl App {
         }
         self.refresh(store)?;
         Ok(true)
+    }
+
+    /// Scrolls the details by `lines` (negative is up), within the text.
+    fn scroll_details(&mut self, lines: isize) {
+        self.item_scroll = self.item_scroll.saturating_add_signed(lines).min(self.areas.get().details_max);
+    }
+
+    /// Scrolls the conversation by `lines` (positive is towards older), within the text.
+    fn scroll_conversation(&mut self, lines: isize) {
+        self.conversation_scroll = self.conversation_scroll.saturating_add_signed(lines).min(self.areas.get().conversation_max);
+    }
+
+    /// The lines of one page of the pane, as it was drawn.
+    fn page(&self, section: Section) -> usize {
+        let area = if section == Section::Conversation { self.areas.get().conversation } else { self.areas.get().details };
+        (area.height.saturating_sub(2) as usize).max(3)
+    }
+
+    /// Moves the keys to the next (or previous) part: board, details, conversation, typing box.
+    fn focus_next(&mut self, forward: bool) {
+        let mut order = vec![Section::List, Section::Details];
+        if !self.focus.is_empty() {
+            order.extend([Section::Conversation, Section::Input]);
+        }
+        let at = order.iter().position(|section| *section == self.section).unwrap_or(0);
+        self.section = order[if forward { (at + 1) % order.len() } else { (at + order.len() - 1) % order.len() }];
+        if self.section == Section::Input {
+            self.input = Some(String::new());
+        }
+    }
+
+    /// Applies one mouse event: the wheel scrolls what is under it, a click gives it the keys (and
+    /// selects the row that was clicked).
+    pub fn on_mouse(&mut self, store: &Store, event: MouseEvent) -> Result<()> {
+        if self.input.is_some() {
+            return Ok(());
+        }
+        let areas = self.areas.get();
+        let (column, row) = (event.column, event.row);
+        let wheel: isize = match event.kind {
+            MouseEventKind::ScrollUp => -3,
+            MouseEventKind::ScrollDown => 3,
+            MouseEventKind::Down(MouseButton::Left) => 0,
+            _ => return Ok(()),
+        };
+        let on_board = self.pane != Pane::Inbox;
+        if inside(areas.details, column, row) {
+            if wheel == 0 {
+                self.section = Section::Details;
+            } else {
+                self.scroll_details(wheel);
+            }
+        } else if inside(areas.conversation, column, row) && on_board {
+            if wheel == 0 {
+                self.section = Section::Conversation;
+            } else {
+                self.scroll_conversation(-wheel);
+            }
+        } else if inside(areas.board, column, row) {
+            self.pane = Pane::Board;
+            self.section = Section::List;
+            // Two rows above the list: the border and the tabs.
+            let clicked = (row.saturating_sub(areas.board.y + 2) as usize) + areas.board_offset;
+            if wheel == 0 && clicked < self.rows.len() {
+                self.select(clicked);
+            } else if wheel != 0 && !self.rows.is_empty() {
+                self.select(self.selected.saturating_add_signed(wheel.signum()).min(self.rows.len() - 1));
+            }
+        } else if inside(areas.inbox, column, row) && !self.items.is_empty() {
+            self.pane = Pane::Inbox;
+            self.section = Section::List;
+            let clicked = (row.saturating_sub(areas.inbox.y + 1) as usize) + areas.inbox_offset;
+            let target = if wheel == 0 { clicked } else { self.item_selected.saturating_add_signed(wheel.signum()) };
+            if target < self.items.len() && target != self.item_selected {
+                self.item_scroll = 0;
+                self.item_selected = target;
+                self.item_anchor = self.items.get(target).map(|item| item.id);
+            }
+        } else {
+            return Ok(());
+        }
+        self.refresh(store)
     }
 
     fn switch(&mut self, step: usize) {
@@ -667,6 +827,54 @@ fn areas(whole: Rect, with_chat: bool) -> (Rect, Rect, Option<Rect>, Rect) {
     }
 }
 
+/// The border of a pane: bright when it has the keys.
+fn border(focused: bool, colour: Color) -> Style {
+    if focused {
+        Style::new().fg(colour).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new()
+    }
+}
+
+/// Draws `lines` in `area` inside `block`, scrolled to `top` (never past the last line, which is
+/// returned), with a position in the bottom-right corner and a scrollbar on the right edge when the
+/// text does not fit. `from_bottom` counts `scroll` up from the newest line instead of down from the first.
+fn draw_scrolling(
+    frame: &mut Frame,
+    area: Rect,
+    block: Block<'static>,
+    lines: Vec<Line<'static>>,
+    scroll: usize,
+    from_bottom: bool,
+) -> usize {
+    let width = area.width.saturating_sub(2).max(1) as usize;
+    let visible = area.height.saturating_sub(2) as usize;
+    let total: usize = lines.iter().map(|line| line.width().div_ceil(width).max(1)).sum();
+    let last = total.saturating_sub(visible);
+    let top = if from_bottom { last.saturating_sub(scroll) } else { scroll.min(last) };
+    let mut block = block;
+    if total > visible {
+        let corner = if top == 0 {
+            format!(" ▼ {visible}/{total} ")
+        } else if top == last {
+            format!(" ▲ {total}/{total} ")
+        } else {
+            format!(" ▲▼ {}/{total} ", top + visible)
+        };
+        block = block.title_bottom(Line::from(Span::styled(corner, Style::new().fg(Color::Yellow))).right_aligned());
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((top as u16, 0)).block(block), area);
+    if total > visible {
+        let mut state = ScrollbarState::new(last + 1).viewport_content_length(visible).position(top);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight).begin_symbol(None).end_symbol(None),
+            area.inner(Margin { vertical: 1, horizontal: 0 }),
+            &mut state,
+        );
+    }
+    last
+}
+
 /// The text typed so far, cut into lines of at most `width` columns, with the cursor at the end.
 fn wrap_input(text: &str, width: usize) -> Vec<String> {
     let width = width.max(2);
@@ -728,57 +936,71 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let inbox_height = if app.items.is_empty() { 3 } else { (app.items.len() as u16 + 2).min(right.height / 2) };
     let [inbox_area, details_area] = Layout::vertical([Constraint::Length(inbox_height), Constraint::Min(1)]).areas(right);
     let open = app.items.iter().filter(|item| item.status == "open").count();
-    let border = if app.pane == Pane::Inbox { Style::new().fg(ORANGE) } else { Style::new() };
+    let in_inbox = app.pane == Pane::Inbox;
     let title_style = if open > 0 { Style::new().fg(ORANGE).add_modifier(Modifier::BOLD) } else { Style::new().fg(Color::DarkGray) };
-    let inbox_block =
-        Block::new().borders(Borders::ALL).border_style(border).title(Span::styled(format!(" Needs you ({open}) "), title_style));
+    let inbox_block = Block::new()
+        .borders(Borders::ALL)
+        .border_style(border(in_inbox && app.section == Section::List, ORANGE))
+        .title(Span::styled(format!(" Needs you ({open}) "), title_style));
     let inbox = List::new(app.items.iter().map(|item| ListItem::new(item_line(item))))
         .block(inbox_block)
         .highlight_style(highlight())
         .highlight_symbol(highlight_bar());
-    let selected = (app.pane == Pane::Inbox && !app.items.is_empty()).then_some(app.item_selected);
-    frame.render_stateful_widget(inbox, inbox_area, &mut ListState::default().with_selected(selected));
+    let selected = (in_inbox && !app.items.is_empty()).then_some(app.item_selected);
+    let mut inbox_state = ListState::default().with_selected(selected);
+    frame.render_stateful_widget(inbox, inbox_area, &mut inbox_state);
 
+    let focus_colour = if in_inbox { ORANGE } else { Color::Cyan };
     let title = match (app.pane, app.rows.get(app.selected)) {
-        (Pane::Inbox, _) => " Item  (PgUp/PgDn to scroll) ".to_string(),
-        (Pane::Board | Pane::Chat, Some(Row::Pr(item))) => format!(" {}  (PgUp/PgDn to scroll) ", short(&item.pr)),
-        _ => " Details  (PgUp/PgDn to scroll) ".to_string(),
+        (Pane::Inbox, _) => " Item ".to_string(),
+        (Pane::Board | Pane::Chat, Some(Row::Pr(item))) => format!(" {} ", short(&item.pr)),
+        _ => " Details ".to_string(),
     };
-    // The details scroll, but never past their last line; the area is the one they are drawn in.
-    let details_widget = |area: Rect| {
-        let width = area.width.saturating_sub(2).max(1) as usize;
-        let height: usize = app.details.iter().map(|line| line.width().div_ceil(width).max(1)).sum();
-        let scroll = app.item_scroll.min(height.saturating_sub(area.height.saturating_sub(2) as usize)) as u16;
-        Paragraph::new(app.details.clone())
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0))
-            .block(Block::new().borders(Borders::ALL).title(title.clone()))
+    let details_block = |focused: bool| {
+        let hint = if focused { "" } else { "  (tab to scroll)" };
+        Block::new().borders(Borders::ALL).border_style(border(focused, focus_colour)).title(format!("{title}{hint}"))
+    };
+    let details_focused = app.section == Section::Details && app.input.is_none() && app.pane != Pane::Chat;
+    let mut areas_now = Areas {
+        board: left,
+        inbox: inbox_area,
+        chat: chat_area.unwrap_or_default(),
+        inbox_offset: inbox_state.offset(),
+        ..app.areas.get()
     };
     if app.pane == Pane::Inbox || app.focus.is_empty() {
-        frame.render_widget(details_widget(details_area), details_area);
+        areas_now.details = details_area;
+        areas_now.conversation = Rect::default();
+        areas_now.details_max =
+            draw_scrolling(frame, details_area, details_block(details_focused), app.details.clone(), app.item_scroll, false);
     } else {
         // The conversation about the selection under its details; the newest lines stay in view.
         let [details_area, talk_area] = Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(details_area);
-        frame.render_widget(details_widget(details_area), details_area);
-        let typing = app.input.is_some();
-        let block = Block::new()
-            .borders(Borders::ALL)
-            .border_style(if typing { Style::new().fg(Color::Cyan) } else { Style::new() })
-            .title(" Conversation  (t to write, [ ] to scroll) ");
-        let inner_width = talk_area.width.saturating_sub(2).max(1) as usize;
-        let height: usize = app.conversation.iter().map(|line| line.width().div_ceil(inner_width).max(1)).sum();
-        let bottom = height.saturating_sub(talk_area.height.saturating_sub(2) as usize);
-        let scroll = bottom.saturating_sub(app.conversation_scroll) as u16;
-        frame
-            .render_widget(Paragraph::new(app.conversation.clone()).wrap(Wrap { trim: false }).scroll((scroll, 0)).block(block), talk_area);
+        areas_now.details = details_area;
+        areas_now.conversation = talk_area;
+        areas_now.details_max =
+            draw_scrolling(frame, details_area, details_block(details_focused), app.details.clone(), app.item_scroll, false);
+        let talking = app.section == Section::Conversation && app.input.is_none() && app.pane != Pane::Chat;
+        let block = Block::new().borders(Borders::ALL).border_style(border(talking, Color::Cyan)).title(if talking {
+            " Conversation  (↑↓ PgUp/PgDn scroll, t write) "
+        } else {
+            " Conversation  (tab to scroll, t to write) "
+        });
+        areas_now.conversation_max = draw_scrolling(frame, talk_area, block, app.conversation.clone(), app.conversation_scroll, true);
     }
+    app.areas.set(areas_now);
 
     let footer_line = match (&app.input, app.pane) {
         // The text itself is in the box above, which grows with it.
         (Some(_), _) => Line::from(Span::styled(" typing: ⏎ send  esc cancel", Style::new().fg(Color::DarkGray))),
-        (None, Pane::Inbox) => {
-            Line::from(Span::styled(" ↑↓ move  1-9 choose  t type  x drop  i back to board", Style::new().fg(Color::DarkGray)))
-        }
+        (None, Pane::Inbox) if app.section == Section::Details => Line::from(Span::styled(
+            " ITEM  ↑↓ scroll  PgUp/PgDn page  tab back to the list  1-9 choose  t type  x drop  i back to board",
+            Style::new().fg(Color::DarkGray),
+        )),
+        (None, Pane::Inbox) => Line::from(Span::styled(
+            " ↑↓ move  PgUp/PgDn scroll the item  tab to the item  1-9 choose  t type  x drop  i back to board",
+            Style::new().fg(Color::DarkGray),
+        )),
         (None, Pane::Chat) => Line::from(Span::styled(
             " F2 back to the board  shift+PgUp/PgDn scroll  every other key goes to claude",
             Style::new().fg(Color::DarkGray),
@@ -789,7 +1011,13 @@ pub fn draw(frame: &mut Frame, app: &App) {
         (None, Pane::Board) => {
             let poll = if app.last_poll.is_empty() { "never".to_string() } else { local_time(&app.last_poll) };
             let chat = if app.chat.is_some() { "F2 claude  " } else { "" };
-            let help = format!(" ↑↓ move  ←→ tab  ⏎ open/seen  t tell the agent  m merge mode  i inbox  {chat}q quit    ");
+            let help = match app.section {
+                Section::Details => format!(" DETAILS  ↑↓ scroll  PgUp/PgDn page  tab next pane  shift+tab back  esc/↑ to the board  {chat}q quit    "),
+                Section::Conversation => {
+                    format!(" CONVERSATION  ↑↓ scroll (up is older)  PgUp/PgDn page  t write  tab next pane  shift+tab back  {chat}q quit    ")
+                }
+                _ => format!(" ↑↓ move  ←→ tab  PgUp/PgDn details  tab next pane  ⏎ open/seen  t tell the agent  m merge mode  i inbox  {chat}q quit    "),
+            };
             let old = chrono::DateTime::parse_from_rfc3339(&app.last_poll)
                 .is_ok_and(|at| (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).num_minutes() >= crate::view::OLD_AFTER_MINUTES);
             let poll_style = if old { Style::new().fg(Color::Red).add_modifier(Modifier::BOLD) } else { Style::new().fg(Color::DarkGray) };
@@ -822,7 +1050,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
 }
 
 fn draw_board(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::new().borders(Borders::ALL).title(" bantou ");
+    let focused = app.pane == Pane::Board && app.section == Section::List && app.input.is_none();
+    let block = Block::new().borders(Borders::ALL).border_style(border(focused, Color::Cyan)).title(" bantou ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let [tabs_area, list_area] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
@@ -834,6 +1063,7 @@ fn draw_board(frame: &mut Frame, app: &App, area: Rect) {
         List::new(app.rows.iter().map(|row| ListItem::new(row_line(row)))).highlight_style(highlight()).highlight_symbol(highlight_bar());
     let mut state = ListState::default().with_selected(if app.rows.is_empty() { None } else { Some(app.selected) });
     frame.render_stateful_widget(list, list_area, &mut state);
+    app.areas.set(Areas { board_offset: state.offset(), ..app.areas.get() });
 }
 
 /// Runs the desk until the user quits.
@@ -841,6 +1071,8 @@ fn draw_board(frame: &mut Frame, app: &App, area: Rect) {
 /// With `monitor`, the command of the monitor's Claude Code, that program runs in a pane of the desk.
 pub fn run(store: &Store, monitor: Option<&[String]>) -> Result<()> {
     let mut terminal = ratatui::init();
+    // The wheel and clicks go to the desk; Shift+drag still selects text in most terminals (kitty, tmux).
+    let _ = execute!(std::io::stdout(), EnableMouseCapture);
     if monitor.is_some() {
         let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     }
@@ -848,6 +1080,7 @@ pub fn run(store: &Store, monitor: Option<&[String]>) -> Result<()> {
     if monitor.is_some() {
         let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     }
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -912,6 +1145,20 @@ fn run_loop(terminal: &mut ratatui::DefaultTerminal, store: &Store, monitor: Opt
                             Ok(true) => {}
                             Err(error) => app.error = format!("{error:#}"),
                         }
+                    }
+                }
+                Event::Mouse(mouse) => {
+                    let areas = app.areas.get();
+                    if inside(areas.chat, mouse.column, mouse.row) {
+                        // Over the chat the wheel scrolls its history; a click gives it the keys.
+                        match (mouse.kind, app.chat.as_mut()) {
+                            (MouseEventKind::ScrollUp, Some(chat)) => chat.scroll(3),
+                            (MouseEventKind::ScrollDown, Some(chat)) => chat.scroll(-3),
+                            (MouseEventKind::Down(MouseButton::Left), Some(_)) if !app.chat_ended => app.pane = Pane::Chat,
+                            _ => {}
+                        }
+                    } else if let Err(error) = app.on_mouse(store, mouse) {
+                        app.error = format!("{error:#}");
                     }
                 }
                 Event::Paste(text) if app.pane == Pane::Chat => {
@@ -1169,6 +1416,105 @@ mod tests {
         assert_eq!(app.item_scroll, 0, "a new selection starts at the top");
     }
 
+    fn with_long_summary() -> (Store, App) {
+        let store = sample_store();
+        let text: String = (1..=40).map(|n| format!("summary line {n}\n")).collect();
+        let mark = crate::marks::Mark { name: "summary".into(), text, at: "2030-01-01T00:00:00Z".into(), ..Default::default() };
+        store.set_mark("acme/widgets#1", &mark).unwrap();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        app.on_key(&store, KeyCode::Down).unwrap();
+        screen(&app);
+        (store, app)
+    }
+
+    #[test]
+    fn tab_goes_round_the_panes_and_the_focused_one_scrolls_by_line_and_page() {
+        let (store, mut app) = with_long_summary();
+        let order = |app: &App| (app.section, app.input.is_some());
+        assert_eq!(order(&app), (Section::List, false));
+        for expected in [(Section::Details, false), (Section::Conversation, false), (Section::Input, true), (Section::List, false)] {
+            app.on_key(&store, KeyCode::Tab).unwrap();
+            // Leaving the typing box by Tab drops what was typed.
+            assert_eq!(order(&app), expected);
+        }
+        app.on_key(&store, KeyCode::BackTab).unwrap();
+        assert_eq!(order(&app), (Section::Input, true));
+        app.on_key(&store, KeyCode::BackTab).unwrap();
+        assert_eq!(order(&app), (Section::Conversation, false));
+        app.on_key(&store, KeyCode::BackTab).unwrap();
+        assert_eq!(order(&app), (Section::Details, false));
+        assert!(screen(&app).contains("DETAILS  ↑↓ scroll"), "the footer names the keys of the focused pane");
+        // In the details a line, then a page (the height of the pane, as drawn).
+        let before = app.item_scroll;
+        app.on_key(&store, KeyCode::Down).unwrap();
+        assert_eq!(app.item_scroll, before + 1);
+        assert_eq!(app.selected, 1, "the selection did not move");
+        screen(&app);
+        let page = app.page(Section::Details);
+        app.on_key(&store, KeyCode::PageDown).unwrap();
+        assert_eq!(app.item_scroll, before + 1 + page);
+        app.on_key(&store, KeyCode::Up).unwrap();
+        assert_eq!(app.item_scroll, before + page);
+        // Esc gives the keys back to the board, where the arrows move the selection again.
+        app.on_key(&store, KeyCode::Esc).unwrap();
+        app.on_key(&store, KeyCode::Down).unwrap();
+        assert_eq!((app.section, app.selected), (Section::List, 2));
+        assert_eq!(app.item_scroll, 0, "a new selection starts at the top");
+    }
+
+    #[test]
+    fn a_corner_shows_where_the_text_is_when_it_overflows_and_nothing_when_it_fits() {
+        let (store, mut app) = with_long_summary();
+        let at_top = screen(&app);
+        assert!(at_top.contains("▼ ") && at_top.contains("/4"), "{at_top}");
+        assert!(!at_top.contains("▲"), "{at_top}");
+        app.on_key(&store, KeyCode::Tab).unwrap();
+        for _ in 0..10 {
+            app.on_key(&store, KeyCode::PageDown).unwrap();
+            screen(&app);
+        }
+        let at_end = screen(&app);
+        assert!(at_end.contains("▲ ") && at_end.contains("summary line 40"), "{at_end}");
+        // Short text: no corner, no scrollbar.
+        app.on_key(&store, KeyCode::Esc).unwrap();
+        app.on_key(&store, KeyCode::Down).unwrap();
+        let short = screen(&app);
+        assert!(!short.contains("▼ ") && !short.contains("▲ "), "{short}");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_pane_under_the_pointer_and_a_click_focuses_it_and_selects_a_row() {
+        let (store, mut app) = with_long_summary();
+        let areas = app.areas.get();
+        let mouse =
+            |kind: MouseEventKind, area: Rect| MouseEvent { kind, column: area.x + 3, row: area.y + 3, modifiers: KeyModifiers::empty() };
+        app.on_mouse(&store, mouse(MouseEventKind::ScrollDown, areas.details)).unwrap();
+        assert_eq!(app.item_scroll, 3);
+        screen(&app);
+        app.on_mouse(&store, mouse(MouseEventKind::ScrollUp, areas.details)).unwrap();
+        assert_eq!(app.item_scroll, 0);
+        // The wheel over the conversation scrolls the conversation, not the details.
+        app.on_mouse(&store, mouse(MouseEventKind::ScrollUp, areas.conversation)).unwrap();
+        assert_eq!(app.item_scroll, 0);
+        // A click on the details gives them the keys; a click on a board row selects it.
+        app.on_mouse(&store, mouse(MouseEventKind::Down(MouseButton::Left), areas.details)).unwrap();
+        assert_eq!(app.section, Section::Details);
+        let board = areas.board;
+        let click_row = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: board.x + 3,
+            row: board.y + 2 + 4,
+            modifiers: KeyModifiers::empty(),
+        };
+        app.on_mouse(&store, click_row).unwrap();
+        assert_eq!((app.section, app.selected), (Section::List, 4));
+        // Nothing happens while typing.
+        app.on_key(&store, KeyCode::Char('t')).unwrap();
+        app.on_mouse(&store, mouse(MouseEventKind::ScrollDown, areas.details)).unwrap();
+        assert_eq!(app.item_scroll, 0);
+    }
+
     #[test]
     fn a_long_draft_in_the_inbox_is_read_in_full_by_scrolling() {
         let store = sample_store();
@@ -1282,11 +1628,17 @@ mod tests {
         let text = screen(&app);
         assert!(text.contains("agent: Pinged the reviewer.") && !text.contains("(not read yet)"), "{text}");
         // [ scrolls the conversation back; a new selection starts at its newest line.
-        app.on_key(&store, KeyCode::Char('[')).unwrap();
-        assert_eq!(app.conversation_scroll, 5);
-        app.on_key(&store, KeyCode::Char(']')).unwrap();
+        app.on_key(&store, KeyCode::Tab).unwrap();
+        app.on_key(&store, KeyCode::Tab).unwrap();
+        assert_eq!(app.section, Section::Conversation);
+        app.on_key(&store, KeyCode::Up).unwrap();
+        assert!(app.conversation_scroll <= 1);
+        app.on_key(&store, KeyCode::Down).unwrap();
         assert_eq!(app.conversation_scroll, 0);
-        app.on_key(&store, KeyCode::Char('[')).unwrap();
+        app.on_key(&store, KeyCode::Up).unwrap();
+        app.on_key(&store, KeyCode::BackTab).unwrap();
+        app.on_key(&store, KeyCode::BackTab).unwrap();
+        assert_eq!(app.section, Section::List);
         // Another pull request has its own conversation.
         app.on_key(&store, KeyCode::Down).unwrap();
         assert_eq!(app.conversation_scroll, 0);

@@ -62,15 +62,24 @@ decisions, posts to approve and merge questions.
 
 | Key | Does |
 |---|---|
-| `↑` `↓`, `←` `→` | move, change tab |
+| `↑` `↓`, `←` `→` | move, change tab (`Tab` is for the panes) |
 | `t` | type to the monitor about the selected row |
 | `i` | go to the inbox and back; there `1`–`9` choose an answer, `t` types one, `x` drops the item |
 | `m` | change the merge mode of the pull request: `M` manual, `?` ask, `A` auto |
-| `PgUp` `PgDn` | scroll the details (a long summary, or in the inbox a long draft, is read to its last line); a new selection starts at the top |
-| `[` `]` | scroll the conversation back and forward |
+| `Tab` `Shift+Tab` | go round the panes: board, details, conversation, typing box (in the inbox: list, item); the focused pane has a bright border and the footer names its keys |
+| `↑` `↓`, `PgUp` `PgDn` | in the details or the conversation: scroll a line, a page (upwards is older in the conversation); on the board the arrows still move the selection and `PgUp` `PgDn` scroll the details; `Esc` gives the keys back to the board; a new selection starts at the top |
 | `F2` | move the keys between the board and Claude Code (`c` also goes there) |
 | `Enter` | fold a group, or mark a pull request's events as seen |
 | `q` | quit |
+
+Where a text is longer than its pane, the bottom-right corner shows where you are (`▼ 12/40` at the
+top, `▲▼` in the middle, `▲` at the end) and a thin scrollbar runs along the right edge; nothing
+shows when it fits.
+
+**Mouse.** The wheel scrolls the pane under the pointer (over the board it moves the selection), and a
+click gives that pane the keys; clicking a board row or an inbox item selects it. The desk captures
+the mouse, so to select text to copy, hold **Shift** while dragging (kitty, tmux and most terminals);
+in tmux the wheel needs `set -g mouse on`.
 
 ## A day's loop
 
