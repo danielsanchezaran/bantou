@@ -227,7 +227,8 @@ shows `☾ resting until …`. Developer sessions are not affected.
 
 `ask_reviewer` (`src/reviewer.rs`) queues a question in `reviewer_msg` for the reviewer of a pull request,
 creating the `reviewer` row, and a session row with role `reviewer`, on the first question, and starts
-`bantou reviewer-run <id>` in the background. The runner (one per reviewer at a time, claimed by pid)
+`bantou reviewer-run <id>` in the background, in a folder of its own (`reviewers/<id>/` next to the store)
+holding the head of the pull request (a GitHub tarball, `head/`) and one diff file per changed file. The runner (one per reviewer at a time, claimed by pid)
 answers the queue in order with `claude -p --session-id <id>` the first time (a brief of the rules at the
 base branch and the diff) and `--resume <id>` later (the question, plus the diff between the last head
 it saw and the current one). It runs with `--tools=<read-only list>`, `--strict-mcp-config` with no config

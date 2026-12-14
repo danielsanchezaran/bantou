@@ -116,6 +116,10 @@ impl Store {
         self.conn.execute("UPDATE reviewer SET ended_at = ?2, ended_reason = ?3 WHERE id = ?1", params![row.id, now, reason])?;
         self.conn.execute("UPDATE reviewer_msg SET status = 'cancelled' WHERE reviewer_id = ?1 AND status = 'pending'", params![row.id])?;
         self.end_session(&row.id, now)?;
+        // The snapshot of the pull request goes with the reviewer.
+        if let Ok(dir) = scratch(&row.id) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         Ok(true)
     }
 
@@ -153,7 +157,7 @@ pub fn ask(store: &Store, config: &Config, pr: &PrRef, question: &str, now: &str
                 params![id, target, config.reviewer.model, now],
             )?;
             // It shows on the board with the other sessions.
-            let session = store.register_session(&id, ROLE, &config.reviewer.workdir, "", now)?;
+            let session = store.register_session(&id, ROLE, &scratch(&id)?.to_string_lossy(), "", now)?;
             store.conn.execute(
                 "UPDATE session SET name = ?2 WHERE id = ?1",
                 params![session.id, format!("reviewer-{}-{}", short(pr), &id[..4])],
@@ -166,6 +170,20 @@ pub fn ask(store: &Store, config: &Config, pr: &PrRef, question: &str, now: &str
         .execute("INSERT INTO reviewer_msg (reviewer_id, asked_at, question) VALUES (?1, ?2, ?3)", params![id, now, question.trim()])?;
     store.touch_session(&id, now)?;
     Ok((id, fresh))
+}
+
+/// The folder where reviewers keep their snapshots: next to the desk's store, or `BANTOU_REVIEWERS_DIR`.
+fn scratch_root() -> Result<std::path::PathBuf> {
+    match std::env::var_os("BANTOU_REVIEWERS_DIR") {
+        Some(dir) => Ok(dir.into()),
+        None => Ok(crate::config::store_path()?.with_file_name("reviewers")),
+    }
+}
+
+/// The working folder of one reviewer: the PR's head, the diffs, and anything it is asked to make.
+pub fn scratch(id: &str) -> Result<std::path::PathBuf> {
+    anyhow::ensure!(id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'), "`{id}` is not a reviewer id");
+    Ok(scratch_root()?.join(id))
 }
 
 fn short(pr: &PrRef) -> String {
@@ -196,26 +214,86 @@ const ROLE_TEXT: &str = "You are a code reviewer working for one person's PR mon
 Review the pull request below against the rules given. Be specific: say where (file:line), what, and why, and say what you did not check. Keep answers short; follow-up questions come later in this same session, so keep what you learned and do not re-read files that did not change. \
 End every answer with a fenced ```json block holding {\"points\": [{\"text\": \"...\", \"place\": \"file:line or empty\"}]}: the review points that are still open (an empty list when there are none); the desk records them.";
 
+/// One file of a diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffFile {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    pub text: String,
+}
+
+/// A diff cut into its files, in the order of the diff.
+pub fn split_diff(diff: &str) -> Vec<DiffFile> {
+    let mut files: Vec<DiffFile> = Vec::new();
+    for line in diff.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let path = rest.rsplit_once(" b/").map_or(rest.trim(), |(_, path)| path.trim()).to_string();
+            files.push(DiffFile { path, added: 0, removed: 0, text: String::new() });
+        }
+        let Some(file) = files.last_mut() else { continue };
+        if line.starts_with('+') && !line.starts_with("+++") {
+            file.added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            file.removed += 1;
+        }
+        file.text.push_str(line);
+    }
+    files
+}
+
+/// Writes each file's diff to `dir/<number>.diff` and returns what the reviewer is told: the list of
+/// files with their sizes and where each diff is, the smaller diffs in full up to `budget` bytes.
+pub fn write_diffs(dir: &std::path::Path, diff: &str, budget: usize) -> Result<String> {
+    std::fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
+    let files = split_diff(diff);
+    let mut list = String::new();
+    let mut inline = String::new();
+    let mut left = budget;
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    order.sort_by_key(|&index| files[index].text.len());
+    let mut shown = std::collections::HashSet::new();
+    for index in order {
+        if files[index].text.len() <= left {
+            left -= files[index].text.len();
+            shown.insert(index);
+        }
+    }
+    for (index, file) in files.iter().enumerate() {
+        let name = format!("{:03}.diff", index + 1);
+        std::fs::write(dir.join(&name), &file.text)?;
+        let place = if shown.contains(&index) { "below" } else { "not below: read it" };
+        list.push_str(&format!(
+            "- {} (+{} -{}) {}/{name}, {place}\n",
+            file.path,
+            file.added,
+            file.removed,
+            dir.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        if shown.contains(&index) {
+            inline.push_str(&format!("```diff\n{}```\n", file.text));
+        }
+    }
+    if files.is_empty() {
+        list.push_str("(no files)\n");
+    }
+    Ok(format!("{list}\n{inline}"))
+}
+
 /// The first message of a reviewer: who it is, the rules, the pull request and its diff.
-pub fn brief(row: &PrRow, rules: &str, diff: &str, cut: bool, question: &str) -> String {
+pub fn brief(row: &PrRow, rules: &str, diff: &str, question: &str) -> String {
     format!(
-        "{ROLE_TEXT}\n\n# Rules\n{rules}\n\n# Pull request\n{} {} by {} (base {}, head {})\n\n# Diff{}\n```diff\n{diff}\n```\n\n# Question\n{question}",
-        row.pr,
-        row.title,
-        row.author,
-        row.base_branch,
-        row.head_sha,
-        if cut { " (cut: the rest is not shown; say so if it matters)" } else { "" },
+        "{ROLE_TEXT}\n\n# Rules\n{rules}\n\n# Pull request\n{} {} by {} (base {}, head {})\nThe whole head is in `head/` of your working folder (read any file there); each file's diff is in `diff/`.\n\n# Files changed\n{diff}\n# Question\n{question}",
+        row.pr, row.title, row.author, row.base_branch, row.head_sha,
     )
 }
 
 /// What a follow-up carries: the question, and the diff of the new commits when the head moved.
-pub fn follow_up(row: &PrRow, from: &str, delta: Option<(&str, bool)>, question: &str) -> String {
+pub fn follow_up(row: &PrRow, from: &str, delta: Option<&str>, question: &str) -> String {
     match delta {
-        Some((diff, cut)) => format!(
-            "The pull request has new commits: head {from} is now {}. Only the change since then is below; the rest is as you saw it, do not re-read it.{}\n```diff\n{diff}\n```\n\n# Question\n{question}",
+        Some(diff) => format!(
+            "The pull request has new commits: head {from} is now {}. `head/` holds the new head. Only the change since then is listed below; the rest is as you saw it, do not re-read it.\n\n{diff}\n# Question\n{question}",
             row.head_sha,
-            if cut { " (cut)" } else { "" }
         ),
         None => question.to_string(),
     }
@@ -236,6 +314,28 @@ fn gh_text(gh: &str, args: &[&str]) -> Result<String> {
     let output = Command::new(gh).args(args).output().with_context(|| format!("could not run `{gh}`"))?;
     anyhow::ensure!(output.status.success(), "`{gh} {}` failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim());
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// The files of `repo` at `rev`, read from GitHub without a clone, into `dest` (replacing what was there).
+fn fetch_tree(gh: &str, repo: &str, rev: &str, dest: &std::path::Path) -> Result<()> {
+    let output =
+        Command::new(gh).args(["api", &format!("repos/{repo}/tarball/{rev}")]).output().with_context(|| format!("could not run `{gh}`"))?;
+    anyhow::ensure!(output.status.success(), "could not fetch {repo} at {rev}: {}", String::from_utf8_lossy(&output.stderr).trim());
+    let _ = std::fs::remove_dir_all(dest);
+    std::fs::create_dir_all(dest)?;
+    let archive = dest.with_extension("tar.gz");
+    std::fs::write(&archive, &output.stdout)?;
+    let status = Command::new("tar")
+        .arg("-xzf")
+        .arg(&archive)
+        .arg("--strip-components=1")
+        .arg("-C")
+        .arg(dest)
+        .status()
+        .context("could not run tar")?;
+    let _ = std::fs::remove_file(&archive);
+    anyhow::ensure!(status.success(), "could not unpack {repo} at {rev}");
+    Ok(())
 }
 
 /// The rules as text: the default rules, or the repository's files read at the base branch.
@@ -417,24 +517,21 @@ fn turn(store: &Store, config: &Config, reviewer: &ReviewerRow, question: &str) 
     let row = store.get_pr(&pr)?.with_context(|| format!("{pr} is not watched"))?;
     let settings = &config.reviewer;
     let started = !reviewer.head.is_empty();
+    let work = scratch(&reviewer.id)?;
+    std::fs::create_dir_all(&work).with_context(|| format!("could not create {}", work.display()))?;
     let prompt = if !started {
+        fetch_tree(&config.gh, &pr.repo, &row.head_sha, &work.join("head"))?;
         let diff = gh_text(&config.gh, &["pr", "diff", &pr.number.to_string(), "--repo", &pr.repo])?;
-        let (diff, cut) = limit(&diff, settings.diff_bytes);
-        brief(&row, &rules_text(store, config, &pr, &row.base_branch)?, &diff, cut, question)
+        let files = write_diffs(&work.join("diff"), &diff, settings.diff_bytes)?;
+        brief(&row, &rules_text(store, config, &pr, &row.base_branch)?, &files, question)
     } else if reviewer.head != row.head_sha {
+        fetch_tree(&config.gh, &pr.repo, &row.head_sha, &work.join("head"))?;
         let path = format!("repos/{}/compare/{}...{}", pr.repo, reviewer.head, row.head_sha);
         let diff = gh_text(&config.gh, &["api", &path, "-H", "Accept: application/vnd.github.v3.diff"])?;
-        let (diff, cut) = limit(&diff, settings.diff_bytes);
-        follow_up(&row, &reviewer.head, Some((&diff, cut)), question)
+        let delta = write_diffs(&work.join(format!("delta-{}", &row.head_sha[..row.head_sha.len().min(7)])), &diff, settings.diff_bytes)?;
+        follow_up(&row, &reviewer.head, Some(&delta), question)
     } else {
         follow_up(&row, &reviewer.head, None, question)
-    };
-    let work = if settings.workdir.is_empty() {
-        let dir = crate::config::store_path()?.with_file_name("reviewers").join(&reviewer.id);
-        std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
-        dir
-    } else {
-        settings.workdir.clone().into()
     };
     let mut command = Command::new(&settings.command);
     command.args(command_args(settings, &reviewer.id, started)).arg(&prompt).current_dir(work).env("BANTOU_ROLE", ROLE);
@@ -478,6 +575,9 @@ mod tests {
         assert!(points_in("no block").is_empty());
         assert!(points_in("```json\nnot json\n```").is_empty());
         assert_eq!(limit("aé", 2), ("a".to_string(), true));
+        // A diff is cut into files with their counts.
+        let files = split_diff("diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n+one\n+two\n-old\ndiff --git a/y.rs b/y.rs\n+only\n");
+        assert_eq!(files.iter().map(|f| (f.path.as_str(), f.added, f.removed)).collect::<Vec<_>>(), [("x.rs", 2, 1), ("y.rs", 1, 0)]);
         assert_eq!(limit("abc", 10), ("abc".to_string(), false));
     }
 
@@ -507,16 +607,29 @@ mod tests {
     fn the_brief_holds_the_rules_the_diff_and_the_question_and_a_follow_up_only_what_is_new() {
         let store = sample_store();
         let row = store.get_pr(&PrRef::parse("acme/widgets#1").unwrap()).unwrap().unwrap();
-        let first = brief(&row, "RULES", "+added", true, "review it");
-        for part in ["only read", "# Rules\nRULES", "+added", "cut", "review it", "```json"] {
+        let first = brief(&row, "RULES", "- a.rs (+1 -0)\n", "review it");
+        for part in ["only read", "# Rules\nRULES", "a.rs (+1 -0)", "`head/`", "review it", "```json"] {
             assert!(first.contains(part), "{part}");
         }
         assert_eq!(follow_up(&row, "old", None, "and now?"), "and now?");
-        let later = follow_up(&row, "old", Some(("+more", false)), "re-check");
+        let later = follow_up(&row, "old", Some("+more"), "re-check");
         assert!(
             later.contains("old is now") && later.contains("+more") && later.contains("re-check") && !later.contains("RULES"),
             "{later}"
         );
+    }
+
+    #[test]
+    fn every_file_of_a_diff_is_kept_and_only_what_fits_is_shown_in_the_brief() {
+        let folder = tempfile::tempdir().unwrap();
+        let big = format!("diff --git a/big.rs b/big.rs\n{}", "+x\n".repeat(400));
+        let diff = format!("{big}diff --git a/small.rs b/small.rs\n+tiny\n");
+        let text = write_diffs(&folder.path().join("diff"), &diff, 200).unwrap();
+        assert!(text.contains("- big.rs (+400 -0) diff/001.diff, not below: read it"), "{text}");
+        assert!(text.contains("- small.rs (+1 -0) diff/002.diff, below") && text.contains("+tiny"), "{text}");
+        assert!(!text.contains("+x\n+x"), "the big file is not inlined");
+        assert_eq!(std::fs::read_to_string(folder.path().join("diff/001.diff")).unwrap(), big, "nothing is cut on disk");
+        assert!(write_diffs(&folder.path().join("none"), "", 10).unwrap().contains("(no files)"));
     }
 
     /// A reviewer run with a fake `claude` and a fake `gh`, from the first question to the end of its pull request.
@@ -538,11 +651,28 @@ case "$*" in
 esac
 printf '{"type":"result","is_error":false,"result":"%s","num_turns":2,"total_cost_usd":0.05}' "$text""#;
         let claude = script("claude", &claude_body.replace("LOG", &log.display().to_string()));
+        // The pull request's files, as GitHub serves them: a tarball with one folder inside.
+        let tree = folder.path().join("tree/widgets-abc");
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::write(tree.join("src/a.rs"), "fn main() {}").unwrap();
+        let tarball = folder.path().join("head.tar.gz");
+        assert!(Command::new("tar")
+            .arg("-czf")
+            .arg(&tarball)
+            .arg("-C")
+            .arg(folder.path().join("tree"))
+            .arg("widgets-abc")
+            .status()
+            .unwrap()
+            .success());
         let gh = script(
             "gh",
-            "case \"$1 $2\" in \"pr diff\") echo '+new line' ;; \"api graphql\") echo '{\"data\":{\"repository\":{}}}' ;; \"api repos/acme/widgets/compare/abc...def\") echo '+delta' ;; *) exit 1 ;; esac",
+            &format!(
+                "case \"$1 $2\" in \"pr diff\") printf 'diff --git a/src/a.rs b/src/a.rs\\n+new line\\n' ;; \"api graphql\") echo '{{\"data\":{{\"repository\":{{}}}}}}' ;; \"api repos/acme/widgets/compare/abc...def\") printf 'diff --git a/src/b.rs b/src/b.rs\\n+delta\\n' ;; \"api repos/acme/widgets/tarball/abc\"|\"api repos/acme/widgets/tarball/def\") cat {} ;; *) exit 1 ;; esac",
+                tarball.display()
+            ),
         );
-        std::env::set_var("BANTOU_DB", folder.path().join("b.db"));
+        std::env::set_var("BANTOU_REVIEWERS_DIR", folder.path().join("reviewers"));
         let store = sample_store();
         let config = Config { gh, reviewer: Settings { command: claude, ..Settings::default() }, ..Config::default() };
         let pr = PrRef::parse("acme/widgets#1").unwrap();
@@ -567,6 +697,10 @@ printf '{"type":"result","is_error":false,"result":"%s","num_turns":2,"total_cos
         let lines: Vec<&str> = calls.lines().collect();
         assert!(lines[0].contains(&format!("--session-id {id}")) && lines[0].contains("+new line"), "{}", lines[0]);
         assert!(lines[1].contains(&format!("--resume {id}")) && !lines[1].contains("+new line"), "{}", lines[1]);
+        // Its working folder holds the whole head and one file per diff, and is where claude ran.
+        let work = scratch(&id).unwrap();
+        assert_eq!(std::fs::read_to_string(work.join("head/src/a.rs")).unwrap(), "fn main() {}");
+        assert!(std::fs::read_to_string(work.join("diff/001.diff")).unwrap().contains("+new line"));
         // The points were recorded once, and the answers reached the monitor as changes.
         let points = store.points(&pr).unwrap();
         assert_eq!(points.iter().filter(|point| point.text == "Cache is never cleared").count(), 1);
@@ -583,9 +717,11 @@ printf '{"type":"result","is_error":false,"result":"%s","num_turns":2,"total_cos
         let calls = std::fs::read_to_string(&log).unwrap();
         let last = calls.lines().last().unwrap();
         assert!(last.contains("+delta") && last.contains("abc is now def"), "{last}");
+        assert!(work.join("delta-def/001.diff").exists());
         // Merged or closed: the reviewer ends and its session leaves the list; further questions are refused.
         assert!(store.end_reviewer("acme/widgets#1", "merged", "2030-01-02T00:00:00Z").unwrap());
         assert!(store.reviewers().unwrap().is_empty());
+        assert!(!work.exists(), "the snapshot goes with the reviewer");
         assert!(store.session(&id).unwrap().unwrap().ended_at.starts_with("2030"));
         assert!(!store.end_reviewer("acme/widgets#1", "merged", "t").unwrap());
         assert_eq!(run(&store, &config, &id).unwrap(), 0);

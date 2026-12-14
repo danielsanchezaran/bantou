@@ -133,8 +133,15 @@ you the answer when it arrives (a `reviewer_answer` change; the answer comes in 
 monitor is not blocked).
 
 - **Cheap.** It runs on a cheaper model (`sonnet` by default), gets a short brief (the review rules and
-  the diff, cut at `diff_bytes`), and a follow-up carries only the diff of the commits since its last
-  look. Each answer is limited in turns and cost.
+  the list of changed files), and a follow-up carries only the diff of the commits since its last look.
+  Each answer is limited in turns and cost.
+- **The whole pull request is in reach.** Before its first answer the desk fetches the pull request's
+  head from GitHub (no clone, your checkouts are not touched) into a folder of the reviewer's own next
+  to the store (`reviewers/<session id>/head/`) and runs the reviewer there, so Read, Grep and Glob can
+  open any file. Every changed file's diff is written to `diff/NNN.diff`; the brief lists all files with
+  their +/- counts and shows the smaller diffs in full up to `diff_bytes`, so nothing is cut off and
+  nothing is lost. When the head moves, `head/` is refreshed and the new commits' diff is written to
+  `delta-<sha>/`. The folder is deleted when the reviewer ends.
 - **Safe.** It has read-only tools, no shell, none of your MCP servers and no desk hooks: it cannot post
   on GitHub or Slack, merge, or write code. Its open points are recorded as review points by the desk.
 - **Visible.** It shows in the Sessions tab as `reviewer-<repo><number>-…`; `reviewers` lists them with
@@ -151,7 +158,6 @@ timeout_seconds = 900
 diff_bytes = 60000
 max_alive = 4
 tools = ["Read", "Grep", "Glob"]
-workdir = ""               # a checkout here lets it read files; empty is an empty folder of its own
 ```
 
 Restart the desk after editing `config.toml`. To follow what a reviewer did, resume its session by id

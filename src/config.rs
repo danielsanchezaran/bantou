@@ -135,8 +135,6 @@ pub struct Reviewer {
     pub max_alive: usize,
     /// The tools a reviewer has: read-only ones. It has no shell, no editor and none of your MCP servers.
     pub tools: Vec<String>,
-    /// The folder a reviewer works in; with a checkout here it can read files. Empty means an empty folder of its own.
-    pub workdir: String,
 }
 
 impl Default for Reviewer {
@@ -150,7 +148,6 @@ impl Default for Reviewer {
             diff_bytes: 60_000,
             max_alive: 4,
             tools: ["Read", "Grep", "Glob"].map(String::from).to_vec(),
-            workdir: String::new(),
         }
     }
 }
