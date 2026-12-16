@@ -903,7 +903,9 @@ fn draw_scrolling(
 ) -> usize {
     let width = area.width.saturating_sub(2).max(1) as usize;
     let visible = area.height.saturating_sub(2) as usize;
-    let total: usize = lines.iter().map(|line| line.width().div_ceil(width).max(1)).sum();
+    // The rows the text really takes when wrapped at word boundaries, which is more than its width
+    // divided by the pane's: counting those cut the end off long replies.
+    let total = Paragraph::new(lines.clone()).wrap(Wrap { trim: false }).line_count(width as u16);
     let last = total.saturating_sub(visible);
     let top = if from_bottom { last.saturating_sub(scroll) } else { scroll.min(last) };
     let mut block = block;
@@ -1614,6 +1616,47 @@ mod tests {
         // The selection stays on it across a refresh.
         app.refresh(&store).unwrap();
         assert_eq!(app.selected, at);
+    }
+
+    #[test]
+    fn a_long_multi_paragraph_reply_can_be_scrolled_to_its_last_line() {
+        let store = sample_store();
+        let paragraphs: Vec<String> = (1..=6)
+            .map(|n| format!("Paragraph {n}: the cache is invalidated when the configuration changes, which is why the second run is slower than the first one."))
+            .collect();
+        let reply = format!(
+            "{}\n\n- first bullet point of the answer\n- second bullet point of the answer\n\nEND-OF-REPLY",
+            paragraphs.join("\n\n")
+        );
+        store.add_desk_msg("acme/widgets#1", "agent", &reply, "2030-01-01T10:00:00Z").unwrap();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        app.on_key(&store, KeyCode::Down).unwrap();
+        // Narrow and short panes make the wrapping worse: try more than one size.
+        for (width, height) in [(120u16, 20u16), (90, 24), (70, 30)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            app.conversation_scroll = 0;
+            terminal.draw(|frame| draw(frame, &app)).unwrap();
+            let end = |app: &App| {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|frame| draw(frame, app)).unwrap();
+                let buffer = terminal.backend().buffer().clone();
+                (0..buffer.area.height)
+                    .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            // At the newest line the end is in view; scrolled back to the oldest, the first line is.
+            assert!(end(&app).contains("END-OF-REPLY"), "{width}x{height}: {}", end(&app));
+            app.on_key(&store, KeyCode::Tab).unwrap();
+            app.on_key(&store, KeyCode::Tab).unwrap();
+            for _ in 0..40 {
+                app.on_key(&store, KeyCode::PageUp).unwrap();
+                end(&app);
+            }
+            assert!(end(&app).contains("agent: Paragraph"), "{width}x{height}: the oldest line is reachable: {}", end(&app));
+            app.on_key(&store, KeyCode::Esc).unwrap();
+        }
     }
 
     #[test]
