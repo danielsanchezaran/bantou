@@ -48,6 +48,21 @@ pub const WAIT_SEEN: &str = "wait_seen:";
 /// Blocks until something waits for the caller, then prints it, taken from the desk as get_changes or
 /// `task list` would, so the wake-up itself carries the news; `timeout` of zero waits without limit.
 pub fn wait(store: &mut Store, config: &Config, caller: &Caller, timeout: u64) -> Result<()> {
+    // Another process (the desk, the poller, the tool server) may hold the database for a moment: a
+    // locked database is waited out instead of ending the wait with an error.
+    let mut locked = 0;
+    loop {
+        match wait_once(store, config, caller, timeout) {
+            Err(error) if locked < 30 && format!("{error:#}").contains("locked") => {
+                locked += 1;
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn wait_once(store: &mut Store, config: &Config, caller: &Caller, timeout: u64) -> Result<()> {
     let started = Instant::now();
     loop {
         // The hooks read this to tell a session whose wait is not running to start one.
@@ -58,8 +73,9 @@ pub fn wait(store: &mut Store, config: &Config, caller: &Caller, timeout: u64) -
                 let at = chrono::Utc::now() + chrono::Duration::minutes(ahead);
                 Ok(config.schedule.is_open(chrono::Local::now()) && store.slack_due(at, &config.slack, false)?.is_some())
             };
-            // Each wake-up is one turn of the model: a Slack read that is nearly due rides along with
-            // changes, so the two do not cost two turns. News on a PR with a linked thread reads Slack at once.
+            // Each wake-up is one turn of the model: a Slack read that is due rides along with changes,
+            // so the two do not cost two turns. It is due at the configured interval, not before.
+            // News on a PR with a linked thread reads Slack at once.
             // While resting, nothing wakes the monitor; what came in is delivered when the rest ends.
             if crate::rest::resting(store, &config.schedule, chrono::Utc::now())? {
                 if timeout > 0 && started.elapsed().as_secs() >= timeout {
@@ -72,7 +88,7 @@ pub fn wait(store: &mut Store, config: &Config, caller: &Caller, timeout: u64) -
             if store.monitor_has_news()? {
                 let slack = if config.schedule.is_open(chrono::Local::now()) && store.news_on_linked_pr()? {
                     "\nThen call slack_due with force: a PR with a Slack thread moved."
-                } else if slack_due(config.slack.minutes / 2)? {
+                } else if slack_due(0)? {
                     "\nThen call slack_due."
                 } else {
                     ""

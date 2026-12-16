@@ -146,22 +146,24 @@ fn wait_reminder(store: &Store, session: &SessionRow, now: &str) -> Result<Optio
 /// Minutes after which a task the session has not answered is named to the monitor.
 const TASK_SILENT_MINUTES: i64 = 15;
 
-/// One line naming the tasks that got no answer, so a session that failed or stopped is noticed.
-fn silent_tasks(store: &Store, now: &str) -> Result<Option<String>> {
-    let Ok(now) = chrono::DateTime::parse_from_rfc3339(now) else { return Ok(None) };
+/// The tasks that got no answer, one reminder each, so a session that failed or stopped is noticed.
+fn silent_task_items(store: &Store, now: &str) -> Result<Vec<(String, String)>> {
+    let Ok(now) = chrono::DateTime::parse_from_rfc3339(now) else { return Ok(Vec::new()) };
     let before = (now - chrono::Duration::minutes(TASK_SILENT_MINUTES)).to_utc().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let silent: Vec<String> = store
+    Ok(store
         .unanswered_tasks(&before)?
         .into_iter()
-        .map(|(id, name, pr, _, read)| format!("task {id} to {name} ({pr}, {})", if read { "read" } else { "not read" }))
-        .collect();
-    Ok((!silent.is_empty()).then(|| {
-        format!(
-            "bantou: no answer for {TASK_SILENT_MINUTES} minutes or more, and the session has not read the task or has done nothing since: {}. \
-             A session that is not running reads nothing; tell the user, or send the work to a running session.",
-            silent.join(", ")
-        )
-    }))
+        .map(|(id, name, pr, _, read)| {
+            (
+                format!("silent:{id}"),
+                format!(
+                    "task {id} to {name}{} has had no answer for {TASK_SILENT_MINUTES} minutes or more ({}): a session that is not running reads nothing; tell the user, or send the work to a running session",
+                    if pr.is_empty() { String::new() } else { format!(" ({pr})") },
+                    if read { "read" } else { "not read" }
+                ),
+            )
+        })
+        .collect())
 }
 
 /// Minutes after which a task whose last word is the session's answer is named, so it gets closed.
@@ -185,24 +187,25 @@ fn answered_tasks(store: &Store, now: &str) -> Result<Option<String>> {
     }))
 }
 
-/// One line naming the marks made for a commit that is no longer the head.
-fn outdated_marks(store: &Store) -> Result<Option<String>> {
-    let mut outdated = Vec::new();
+/// The marks made for a commit that is no longer the head, one reminder per pull request and head.
+fn outdated_mark_items(store: &Store) -> Result<Vec<(String, String)>> {
+    let mut items = Vec::new();
     for (target, marks) in store.marks()? {
         let Ok(pr) = crate::model::PrRef::parse(&target) else { continue };
         let Some(row) = store.get_pr(&pr)? else { continue };
-        outdated.extend(
-            marks.iter().filter(|mark| row.state == "OPEN" && mark.outdated(&row.head_sha)).map(|mark| format!("{target} [{}]", mark.name)),
-        );
+        let names: Vec<&str> =
+            marks.iter().filter(|mark| row.state == "OPEN" && mark.outdated(&row.head_sha)).map(|mark| mark.name.as_str()).collect();
+        if !names.is_empty() {
+            items.push((
+                format!("marks:{target}:{}", row.head_sha),
+                format!("{target}: the marks [{}] were made for an older commit; check them and renew or remove them", names.join(", ")),
+            ));
+        }
     }
-    outdated.sort();
-    Ok((!outdated.is_empty()).then(|| {
-        format!("bantou: these marks were made for an older commit; check them and renew or remove them: {}.", outdated.join(", "))
-    }))
+    items.sort();
+    Ok(items)
 }
 
-/// One line naming the summaries that an update after them has made old: a group's summary older than
-/// a member's, and the desk's `today` older than any summary.
 /// Seconds within which summaries written one after the other count as written together: one batch of
 /// parallel calls does not land in the same instant.
 const BATCH_SECONDS: i64 = 10;
@@ -215,25 +218,36 @@ fn after_batch(later: &str, earlier: &str) -> bool {
     }
 }
 
-/// Events that need no new summary: a push that left the branch behind, checks that passed, a draft made
-/// ready, and the merge the monitor itself started on that head.
+/// Events that need no new summary: pushes, checks, conflicts and a draft made ready say nothing the
+/// summary's claim rests on, and neither does the merge the monitor itself started on that head.
 fn low_signal(what: &str, merging_head: Option<&str>, head: &str) -> bool {
     let kind = what.split(" by ").next().unwrap_or_default();
-    matches!(kind, "behind" | "ci_passed" | "ready_for_review") || (kind == "merged" && merging_head == Some(head))
+    matches!(kind, "behind" | "ci_passed" | "ready_for_review" | "new_head" | "conflict_resolved" | "converted_to_draft")
+        || (kind == "merged" && merging_head == Some(head))
 }
 
-fn stale_summaries(store: &Store) -> Result<Option<String>> {
+/// Kinds of what happened that come from GitHub's side of a draft: only a merge or a close changes what
+/// its summary says; the user's own lines, answers and sessions' replies always do.
+fn github_event(what: &str) -> bool {
+    let kind = what.split(" by ").next().unwrap_or_default();
+    !(what.starts_with("task message") || what.starts_with("inbox item") || what.starts_with("desk line")) && !kind.is_empty()
+}
+
+/// The summaries that what happened after them has made old, one reminder each as (key, text): a pull
+/// request's summary older than a cause, a group's older than a member's, and the desk's `today`.
+fn stale_summary_items(store: &Store) -> Result<Vec<(String, String)>> {
     let marks = store.marks()?;
     let merging = store.flags(crate::store::FLAG_MERGING)?;
     let summary_at = |target: &str| {
         marks.get(target).and_then(|list| list.iter().find(|mark| mark.name == crate::marks::SUMMARY)).map(|mark| mark.at.clone())
     };
-    let mut stale = Vec::new();
+    let mut stale: Vec<(String, String)> = Vec::new();
     let mut causes: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for (target, at, what) in store.summary_causes()? {
         causes.entry(target).or_default().push((at, what));
     }
-    for row in store.list_prs()? {
+    let prs = store.list_prs()?;
+    for row in &prs {
         let target = row.pr.to_string();
         let Some(own) = summary_at(&target) else { continue };
         let merging_head = merging.get(&row.id).map(String::as_str);
@@ -242,6 +256,8 @@ fn stale_summaries(store: &Store) -> Result<Option<String>> {
             .into_iter()
             .flatten()
             .filter(|(at, what)| *at > own && !low_signal(what, merging_head, &row.head_sha))
+            // A draft is not the user's concern yet: only its end (merge, close) is news from GitHub.
+            .filter(|(_, what)| !(row.is_draft && github_event(what) && !what.starts_with("merged") && !what.starts_with("closed")))
             .collect();
         if since.is_empty() {
             continue;
@@ -251,10 +267,10 @@ fn stale_summaries(store: &Store) -> Result<Option<String>> {
         kinds.dedup();
         let shown: Vec<&str> = kinds.iter().rev().take(3).rev().copied().collect();
         let more = if kinds.len() > shown.len() { format!(" (and {} more)", kinds.len() - shown.len()) } else { String::new() };
-        stale.push(format!("renew the summary of {target}: {}{more}", shown.join("; ")));
+        stale.push((format!("summary:{target}"), format!("renew the summary of {target}: {}{more}", shown.join("; "))));
     }
     let mut newest = String::new();
-    for row in store.list_prs()? {
+    for row in &prs {
         if let Some(at) = summary_at(&row.pr.to_string()) {
             newest = newest.max(at);
         }
@@ -264,19 +280,69 @@ fn stale_summaries(store: &Store) -> Result<Option<String>> {
         let Some(own) = summary_at(&target) else { continue };
         let mut newer = false;
         for id in store.group_members(group.id)? {
-            let Some(row) = store.list_prs()?.into_iter().find(|row| row.id == id) else { continue };
+            let Some(row) = prs.iter().find(|row| row.id == id) else { continue };
             newer |= summary_at(&row.pr.to_string()).is_some_and(|at| after_batch(&at, &own));
         }
         if newer {
-            stale.push(format!("renew the summary of {target}: a member's summary is newer"));
+            stale.push((format!("summary:{target}"), format!("renew the summary of {target}: a member's summary is newer")));
         }
         newest = newest.max(own);
     }
     let today = marks.get(crate::marks::DESK).and_then(|list| list.iter().find(|mark| mark.name == "today"));
     if today.is_some_and(|mark| after_batch(&newest, &mark.at)) {
-        stale.push("renew the desk's today: a summary is newer".to_string());
+        stale.push(("today".to_string(), "renew the desk's today: a summary is newer".to_string()));
     }
-    Ok((!stale.is_empty()).then(|| format!("bantou: {}.", stale.join(". "))))
+    Ok(stale)
+}
+
+/// The same, as one line (what the stop hook said before these became reminders).
+#[cfg(test)]
+fn stale_summaries(store: &Store) -> Result<Option<String>> {
+    let items = stale_summary_items(store)?;
+    Ok((!items.is_empty()).then(|| format!("bantou: {}.", items.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join(". "))))
+}
+
+/// Minutes before the same summary is asked for again.
+const SUMMARY_REMIND_MINUTES: i64 = 30;
+
+/// Minutes before the missing `bantou wait` is mentioned again.
+const WAIT_REMIND_MINUTES: i64 = 60;
+
+/// Whether the reminder `key` is due, and if so records that it was given at `now`. `again` is the
+/// minutes after which it is given again; `None` means once.
+fn reminder_due(store: &Store, key: &str, now: &str, again: Option<i64>) -> Result<bool> {
+    let name = format!("reminded:{key}");
+    let last = store.meta(&name)?;
+    let due = match (last.as_deref(), again, chrono::DateTime::parse_from_rfc3339(now)) {
+        (None, _, _) => true,
+        (Some(_), None, _) => false,
+        (Some(last), Some(minutes), Ok(now)) => {
+            chrono::DateTime::parse_from_rfc3339(last).map_or(true, |last| (now - last).num_minutes() >= minutes)
+        }
+        _ => false,
+    };
+    if due {
+        store.set_meta(&name, now)?;
+    }
+    Ok(due)
+}
+
+/// What the monitor is reminded of without being stopped: stale summaries (at most every half hour
+/// each), marks for an older commit (once per head) and tasks nobody answered (once). They ride on
+/// `get_changes`, so they cost no extra turn, and each is given once.
+pub fn soft_reminders(store: &Store, now: &str) -> Result<Vec<String>> {
+    let mut due = Vec::new();
+    for (key, text) in stale_summary_items(store)? {
+        if reminder_due(store, &key, now, Some(SUMMARY_REMIND_MINUTES))? {
+            due.push(text);
+        }
+    }
+    for (key, text) in outdated_mark_items(store)?.into_iter().chain(silent_task_items(store, now)?) {
+        if reminder_due(store, &key, now, None)? {
+            due.push(text);
+        }
+    }
+    Ok(due)
 }
 
 /// Seconds within which a second copy of the same hook event is a duplicate.
@@ -372,10 +438,15 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
                 return Ok(None);
             }
             let mut reasons: Vec<String> = waiting_line(store, &session)?.into_iter().collect();
-            reasons.extend(wait_reminder(store, &session, now)?);
+            if let Some(line) = wait_reminder(store, &session, now)? {
+                // Said at most once an hour: it costs a turn each time and only matters until a wait runs.
+                if reminder_due(store, &format!("wait:{}", session.id), now, Some(WAIT_REMIND_MINUTES))? {
+                    reasons.push(line);
+                }
+            }
             if session.role == MONITOR {
-                reasons.extend(outdated_marks(store)?);
-                reasons.extend(stale_summaries(store)?);
+                // The stop is held only for what the user must see. Stale summaries, old marks and silent
+                // tasks are reminders in the next get_changes (see soft_reminders).
                 let unanswered = store.unanswered_desk_targets()?;
                 if !unanswered.is_empty() {
                     reasons.push(format!(
@@ -391,7 +462,6 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
                         named.join("; ")
                     ));
                 }
-                reasons.extend(silent_tasks(store, now)?);
                 reasons.extend(answered_tasks(store, now)?);
             }
             Ok((!reasons.is_empty()).then(|| json!({ "decision": "block", "reason": reasons.join("\n") }).to_string()))
@@ -568,6 +638,59 @@ mod tests {
         store.close_item(id, "done", "2030-01-01T14:00:00Z").unwrap();
         assert!(!stop().contains("still open"));
         assert!(store.keep_item(id, "t").is_err(), "a closed item cannot be kept");
+    }
+
+    #[test]
+    fn stale_summaries_old_marks_and_silent_tasks_never_hold_a_stop_and_come_once_with_the_changes() {
+        let mut store = sample_store();
+        let mark = crate::marks::Mark {
+            name: "summary".into(),
+            text: "x".into(),
+            head: "old".into(),
+            at: "2030-06-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        store.set_mark("acme/widgets#1", &mark).unwrap();
+        let id = store.get_pr(&PrRef::parse("acme/widgets#1").unwrap()).unwrap().unwrap().id;
+        store.add_desk_event(id, "review", "approved", "r1", "2030-06-02T00:00:00Z", false).unwrap();
+        store.take_events().unwrap();
+        let stop = |at: &str| handle(&store, "stop", &json!({ "session_id": "m1" }), &monitor(), at).unwrap();
+        // A stale summary and an old mark are both there, and the stop is not held.
+        assert!(stale_summaries(&store).unwrap().is_some() && !outdated_mark_items(&store).unwrap().is_empty());
+        store.set_meta(&format!("{}monitor", crate::cli::WAIT_SEEN), "2030-06-02T01:00:00Z").unwrap();
+        assert_eq!(stop("2030-06-02T01:00:05Z"), None);
+        // They come with the next changes, once; the summary again only after half an hour.
+        let first = soft_reminders(&store, "2030-06-02T01:00:00Z").unwrap();
+        assert!(first.iter().any(|line| line.contains("renew the summary of acme/widgets#1")), "{first:?}");
+        assert!(first.iter().any(|line| line.contains("older commit")), "{first:?}");
+        assert!(soft_reminders(&store, "2030-06-02T01:10:00Z").unwrap().is_empty(), "not again within the half hour");
+        let later = soft_reminders(&store, "2030-06-02T01:40:00Z").unwrap();
+        assert_eq!(later.len(), 1, "only the summary comes again, the mark was said once for that head: {later:?}");
+        // What the user must see still holds the stop.
+        store.add_desk_msg("acme/widgets#1", "user", "why?", "2030-06-02T02:00:00Z").unwrap();
+        store.take_desk_msgs().unwrap();
+        store.set_meta(&format!("{}monitor", crate::cli::WAIT_SEEN), "2030-06-02T02:00:00Z").unwrap();
+        assert!(stop("2030-06-02T02:00:01Z").unwrap().contains("say on"));
+    }
+
+    #[test]
+    fn pushes_checks_and_conflicts_never_make_a_summary_old_and_a_draft_only_its_end() {
+        let store = sample_store();
+        let mark = crate::marks::Mark { name: "summary".into(), text: "x".into(), at: "2030-06-01T00:00:00Z".into(), ..Default::default() };
+        store.set_mark("acme/widgets#1", &mark).unwrap();
+        let id = store.get_pr(&PrRef::parse("acme/widgets#1").unwrap()).unwrap().unwrap().id;
+        for (n, kind) in ["new_head", "ci_passed", "conflict_resolved", "behind", "ready_for_review"].iter().enumerate() {
+            store.add_desk_event(id, kind, "x", &n.to_string(), "2030-06-02T00:00:00Z", false).unwrap();
+        }
+        assert_eq!(stale_summaries(&store).unwrap(), None);
+        // A failing check, a review or a comment do.
+        store.add_desk_event(id, "ci_failed", "x", "f", "2030-06-02T00:00:00Z", false).unwrap();
+        assert!(stale_summaries(&store).unwrap().unwrap().contains("ci_failed"));
+        // On a draft only the user's lines and its end count.
+        store.conn.execute("UPDATE pr SET is_draft = 1 WHERE id = ?1", rusqlite::params![id]).unwrap();
+        assert_eq!(stale_summaries(&store).unwrap(), None);
+        store.add_desk_event(id, "merged", "x", "m", "2030-06-03T00:00:00Z", false).unwrap();
+        assert!(stale_summaries(&store).unwrap().unwrap().contains("merged"));
     }
 
     #[test]
@@ -762,7 +885,9 @@ mod tests {
         // A wait that looked a moment ago is running: nothing to say.
         store.set_meta(&format!("{}s1", crate::cli::WAIT_SEEN), "2030-01-01T00:00:10Z").unwrap();
         assert!(handle(&store, "stop", &input, &developer(), "2030-01-01T00:00:20Z").unwrap().is_none());
-        assert!(handle(&store, "stop", &input, &developer(), "2030-01-01T00:01:00Z").unwrap().is_some());
+        // The wait died: it is mentioned once an hour, not at every stop.
+        assert!(handle(&store, "stop", &input, &developer(), "2030-01-01T00:01:00Z").unwrap().is_none());
+        assert!(handle(&store, "stop", &input, &developer(), "2030-01-01T01:30:00Z").unwrap().is_some());
     }
 
     #[test]

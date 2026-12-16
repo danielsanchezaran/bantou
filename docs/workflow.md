@@ -249,14 +249,17 @@ hooks joins by hand: `bantou join <name>`, `BANTOU_SESSION=<name>` in its enviro
   move. When you write on the desk about a pull request that has open items, the monitor's stop hook
   makes it `answer_item`, `close_item` or `keep_item` each; `set_summary` warns when a summary hands
   the turn to others while an item is open; and in the inbox such an item is marked "may be out of date".
-- **A summary looks old**: the monitor's stop hook names summaries older than what changed (an event,
-  a task message, a closed item, a conversation line). Ask the monitor to renew it. Three things keep
-  that quiet where nothing real changed: summaries written within ten seconds of each other count as
-  one batch (a group's or the desk's `today` is not demanded again because a member's landed a moment
-  later); `behind`, `ci_passed` and `ready_for_review` events, and the `merged` of a merge the monitor
-  started on that head (`mark_merging`), do not make a summary old; and the monitor's `set_summary`
-  tool renews a pull request's summary, its group's and the desk's `today` in one call, so the three
-  cannot drift apart.
+- **A summary looks old**: the monitor is reminded, never stopped, for this. The monitor's stop hook
+  holds a stop only for what you must see: a line of yours on the desk with no answer there, an open
+  inbox item you wrote about, a task the session answered and nobody closed, and (at most once an hour)
+  a missing `bantou wait`. Stale summaries (a PR's, its group's, the desk's `today`), marks made for an
+  older commit and tasks nobody answered come as `reminders` in the next `get_changes` (which `bantou
+  wait` prints), each once, a summary again only after half an hour, so they cost no extra turn. What
+  makes a summary stale: a review, a comment, a failing check, a merge or close, a task reply, an inbox
+  answer or a line of yours. A push, a passed check, a resolved conflict, `behind`, a draft made ready, and
+  the `merged` of a merge the monitor started (`mark_merging`) do not; on a draft only its merge or close
+  counts. Summaries written within ten seconds of each other are one batch, and `set_summary` renews a
+  PR's summary, its group's and the desk's `today` in one call.
 - **A session does not receive tasks**: it needs the hooks (`bantou install`, then a new session)
   and a running `bantou wait`. `bantou task list` shows what waits for it; a task with no answer
   for 15 minutes is named to the monitor.

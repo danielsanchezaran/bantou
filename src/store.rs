@@ -594,9 +594,10 @@ impl Store {
 
     fn prepare(conn: Connection) -> Result<Self> {
         // The poller, the desk and the tool server open the same file at once.
+        // The timeout first: switching the journal mode itself needs the lock.
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
-        conn.busy_timeout(std::time::Duration::from_secs(10))?;
         let done: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         for (index, migration) in MIGRATIONS.iter().enumerate().skip(done as usize) {
             conn.execute_batch(&format!("BEGIN;\n{migration}\nPRAGMA user_version = {};\nCOMMIT;", index + 1))

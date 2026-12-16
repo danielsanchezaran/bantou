@@ -860,6 +860,11 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             let waiting: Vec<i64> = store.items(Some("answered"))?.iter().map(|item| item.id).collect();
             let mut result = batch;
             result["answered_items_not_closed"] = json!(waiting);
+            // Things to put right when convenient: they never held a stop, and each comes once.
+            let reminders = crate::hook::soft_reminders(store, &now())?;
+            if !reminders.is_empty() {
+                result["reminders"] = json!(reminders);
+            }
             Ok(result)
         }
         "list_items" => {
