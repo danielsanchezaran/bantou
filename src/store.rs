@@ -319,6 +319,17 @@ CREATE TABLE reviewer_msg (
     r#"
 ALTER TABLE item ADD COLUMN checked_at TEXT NOT NULL DEFAULT '';
 "#,
+    r#"
+CREATE TABLE work (
+  session_id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  branch TEXT NOT NULL DEFAULT '',
+  grp TEXT NOT NULL DEFAULT '',
+  pr TEXT NOT NULL DEFAULT '',
+  jobs TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL
+);
+"#,
 ];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.

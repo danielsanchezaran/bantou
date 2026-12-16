@@ -135,6 +135,23 @@ config folder (`~/.config/bantou/monitor.md`). The monitor reads it after the bu
 wins over them. Repositories can bring their own review rules; without them `rules/default.md`
 applies.
 
+## Work that has no pull request yet
+
+The board is pull requests, but a session may work for days on something that is not one yet. It says so:
+
+```sh
+bantou work set "Move the controllers" --branch feat/controllers --group chain --job 51405:queued
+bantou work set --job 51405:running          # later: what is left out stays as it was
+bantou work set --pr owner/name#12           # once there is a pull request
+bantou work done                             # take it off
+```
+
+(`--as <name>` for an agent without hooks; the monitor can do it for any session with `set_work`.) It
+shows on the board as a row `⚙ title · branch · job 51405 running · 3h` under its group (or in an
+"At work" section when it names no group on the board); the details list the session, branch and
+jobs. It disappears by itself when a watched pull request has that branch or number (the pull
+request's own row is the work then), when the session ends, and after a day without an update.
+
 ## Headless reviewers
 
 When you ask the monitor for a review ("review #12"), it can start a reviewer: a separate Claude Code

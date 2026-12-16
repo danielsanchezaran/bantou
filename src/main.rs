@@ -25,6 +25,7 @@ mod tools;
 mod tour;
 mod tui;
 mod view;
+mod work;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -115,6 +116,11 @@ enum Command {
         /// End the rest now
         #[arg(long)]
         off: bool,
+    },
+    /// Show what the calling session works on, also before there is a pull request
+    Work {
+        #[command(subcommand)]
+        command: WorkCommand,
     },
     /// Read and answer the tasks of the calling session
     Task {
@@ -233,6 +239,33 @@ enum PrCommand {
         #[arg(required = true)]
         prs: Vec<PrRef>,
     },
+}
+
+#[derive(Subcommand)]
+enum WorkCommand {
+    /// Set or change what you work on; what is left out stays as it was
+    Set {
+        /// What you are working on, in a few words (needed the first time)
+        title: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        /// The board group it belongs to
+        #[arg(long)]
+        group: Option<String>,
+        /// The pull request, once there is one (owner/name#number)
+        #[arg(long)]
+        pr: Option<String>,
+        /// A job, `<id>` or `<id>:<state>`; again with the same id to change its state
+        #[arg(long = "job")]
+        jobs: Vec<String>,
+        /// Forget a job by id
+        #[arg(long = "drop-job")]
+        drop_jobs: Vec<String>,
+    },
+    /// Take it off the board: you are done, or it became a pull request
+    Done,
+    /// Show the work of every session
+    List,
 }
 
 #[derive(Subcommand)]
@@ -397,6 +430,31 @@ fn main() -> Result<()> {
         }
         Command::ReviewerRun { id } => {
             reviewer::run(&store, &config, &id)?;
+        }
+        Command::Work { command } => {
+            let caller = cli::caller(&store, named)?;
+            let session = caller.session.clone().context("only a session can say what it works on")?;
+            match command {
+                WorkCommand::Set { title, branch, group, pr, jobs, drop_jobs } => {
+                    let change = work::Change {
+                        title,
+                        branch,
+                        group,
+                        pr,
+                        jobs: jobs.iter().map(|job| work::parse_job(job)).collect::<Result<_>>()?,
+                        drop_jobs,
+                    };
+                    store.set_work(&session, &change, &poller::now())?;
+                    println!("on the board as: {}", store.work_of(&session)?.map(|row| row.title).unwrap_or_default());
+                }
+                WorkCommand::Done => println!("{}", if store.clear_work(&session)? { "taken off the board" } else { "nothing was set" }),
+                WorkCommand::List => {
+                    for row in store.work_rows(chrono::Utc::now())? {
+                        let jobs: Vec<String> = row.jobs.iter().map(|job| format!("{} {}", job.id, job.state).trim().to_string()).collect();
+                        println!("{}: {} [{}] {} jobs: {}", row.name, row.title, row.group, row.branch, jobs.join(", "));
+                    }
+                }
+            }
         }
         Command::ReviewerExec { which, command } => {
             std::process::exit(reviewer_exec::exec(&store, &config, &which, &command)?);
@@ -606,6 +664,10 @@ fn print_status(store: &Store) -> Result<()> {
                     let why =
                         if item.blockers.is_empty() { String::new() } else { format!("  \x1b[2m{}\x1b[0m", item.blockers.join(", ")) };
                     println!("  {} {} {}{news}{why}", paint(item.light), item.pr, item.title);
+                }
+                view::Row::Work { work, .. } => {
+                    let jobs: Vec<String> = work.jobs.iter().map(|job| format!("job {} {}", job.id, job.state)).collect();
+                    println!("  \x1b[36m⚙\x1b[0m {} \x1b[2m{} {}\x1b[0m", work.title, work.branch, jobs.join(", "));
                 }
                 view::Row::Mark { mark, .. } => println!("  \x1b[2m[{}] {}\x1b[0m", mark.name, mark.text),
                 view::Row::Event { .. } => {}

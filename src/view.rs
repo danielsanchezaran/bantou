@@ -98,6 +98,11 @@ pub enum Row {
         collapsed: bool,
     },
     Pr(PrItem),
+    /// What a session works on that is not a pull request yet.
+    Work {
+        work: crate::work::WorkRow,
+        now: DateTime<Utc>,
+    },
     /// A mark of the agent on the whole desk (`target` is `desk`) or on a group (`group:<name>`).
     Mark {
         target: String,
@@ -121,6 +126,9 @@ pub struct Board {
     needs: HashMap<String, usize>,
     /// Minutes since GitHub was last read, when that is too long ago to trust what is shown.
     pub old_minutes: Option<i64>,
+    /// Work of sessions that is not a pull request yet.
+    work: Vec<crate::work::WorkRow>,
+    now: DateTime<Utc>,
 }
 
 /// Minutes without a poll after which the desk says its picture of GitHub is old.
@@ -235,7 +243,7 @@ impl Board {
                 },
             );
         }
-        Ok(Self { items, order: chain_depths(&rows, &edges), needs, old_minutes })
+        Ok(Self { items, order: chain_depths(&rows, &edges), needs, old_minutes, work: store.work_rows(now)?, now })
     }
 
     #[cfg(test)]
@@ -289,9 +297,18 @@ impl Board {
             own.map(|mark| Row::Mark { target: target.to_string(), mark }).collect()
         };
         let mut rows: Vec<Row> = if tab == Tab::Groups { marks_of(DESK) } else { Vec::new() };
+        let work_rows = |name: &str| -> Vec<Row> {
+            if tab != Tab::Groups {
+                return Vec::new();
+            }
+            let wanted = |row: &crate::work::WorkRow| row.group == name;
+            self.work.iter().filter(|row| wanted(row)).cloned().map(|work| Row::Work { work, now: self.now }).collect()
+        };
+        let known: HashSet<String> = sections.iter().map(|(name, _, _)| name.clone()).collect();
         for (name, kind, ids) in sections {
             let mut members: Vec<&PrItem> = ids.iter().filter_map(|id| self.items.get(id)).collect();
-            if members.is_empty() {
+            let work = work_rows(&name);
+            if members.is_empty() && work.is_empty() {
                 continue;
             }
             // Merge order first; members without an order keep the order they were added in.
@@ -312,11 +329,42 @@ impl Board {
             if !is_collapsed {
                 rows.extend(group_marks);
                 rows.extend(members.into_iter().cloned().map(Row::Pr));
+                rows.extend(work);
+            }
+        }
+        // Work that names no group on the board is in a section of its own.
+        let loose: Vec<Row> = if tab == Tab::Groups {
+            self.work
+                .iter()
+                .filter(|row| !known.contains(&row.group) || row.group.is_empty())
+                .cloned()
+                .map(|work| Row::Work { work, now: self.now })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !loose.is_empty() {
+            let is_collapsed = collapsed.contains(AT_WORK);
+            rows.push(Row::Group {
+                name: AT_WORK.to_string(),
+                kind: "work".to_string(),
+                light: Light::Unknown,
+                members: loose.len(),
+                news: 0,
+                needs_you: 0,
+                stale: 0,
+                collapsed: is_collapsed,
+            });
+            if !is_collapsed {
+                rows.extend(loose);
             }
         }
         Ok(rows)
     }
 }
+
+/// The section of work that belongs to no group on the board.
+pub const AT_WORK: &str = "At work";
 
 /// Longest repository name shown in full on a row.
 const SHORT_NAME: usize = 12;
@@ -512,6 +560,47 @@ pub mod tests {
         assert_eq!(short(&PrRef::parse("acme/widgets#7").unwrap()), "widgets#7");
         assert_eq!(short(&PrRef::parse("acme/big-data_pipeline.tools#7").unwrap()), "BDPT#7");
         assert_eq!(short(&PrRef::parse("acme/supercalifragilistic#7").unwrap()), "supercalifra#7");
+    }
+
+    #[test]
+    fn work_without_a_pull_request_is_a_row_under_its_group_or_in_a_section_of_its_own() {
+        let store = sample_store();
+        let at_work = |title: &str, group: &str| crate::work::Change {
+            title: Some(title.into()),
+            group: Some(group.into()),
+            branch: Some(format!("feat/{title}")),
+            ..Default::default()
+        };
+        store.set_work("s1", &at_work("controllers", "chain"), "2030-01-03T11:00:00Z").unwrap();
+        store.set_work("s2", &at_work("jira answers", ""), "2030-01-03T11:00:00Z").unwrap();
+        store.set_work("s3", &at_work("elsewhere", "no such group"), "2030-01-03T11:00:00Z").unwrap();
+        let board = Board::load(&store, now()).unwrap();
+        let rows = board.rows(&store, Tab::Groups, &HashSet::new()).unwrap();
+        let names: Vec<String> = rows
+            .iter()
+            .map(|row| match row {
+                Row::Group { name, .. } => format!("group {name}"),
+                Row::Pr(item) => format!("pr {}", item.pr),
+                Row::Work { work, .. } => format!("work {}", work.title),
+                _ => String::new(),
+            })
+            .collect();
+        let at = |what: &str| names.iter().position(|name| name == what).unwrap_or_else(|| panic!("{what} in {names:?}"));
+        // Under its group, after the group's pull requests; the others in "At work".
+        assert!(at("group chain") < at("work controllers") && at("work controllers") < at("group Ungrouped"), "{names:?}");
+        assert!(
+            at("group At work") < at("work jira answers") && at("work jira answers") < at("work elsewhere")
+                || at("group At work") < at("work elsewhere"),
+            "{names:?}"
+        );
+        // Folding the section hides them; the review tab has none.
+        let folded: HashSet<String> = [AT_WORK.to_string()].into();
+        assert!(!board
+            .rows(&store, Tab::Groups, &folded)
+            .unwrap()
+            .iter()
+            .any(|row| matches!(row, Row::Work { work, .. } if work.title == "jira answers")));
+        assert!(!board.rows(&store, Tab::Review, &HashSet::new()).unwrap().iter().any(|row| matches!(row, Row::Work { .. })));
     }
 
     #[test]

@@ -45,6 +45,7 @@ rules and policies are configured outside it.
   changes.
 - **Slack.** The monitor reads Slack through its own connector; threads that name a watched pull
   request are tied to it, and decisions are kept with their words.
+- **Work before a pull request.** `bantou work set "<title>" --branch B --group G --job ID:state` shows what a session works on, with its cluster jobs, on the board until it becomes a pull request.
 - **Reviewers.** Ask the monitor for a review and it starts a cheap, headless, read-only Claude for that pull request, which stays alive for follow-ups; you only ever talk to the monitor.
 - **Rest.** Working hours in `config.toml`, and `bantou rest --until "Mon 08:57"`: while the monitor rests it is asked nothing and posts nothing; what comes in waits and is delivered once at the end.
 - **Merging and reviews.** Per pull request: you merge, the desk asks you, or the monitor merges

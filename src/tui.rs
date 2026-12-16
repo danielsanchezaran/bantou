@@ -161,6 +161,22 @@ fn row_line(row: &Row) -> Line<'static> {
             Line::from(spans)
         }
         Row::Pr(item) => pr_line(item),
+        Row::Work { work, now } => {
+            let dim = Style::new().fg(Color::DarkGray);
+            let mut spans = vec![
+                Span::styled("  ⚙ ", Style::new().fg(Color::Cyan)),
+                Span::styled(work.title.clone(), Style::new().add_modifier(Modifier::BOLD)),
+            ];
+            if !work.branch.is_empty() {
+                spans.push(Span::styled(format!(" · {}", work.branch), dim));
+            }
+            for job in &work.jobs {
+                let state = if job.state.is_empty() { String::new() } else { format!(" {}", job.state) };
+                spans.push(Span::styled(format!(" · job {}{state}", job.id), Style::new().fg(Color::Yellow)));
+            }
+            spans.push(Span::styled(format!(" · {}", crate::work::age(&work.updated_at, *now)), dim));
+            Line::from(spans)
+        }
         Row::Mark { mark, .. } => Line::from(vec![
             Span::styled(format!("  [{}] ", mark.name), Style::new().fg(mark_colour(mark)).add_modifier(Modifier::BOLD)),
             Span::raw(mark.text.lines().next().unwrap_or_default().to_string()),
@@ -339,6 +355,7 @@ impl App {
             (Pane::Inbox, _, Some(item)) => item_details(item, self.overtaken.contains(&item.id)),
             (Pane::Board | Pane::Chat, Some(Row::Pr(item)), _) => details(item),
             (Pane::Board | Pane::Chat, Some(Row::Group { name, .. }), _) => group_summary(store, name, &self.rows[self.selected + 1..])?,
+            (Pane::Board | Pane::Chat, Some(Row::Work { work, now }), _) => work_details(work, *now),
             (Pane::Board | Pane::Chat, Some(Row::Mark { mark, .. }), _) => {
                 let title = Line::from(Span::styled(mark.name.clone(), Style::new().fg(mark_colour(mark)).add_modifier(Modifier::BOLD)));
                 std::iter::once(title).chain(mark.text.lines().map(|line| Line::from(line.to_string()))).collect()
@@ -664,6 +681,7 @@ fn row_key(row: &Row) -> String {
     match row {
         Row::Group { name, .. } => format!("group:{name}"),
         Row::Pr(item) => item.pr.to_string(),
+        Row::Work { work, .. } => format!("work:{}", work.session),
         Row::Mark { target, mark } => format!("mark:{target}:{}", mark.name),
         Row::Event { pr, kind, at, actor, .. } => format!("event:{pr}:{kind}:{actor}:{at}"),
     }
@@ -794,6 +812,32 @@ fn item_line(item: &ItemRow) -> Line<'static> {
         ),
         Span::raw(item.title.clone()),
     ])
+}
+
+/// What a session works on that has no pull request yet.
+fn work_details(work: &crate::work::WorkRow, now: chrono::DateTime<Utc>) -> Vec<Line<'static>> {
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut lines = vec![Line::from(Span::styled(work.title.clone(), Style::new().add_modifier(Modifier::BOLD)))];
+    lines.push(Line::from(Span::styled(format!("session {}  ·  updated {} ago", work.name, crate::work::age(&work.updated_at, now)), dim)));
+    lines.push(Line::from(""));
+    for (label, value) in [("branch", &work.branch), ("group", &work.group), ("pull request", &work.pr)] {
+        if !value.is_empty() {
+            lines.push(Line::from(vec![Span::styled(format!("{label}: "), dim), Span::raw(value.clone())]));
+        }
+    }
+    if work.jobs.is_empty() {
+        lines.push(Line::from(Span::styled("no jobs", dim)));
+    }
+    for job in &work.jobs {
+        lines.push(Line::from(vec![
+            Span::styled("job ", dim),
+            Span::styled(job.id.clone(), Style::new().fg(Color::Yellow)),
+            Span::raw(format!("  {}", job.state)),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("It becomes the pull request's row when a pull request with this branch appears.", dim)));
+    lines
 }
 
 fn item_details(item: &ItemRow, overtaken: bool) -> Vec<Line<'static>> {
@@ -1542,6 +1586,34 @@ mod tests {
         store.add_desk_msg("acme/widgets#1", "user", "shorter test locally", "2030-01-01T11:00:00Z").unwrap();
         app.refresh(&store).unwrap();
         assert!(screen(&app).contains("may be out of date"), "{}", screen(&app));
+    }
+
+    #[test]
+    fn work_shows_as_a_row_with_its_branch_jobs_and_age_and_has_its_own_details() {
+        let store = sample_store();
+        let change = crate::work::Change {
+            title: Some("Move the controllers".into()),
+            branch: Some("feat/controllers".into()),
+            group: Some("chain".into()),
+            jobs: vec![crate::work::parse_job("51405:running").unwrap()],
+            ..Default::default()
+        };
+        store.set_work("s1", &change, &now()).unwrap();
+        let mut app = App::new();
+        app.refresh(&store).unwrap();
+        let shown = screen(&app);
+        assert!(
+            shown.contains("⚙ Move the controllers") && shown.contains("feat/controllers") && shown.contains("job 51405 running"),
+            "{shown}"
+        );
+        let at = app.rows.iter().position(|row| matches!(row, Row::Work { .. })).unwrap();
+        app.select(at);
+        app.refresh(&store).unwrap();
+        let text: String = app.details.iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("branch: feat/controllers") && text.contains("job 51405") && text.contains("running"), "{text}");
+        // The selection stays on it across a refresh.
+        app.refresh(&store).unwrap();
+        assert_eq!(app.selected, at);
     }
 
     #[test]

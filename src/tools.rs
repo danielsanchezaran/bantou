@@ -92,6 +92,23 @@ pub fn tools() -> Vec<Tool> {
             schema: object(json!({ "id": { "type": "integer" }, "status": { "type": "string", "enum": ["done", "dropped"] } }), &["id", "status"]),
         },
         Tool {
+            name: "set_work",
+            description: "Show on the board what a developer session works on that has no pull request yet (the session can do it itself with `bantou work set`). One entry per session: a title, a branch, the group it belongs to, running cluster jobs with their state. What you leave out stays as it was; `clear` takes the entry off. It becomes the pull request's row when a pull request with that branch (or `pr`) is on the board, and goes after a day without an update or when the session ends.",
+            schema: object(
+                json!({
+                    "session": { "type": "string", "description": "The session's name or id, as list_sessions gives it" },
+                    "title": { "type": "string", "description": "What it is working on, in a few words (needed the first time)" },
+                    "branch": { "type": "string" },
+                    "group": { "type": "string", "description": "A group of the board; the entry is shown under it" },
+                    "pr": { "type": "string", "description": PR_FORMAT },
+                    "jobs": { "type": "array", "items": { "type": "string" }, "description": "`<id>` or `<id>:<state>`, e.g. 51405:running; again with the same id to change its state" },
+                    "drop_jobs": { "type": "array", "items": { "type": "string" } },
+                    "clear": { "type": "boolean" }
+                }),
+                &["session"],
+            ),
+        },
+        Tool {
             name: "keep_item",
             description: "Say that an open inbox item still stands although the user wrote on the desk about its pull request since: you read what they wrote and it does not answer or cancel the item. Otherwise answer_item or close_item it.",
             schema: object(json!({ "id": { "type": "integer" } }), &["id"]),
@@ -391,7 +408,13 @@ fn overview(store: &Store, config: &Config) -> Result<Value> {
     for tab in [Tab::Groups, Tab::Review] {
         for row in board.rows(store, tab, &HashSet::new())? {
             match row {
-                Row::Group { name, kind, .. } => groups.push(json!({ "group": name, "kind": kind, "prs": [] })),
+                Row::Group { name, kind, .. } => groups.push(json!({ "group": name, "kind": kind, "prs": [], "work": [] })),
+                Row::Work { work, .. } => {
+                    if let Some(list) = groups.last_mut().and_then(|group| group["work"].as_array_mut()) {
+                        let jobs: Vec<Value> = work.jobs.iter().map(|job| json!({ "id": job.id, "state": job.state })).collect();
+                        list.push(json!({ "session": work.name, "title": work.title, "branch": work.branch, "pr": work.pr, "jobs": jobs, "updated_at": work.updated_at }));
+                    }
+                }
                 Row::Pr(item) => {
                     if let Some(prs) = groups.last_mut().and_then(|group| group["prs"].as_array_mut()) {
                         prs.push(pr_json(&item));
@@ -897,6 +920,27 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             store.close_item(id, text(args, "status")?, &now())?;
             Ok(json!({ "id": id, "status": text(args, "status")? }))
         }
+        "set_work" => {
+            let key = text(args, "session")?;
+            let target = store.session(key)?.with_context(|| format!("there is no session `{key}`"))?;
+            if args.get("clear").and_then(Value::as_bool) == Some(true) {
+                return Ok(json!({ "session": target.name, "cleared": store.clear_work(&target.id)? }));
+            }
+            let words = |name: &str| -> Vec<String> {
+                args.get(name).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+            };
+            let some = |name: &str| args.get(name).and_then(Value::as_str).map(str::to_string);
+            let change = crate::work::Change {
+                title: some("title"),
+                branch: some("branch"),
+                group: some("group"),
+                pr: some("pr"),
+                jobs: words("jobs").iter().map(|job| crate::work::parse_job(job)).collect::<Result<_>>()?,
+                drop_jobs: words("drop_jobs"),
+            };
+            store.set_work(&target.id, &change, &now())?;
+            Ok(json!({ "session": target.name, "set": true }))
+        }
         "keep_item" => {
             let id = args.get("id").and_then(Value::as_i64).context("`id` is required")?;
             store.keep_item(id, &now())?;
@@ -1074,6 +1118,23 @@ mod tests {
         assert!(call(&mut store, &config, "monitor", "set_summary", &ours).unwrap().get("warning").is_none());
         call(&mut store, &config, "monitor", "close_item", &json!({ "id": id, "status": "done" })).unwrap();
         assert!(call(&mut store, &config, "monitor", "set_summary", &theirs).unwrap().get("warning").is_none());
+    }
+
+    #[test]
+    fn the_monitor_sets_and_clears_the_work_of_a_session_and_the_overview_shows_it_under_its_group() {
+        let mut store = sample_store();
+        let config = Config::default();
+        store.register_session("dev-1", "developer", "/w/gears", "", "2030-01-01T00:00:00Z").unwrap();
+        let name = store.session("dev-1").unwrap().unwrap().name;
+        let set =
+            json!({ "session": name, "title": "Move the controllers", "branch": "feat/x", "group": "chain", "jobs": ["51405:running"] });
+        assert_eq!(call(&mut store, &config, "monitor", "set_work", &set).unwrap()["set"], true);
+        let overview = call(&mut store, &config, "monitor", "get_overview", &json!({})).unwrap();
+        let chain = overview["groups"].as_array().unwrap().iter().find(|group| group["group"] == "chain").unwrap();
+        assert_eq!(chain["work"][0]["title"], "Move the controllers");
+        assert_eq!(chain["work"][0]["jobs"][0]["state"], "running");
+        assert!(call(&mut store, &config, "monitor", "set_work", &json!({ "session": "nobody", "title": "x" })).is_err());
+        assert_eq!(call(&mut store, &config, "monitor", "set_work", &json!({ "session": name, "clear": true })).unwrap()["cleared"], true);
     }
 
     #[test]

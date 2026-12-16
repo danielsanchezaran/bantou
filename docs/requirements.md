@@ -52,6 +52,7 @@ left`.
 | R35 | A task can wait on purpose (parked until a pull request merges or a time) and closes by the rule of its kind; a guided tour on sample data and a built-in guide | after M8 | done: `task reply --wait-for/--wait-until`, `walkthrough`, `bantou guide` |
 | R37 | The monitor can start persistent headless reviewers, one per pull request: a cheaper model, a short brief, resumable with context, read-only, reached only through the monitor, listed on the board, ended by the monitor or when the pull request merges or closes | after M8 | done: `src/reviewer.rs`, `ask_reviewer`, `reviewers`, `end_reviewer`, `[reviewer]` config (docs/workflow.md) |
 | R38 | Reviewers can run the pull request's tests on CPU and cluster timing jobs, only through guarded wrappers, off unless enabled: scratch worktrees, memory guard, no GPU on the workstation, wall-time and job caps, job ids on the desk | after M8 | done: `[reviewer.exec]`, `reviewer-exec`, `reviewer-job` (docs/workflow.md) |
+| R39 | The desk shows work that has no pull request yet: per session a title, branch, group and cluster jobs with state, set by the session or the monitor, replaced by the pull request row when it appears | after M8 | done: `src/work.rs`, `bantou work`, `set_work`, the `⚙` rows (docs/workflow.md) |
 | R36 | Code style is checked: rustfmt, clippy without warnings and the tests, in CI and in an optional pre-commit hook | after M8 | done: `rustfmt.toml`, `.github/workflows/ci.yml`, `.githooks/pre-commit` |
 
 ## Milestones
