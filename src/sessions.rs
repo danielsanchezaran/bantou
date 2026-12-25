@@ -483,7 +483,7 @@ impl Store {
 
     /// The messages an address has not read, oldest first; they count as read from now on.
     pub fn take_messages(&mut self, address: &str, now: &str) -> Result<Vec<MsgRow>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let rows = {
             let mut statement = tx.prepare(
                 "SELECT task_id, from_session, to_session, text, at, 0 FROM task_msg WHERE to_session = ?1 AND read_at = '' ORDER BY id",
@@ -744,6 +744,32 @@ mod tests {
 
     fn pr(text: &str) -> PrRef {
         PrRef::parse(text).unwrap()
+    }
+
+    #[test]
+    fn reading_tasks_while_another_process_writes_never_fails_on_a_lock() {
+        // A deferred transaction that reads and then writes is refused at once, without waiting, when another
+        // connection writes in between; taking messages starts with the write lock instead.
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("busy.db");
+        Store::open(&path).unwrap().register_session("dev", "developer", "/w", "", "t").unwrap();
+        let writer = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let store = Store::open(&path).unwrap();
+                for round in 0..300 {
+                    store.add_task("question", "", MONITOR, "dev", &format!("question {round}"), "t1").unwrap();
+                }
+            })
+        };
+        let reader = std::thread::spawn(move || {
+            let mut store = Store::open(&path).unwrap();
+            for _ in 0..300 {
+                store.take_messages("dev", "t2").unwrap();
+            }
+        });
+        writer.join().unwrap();
+        reader.join().unwrap();
     }
 
     fn with_dev() -> Store {

@@ -724,7 +724,7 @@ impl Store {
         as_seen: bool,
         now: &str,
     ) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO pr (repo, number, added_at) VALUES (?1, ?2, ?3) ON CONFLICT (repo, number) DO NOTHING",
             params![snapshot.pr.repo, snapshot.pr.number, now],
@@ -1026,7 +1026,7 @@ impl Store {
 
     /// Answers the monitor has not received yet; they count as received from now on.
     pub fn take_answers(&mut self) -> Result<Vec<ItemRow>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let rows = {
             let mut statement = tx.prepare(&format!(
                 "SELECT {ITEM_COLUMNS} FROM item WHERE status = 'answered' AND delivered = 0 ORDER BY answered_at, id"
@@ -1041,7 +1041,7 @@ impl Store {
 
     /// Events the monitor has not received yet, oldest first, own actions left out; they count as received from now on.
     pub fn take_events(&mut self) -> Result<Vec<EventRow>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let rows = {
             let mut statement = tx.prepare(
                 "SELECT e.id, p.repo, p.number, e.kind, e.actor, e.summary, e.url, e.at, e.own, e.seen_by_user \
