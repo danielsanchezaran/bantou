@@ -5,11 +5,11 @@ to handle on your pull requests and your reviews, and a channel for you to answe
 all the judging; the desk only shows and relays. Everything below is guidance on using it, not a
 required process.
 
-![The board: pull requests in groups, the agent's summary and the conversation about the selected one](docs/images/board.png)
+![The desk as `bantou up` opens it: the board of pull requests with the agent's summary and the conversation about the selected one, and the monitor's chat beside it](docs/images/board.png)
 
-![The inbox: what waits for your decision, answered with a key](docs/images/inbox.png)
+![The inbox beside the monitor's chat: what waits for your decision, answered with a key](docs/images/inbox.png)
 
-*Sample data from the built-in walkthrough; nothing real is shown.*
+*Sample data from the built-in walkthrough; nothing real is shown. The monitor's chat is a staged exchange about the sample pull requests.*
 
 番頭 (bantou): the head clerk who runs the shop for the owner and brings them only what needs
 deciding.
