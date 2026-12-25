@@ -607,12 +607,17 @@ impl Store {
         // The poller, the desk and the tool server open the same file at once.
         // The timeout first: switching the journal mode itself needs the lock.
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "foreign_keys", true)?;
-        let done: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        for (index, migration) in MIGRATIONS.iter().enumerate().skip(done as usize) {
-            conn.execute_batch(&format!("BEGIN;\n{migration}\nPRAGMA user_version = {};\nCOMMIT;", index + 1))
-                .with_context(|| format!("schema change {} failed", index + 1))?;
+        // SQLite answers "locked" at once, without waiting, when two connections both try to switch
+        // the journal mode or to upgrade a read into a write: the whole step is tried again.
+        let started = std::time::Instant::now();
+        loop {
+            match Self::set_up(&conn) {
+                Err(error) if is_busy(&error) && started.elapsed() < std::time::Duration::from_secs(10) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                done => break done?,
+            }
         }
         repair_reviewer_tables(&conn)?;
         let store = Self { conn };
@@ -622,6 +627,25 @@ impl Store {
             store.set_meta("zombie_tasks_closed", "1")?;
         }
         Ok(store)
+    }
+
+    /// The journal mode, foreign keys and the schema changes not yet made.
+    fn set_up(conn: &Connection) -> Result<()> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        // Another process may be running the same schema changes: each one takes the write lock first
+        // and reads `user_version` under it, so a change already made by the other is skipped.
+        for (index, migration) in MIGRATIONS.iter().enumerate() {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let done: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if done as usize > index {
+                conn.execute_batch("ROLLBACK")?;
+                continue;
+            }
+            conn.execute_batch(&format!("{migration}\nPRAGMA user_version = {};\nCOMMIT;", index + 1))
+                .with_context(|| format!("schema change {} failed", index + 1))?;
+        }
+        Ok(())
     }
 
     /// Starts watching `pr`, also one forgotten before; returns its row id. Adding a watched pull request again changes nothing.
@@ -1225,10 +1249,41 @@ impl Store {
     }
 }
 
+fn is_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(cause.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(failure, _)) if failure.code == rusqlite::ErrorCode::DatabaseBusy)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::github::tests::snapshot;
+
+    #[test]
+    fn two_processes_opening_an_empty_database_at_once_both_succeed() {
+        // The desk and the poller start together on a new file: one runs the schema changes, the other waits and skips them.
+        for round in 0..20 {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join(format!("race{round}.db"));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let openers: Vec<_> = (0..4)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        Store::open(&path).map(|_| ()).map_err(|error| format!("{error:#}"))
+                    })
+                })
+                .collect();
+            for opener in openers {
+                opener.join().unwrap().unwrap();
+            }
+            let store = Store::open(&path).unwrap();
+            let version: i64 = store.conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+            assert_eq!(version as usize, MIGRATIONS.len());
+        }
+    }
 
     fn event(kind: &str, id: &str) -> NewEvent {
         NewEvent {
