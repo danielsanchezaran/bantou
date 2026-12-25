@@ -734,6 +734,7 @@ impl Store {
                 refs,
                 action,
                 created_by: DESK.into(),
+                send_at: String::new(),
             };
             self.add_item(&item, now)?;
             made += 1;

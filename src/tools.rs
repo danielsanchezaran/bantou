@@ -76,7 +76,8 @@ pub fn tools() -> Vec<Tool> {
                     "title": { "type": "string" },
                     "body": { "type": "string" },
                     "options": { "type": "array", "items": { "type": "string" }, "description": "Answers to offer; omit for free text or the defaults of the kind" },
-                    "refs": { "type": "array", "items": { "type": "string" }, "description": "What it is about: owner/name#number or group:<name>" }
+                    "refs": { "type": "array", "items": { "type": "string" }, "description": "What it is about: owner/name#number or group:<name>" },
+                    "send_at": { "type": "string", "description": "approve_post only: the exact time to send the post, an absolute date and time with its offset, such as 2030-01-07T09:30:00+09:00. The monitor is woken once at that time; the user sees it on the item." }
                 }),
                 &["kind", "title"],
             ),
@@ -919,6 +920,7 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
                 refs: list(args, "refs"),
                 action: String::new(),
                 created_by: session.to_string(),
+                send_at: optional_text(args, "send_at").to_string(),
             };
             Ok(json!({ "id": store.add_item(&item, &now())? }))
         }

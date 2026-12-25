@@ -811,7 +811,18 @@ fn item_line(item: &ItemRow) -> Line<'static> {
             Style::new().fg(item_color(&item.kind)),
         ),
         Span::raw(item.title.clone()),
+        Span::styled(
+            if item.send_at.is_empty() { String::new() } else { format!("  ⏰ {}", send_time(&item.send_at)) },
+            Style::new().fg(Color::Cyan),
+        ),
     ])
+}
+
+/// An RFC 3339 time as the local weekday, date and time, for the desk.
+fn send_time(text: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .map(|at| at.with_timezone(&chrono::Local).format("%a %d %b %H:%M").to_string())
+        .unwrap_or_else(|_| text.to_string())
 }
 
 /// What a session works on that has no pull request yet.
@@ -845,6 +856,9 @@ fn item_details(item: &ItemRow, overtaken: bool) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(Span::styled(item.title.clone(), Style::new().add_modifier(Modifier::BOLD)))];
     if !item.refs.is_empty() {
         lines.push(Line::from(Span::styled(item.refs.join("  "), dim)));
+    }
+    if !item.send_at.is_empty() {
+        lines.push(Line::from(Span::styled(format!("⏰ send at {}", send_time(&item.send_at)), Style::new().fg(Color::Cyan))));
     }
     lines.push(Line::from(""));
     if overtaken {

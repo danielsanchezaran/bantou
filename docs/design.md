@@ -252,7 +252,7 @@ An item is something that waits for the user. Types:
 | Type | Example | Keys |
 |---|---|---|
 | `decide` | "PR A pins a commit that is not on the submodule's main. Merge B first?" | options given by Claude, or free text |
-| `approve_post` | A Slack draft with its thread, or a new-thread draft with its channel | post, edit, drop |
+| `approve_post` | A Slack draft with its thread, or a new-thread draft with its channel; with `send_at`, the exact time to send it | post, edit, drop |
 | `merge_go` | "PR approved, CI green, owner confirms nothing pending" | go, hold |
 | `meta` | A question across PRs or groups: merge order, who moves a pin, what to drop | options or free text |
 | `fyi` | "Reviewer approved", "new PR found" | acknowledge |
@@ -432,6 +432,16 @@ GitHub, so a reply is read for content, not only counted.
   information: when one implies a change of plan, the monitor raises an inbox item instead of
   acting on it.
 - A decision that contradicts an earlier one is flagged with both shown side by side.
+
+**Waking by the clock.** Two things wake the monitor at a time of day, both through `bantou wait`, each once.
+An `approve_post` item may carry `send_at` (an absolute time with its offset, kept in UTC; the desk shows it
+in local time on the item line and in the details). When that time has come and the item is not done or
+dropped, the wait prints the item, its title and the user's answer, or says it is still unanswered; the item's
+`woken_at` records it, so it is not repeated. At the start of the watch hours (the schedule's `start_hour`,
+08:00 when it has none) on each day of the schedule (Monday to Friday when it names none) the wait prints a
+"begin the day" note once; the day is kept in the store (`watch_wake_day`). Both survive a restart of the
+desk, the poller or the wait, and neither is announced while the monitor rests: what is due then comes when the
+rest ends. The clock lives in `src/wake.rs` and takes the time as an argument.
 
 **Reading Slack.** The desk holds no Slack token: the monitor reads through its own connector.
 Because every read costs tokens, the desk makes each one as small as it can:

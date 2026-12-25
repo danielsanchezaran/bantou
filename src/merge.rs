@@ -68,6 +68,7 @@ pub fn after_poll(store: &Store, merge: &config::Merge, now: DateTime<Utc>, loca
                     refs: vec![reference],
                     action,
                     created_by: "desk".to_string(),
+                    send_at: String::new(),
                     ..NewItem::default()
                 };
                 store.add_item(&question, &stamp)?;
