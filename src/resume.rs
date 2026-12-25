@@ -121,6 +121,29 @@ fn last_lines(screen: &str, count: usize) -> String {
     lines[lines.len().saturating_sub(count)..].join("\n")
 }
 
+/// The program as a path: a bare name is looked for in the PATH of this process, which may hold folders
+/// (such as `~/.local/bin`) that the tmux server's own PATH lacks.
+fn resolve(program: &str) -> String {
+    if program.contains('/') {
+        return program.to_string();
+    }
+    let found = std::env::var_os("PATH")
+        .and_then(|paths| std::env::split_paths(&paths).map(|folder| folder.join(program)).find(|path| path.is_file()));
+    found.map_or_else(|| program.to_string(), |path| path.to_string_lossy().to_string())
+}
+
+/// The command of a window: Claude Code by its full path, with the PATH of this process, so a window
+/// started in a tmux server with a short PATH finds `claude`, `bantou` and the tools they run.
+fn launch(config: &Config, args: Vec<String>) -> Vec<String> {
+    let mut command = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.extend(["env".to_string(), format!("PATH={}", path.to_string_lossy())]);
+    }
+    command.push(resolve(&config.resume.claude));
+    command.extend(args);
+    command
+}
+
 fn short(id: &str) -> String {
     id.chars().take(8).collect()
 }
@@ -182,7 +205,7 @@ fn resume_session(
 ) -> Result<Outcome> {
     let began = now_string();
     let window = format!("resume-{}", short(&session.id));
-    let command = vec![config.resume.claude.clone(), "--resume".to_string(), session.id.clone(), first_message_resume(tasks)];
+    let command = launch(config, vec!["--resume".to_string(), session.id.clone(), first_message_resume(tasks)]);
     let pane = match term.start(&window, &session.cwd, &command) {
         Ok(pane) => pane,
         Err(error) => return Ok(Outcome::Failed(format!("{error:#}"))),
@@ -218,7 +241,7 @@ fn start_fresh(store: &Store, config: &Config, term: &dyn Terminal, old: &Sessio
     }
     let began = now_string();
     let window = format!("takeover-{}", short(&old.id));
-    let command = vec![config.resume.claude.clone(), first_message_fresh(old, tasks)];
+    let command = launch(config, vec![first_message_fresh(old, tasks)]);
     let pane = match term.start(&window, folder, &command) {
         Ok(pane) => pane,
         Err(error) => return Ok(Outcome::Failed(format!("{error:#}"))),
@@ -276,11 +299,15 @@ pub fn handle_answered(store: &Store, config: &Config, term: &dyn Terminal, now:
             }
         };
         let body = format!("{}\n\nAnswered: {}\n{} ({now})", item.body, item.answer, describe(&outcome, fresh));
-        // A resume that cannot go on is not a dead end: a fresh session in a trusted folder can take over.
-        if matches!(outcome, Outcome::Prompt { .. } | Outcome::Failed(_))
-            && !fresh
-            && !store.has_item_with_action(&format!("{FRESH_PREFIX}{rest}"))?
-        {
+        // A failure to start is not the end: the item stays open with what went wrong, so the user can
+        // answer again (after fixing the config, say) or choose the fresh session. A prompt is reported
+        // and closed, since the same resume would meet it again; a fresh session is offered instead.
+        if let Outcome::Failed(_) = outcome {
+            store.reopen_item(item.id, &body)?;
+            handled += 1;
+            continue;
+        }
+        if matches!(outcome, Outcome::Prompt { .. }) && !fresh && !store.has_item_with_action(&format!("{FRESH_PREFIX}{rest}"))? {
             let folder = config.resume.fresh_folder.trim();
             let how = if folder.is_empty() {
                 "No folder is set for it yet: put one that Claude Code already trusts in `[resume] fresh_folder` of the config first."
@@ -291,7 +318,7 @@ pub fn handle_answered(store: &Store, config: &Config, term: &dyn Terminal, now:
             store.add_item(
                 &NewItem {
                     kind: "blocked".into(),
-                    title: format!("Resume of {} did not work; start a fresh session that takes over?", store.session(id)?.map_or_else(|| short(id), |row| row.name)),
+                    title: format!("Resume of {} stopped at a prompt; start a fresh session that takes over?", store.session(id)?.map_or_else(|| short(id), |row| row.name)),
                     body: format!(
                         "{}\n\nA fresh session in a folder you trust can take over the pull requests and tasks of the old one (it runs `bantou takeover`). {how}",
                         describe(&outcome, false)
@@ -402,8 +429,9 @@ mod tests {
         assert!(item.body.contains("is running in tmux window `resume-dev`") && item.body.contains("has read its tasks"), "{}", item.body);
         let starts = terminal.starts.borrow();
         assert_eq!(starts[0].1, "/home/user");
-        assert_eq!(&starts[0].2[..3], ["claude", "--resume", "dev"]);
-        assert!(starts[0].2[3].contains("bantou task list"));
+        let command = &starts[0].2;
+        assert!(command.iter().any(|word| word == "--resume") && command[command.len() - 2] == "dev", "{command:?}");
+        assert!(command.last().unwrap().contains("bantou task list"));
         // Nothing else was offered, and a second pass does nothing.
         assert!(store.items(Some("open")).unwrap().is_empty());
         assert_eq!(handle_answered(&store, &config, &terminal, "t5", Duration::from_secs(1)).unwrap(), 0);
@@ -448,7 +476,7 @@ mod tests {
         handle_answered(&store, &config, &second, "t6", Duration::from_secs(5)).unwrap();
         let starts = second.starts.borrow();
         assert_eq!(starts[0].1, "/work/trusted");
-        assert!(starts[0].2[1].contains("bantou takeover dev"), "{:?}", starts[0].2);
+        assert!(starts[0].2.last().unwrap().contains("bantou takeover dev"), "{:?}", starts[0].2);
         let body = store.item(offered.id).unwrap().unwrap().body;
         assert!(body.contains("fresh session is running in tmux window `takeover-dev`"), "{body}");
         assert_eq!(store.owned_by("new").unwrap(), ["acme/widgets#1"]);
@@ -485,5 +513,40 @@ mod tests {
         handle_answered(&store, &Config::default(), &never, "t4", Duration::from_secs(5)).unwrap();
         assert!(never.starts.borrow().is_empty());
         assert!(store.item(id).unwrap().unwrap().body.contains("nothing was started"));
+    }
+
+    #[test]
+    fn a_failure_leaves_the_item_open_so_the_answer_can_be_given_again_after_the_config_is_fixed() {
+        let (_dir, store) = store_with_dead_session();
+        answer(&store, "resume it");
+        let first = fake("Do you trust this folder?", true, |_| {});
+        handle_answered(&store, &Config::default(), &first, "t4", Duration::from_secs(5)).unwrap();
+        let offered = store.items(Some("open")).unwrap().remove(0);
+        store.answer_item(offered.id, "start a fresh session", "inbox", "t5").unwrap();
+        // No folder is set: the item says so and stays open, with no answer on it.
+        let second = fake("", true, |_| {});
+        handle_answered(&store, &Config::default(), &second, "t6", Duration::from_secs(5)).unwrap();
+        let open = store.item(offered.id).unwrap().unwrap();
+        assert_eq!((open.status.as_str(), open.answer.as_str()), ("open", ""));
+        assert!(open.body.contains("no folder is set"), "{}", open.body);
+        // The folder is added; the same item is answered again and now works.
+        let config =
+            Config { resume: crate::config::Resume { fresh_folder: "/work/trusted".into(), ..Default::default() }, ..Config::default() };
+        store.answer_item(offered.id, "start a fresh session", "inbox", "t7").unwrap();
+        let third = fake("● ready", true, |_| {});
+        handle_answered(&store, &config, &third, "t8", Duration::from_millis(600)).unwrap();
+        assert_eq!(third.starts.borrow().len(), 1);
+    }
+
+    #[test]
+    fn windows_start_claude_by_its_full_path_with_the_path_of_the_desk() {
+        // The tmux server may have a shorter PATH than the poller: the command carries its own.
+        let config = Config { resume: crate::config::Resume { claude: "sh".into(), ..Default::default() }, ..Config::default() };
+        let command = launch(&config, vec!["--resume".into(), "x".into()]);
+        assert_eq!(command[0], "env");
+        assert!(command[1].starts_with("PATH=") && command[1].contains(&std::env::var("PATH").unwrap()));
+        assert!(command[2].starts_with('/') && command[2].ends_with("/sh"), "{command:?}");
+        assert_eq!(&command[3..], ["--resume", "x"]);
+        assert_eq!(launch(&Config::default(), vec![]).last().map(String::as_str).map(|p| p.ends_with("claude")), Some(true));
     }
 }

@@ -300,8 +300,12 @@ acts on the answer within seconds, once, and writes what happened on the item (i
   Claude Code already trusts; unset means the item says what to set) whose first message tells it to
   run `bantou takeover <old session>`, which makes it the owner of the old session's pull requests
   and moves their open tasks.
-- *Failed*: a process that ends at once, or shows no life in time, is reported with the last lines of
-  its window, and the same fresh-session offer follows.
+- *Failed*: a process that ends at once, shows no life in time, or cannot start (no folder set for the
+  fresh session, say) is reported with the last lines of its window. The item stays open with that
+  report and no answer, so the user can fix the cause and answer again, or choose the fresh session.
+  The config is read again at each step, so a setting added while the poller runs counts at once.
+  Windows start `claude` by its full path with the poller's PATH, as the tmux server's own PATH may
+  be shorter.
 
 `bantou resume` does the same once from a shell.
 

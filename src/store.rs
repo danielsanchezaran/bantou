@@ -1031,6 +1031,17 @@ impl Store {
         self.close_item(id, "done", now)
     }
 
+    /// Puts an answered item back to open with a new body, its answer cleared: the desk could not act
+    /// on the answer, and the user can answer again. The monitor is not told.
+    pub fn reopen_item(&self, id: i64, body: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE item SET status = 'open', body = ?2, answer = '', answer_source = '', answered_at = '', delivered = 1 WHERE id = ?1 AND status = 'answered'",
+            params![id, body],
+        )?;
+        anyhow::ensure!(changed == 1, "item {id} is not answered");
+        Ok(())
+    }
+
     /// Answers the monitor has not received yet; they count as received from now on.
     pub fn take_answers(&mut self) -> Result<Vec<ItemRow>> {
         let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

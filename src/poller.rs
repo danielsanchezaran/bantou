@@ -155,10 +155,12 @@ pub fn run(store: &mut Store, config: &Config) -> Result<()> {
         let resting = crate::rest::asked_until(store, chrono::Utc::now()).ok().flatten().is_some();
         let seconds = if resting { config.schedule.rest_interval_seconds } else { config.schedule.interval_seconds };
         // The rest of the round is slept in short steps: an answer to "resume it" is acted on within seconds.
-        let terminal = crate::resume::Tmux { session: config.resume.tmux_session.clone() };
         let until = std::time::Instant::now() + Duration::from_secs(seconds);
         loop {
-            match crate::resume::handle_answered(store, config, &terminal, &now(), crate::resume::patience(config)) {
+            // The config is read again for each step: a setting added while the poller runs (a folder for the fresh session) counts at once.
+            let current = Config::load().unwrap_or_else(|_| config.clone());
+            let terminal = crate::resume::Tmux { session: current.resume.tmux_session.clone() };
+            match crate::resume::handle_answered(store, &current, &terminal, &now(), crate::resume::patience(&current)) {
                 Ok(_) => {}
                 Err(error) => eprintln!("{} resume failed: {error:#}", now()),
             }
