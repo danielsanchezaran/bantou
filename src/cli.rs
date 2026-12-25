@@ -68,11 +68,6 @@ fn wait_once(store: &mut Store, config: &Config, caller: &Caller, timeout: u64) 
         // The hooks read this to tell a session whose wait is not running to start one.
         store.set_meta(&format!("{WAIT_SEEN}{}", caller.address), &now())?;
         if caller.address == MONITOR {
-            // Slack is read by the monitor itself, so it is woken when a channel is due, inside the schedule only.
-            let slack_due = |ahead: i64| -> Result<bool> {
-                let at = chrono::Utc::now() + chrono::Duration::minutes(ahead);
-                Ok(config.schedule.is_open(chrono::Local::now()) && store.slack_due(at, &config.slack, false)?.is_some())
-            };
             // Each wake-up is one turn of the model: a Slack read that is due rides along with changes,
             // so the two do not cost two turns. It is due at the configured interval, not before.
             // News on a PR with a linked thread reads Slack at once.
@@ -85,7 +80,22 @@ fn wait_once(store: &mut Store, config: &Config, caller: &Caller, timeout: u64) 
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
             }
+            // The clock: a post to send at its time, the start of the watch hours; each comes once, with
+            // the changes when there are some, else alone.
+            let clock = crate::wake::due(store, &config.schedule, chrono::Local::now())?;
+            if let Some(clock) = &clock {
+                if !store.monitor_has_news()? {
+                    println!("{clock}");
+                    return Ok(());
+                }
+            }
+            // Slack is read by the monitor itself, so it is woken when a channel is due, inside the schedule only.
+            let slack_due = |ahead: i64| -> Result<bool> {
+                let at = chrono::Utc::now() + chrono::Duration::minutes(ahead);
+                Ok(config.schedule.is_open(chrono::Local::now()) && store.slack_due(at, &config.slack, false)?.is_some())
+            };
             if store.monitor_has_news()? {
+                let clock = clock.map(|text| format!("{text}\n")).unwrap_or_default();
                 let slack = if config.schedule.is_open(chrono::Local::now()) && store.news_on_linked_pr()? {
                     "\nThen call slack_due with force: a PR with a Slack thread moved."
                 } else if slack_due(0)? {
@@ -94,7 +104,9 @@ fn wait_once(store: &mut Store, config: &Config, caller: &Caller, timeout: u64) 
                     ""
                 };
                 let changes = crate::tools::call(store, config, MONITOR, "get_changes", &serde_json::json!({}))?;
-                println!("bantou: these changes are taken from the desk already (get_changes again would be empty):\n{changes}{slack}");
+                println!(
+                    "{clock}bantou: these changes are taken from the desk already (get_changes again would be empty):\n{changes}{slack}"
+                );
                 return Ok(());
             }
             if slack_due(0)? {

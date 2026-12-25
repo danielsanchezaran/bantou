@@ -27,6 +27,7 @@ mod tools;
 mod tour;
 mod tui;
 mod view;
+mod wake;
 mod work;
 
 use anyhow::{Context, Result};

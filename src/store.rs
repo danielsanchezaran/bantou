@@ -330,6 +330,10 @@ CREATE TABLE work (
   updated_at TEXT NOT NULL
 );
 "#,
+    r#"
+ALTER TABLE item ADD COLUMN send_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE item ADD COLUMN woken_at TEXT NOT NULL DEFAULT '';
+"#,
 ];
 
 /// Flag: a comment after the last push counts as the approval, as the merge policy allows.
@@ -377,6 +381,8 @@ pub struct ItemRow {
     /// `inbox` or `chat`.
     pub answer_source: String,
     pub answered_at: String,
+    /// For a post to send at an exact time: that time as RFC 3339 in UTC; empty when there is none.
+    pub send_at: String,
 }
 
 /// An inbox item to create.
@@ -389,6 +395,8 @@ pub struct NewItem {
     pub refs: Vec<String>,
     pub action: String,
     pub created_by: String,
+    /// For an `approve_post`: the exact time to send it, RFC 3339 with an offset; empty for none.
+    pub send_at: String,
 }
 
 /// The answers the desk offers when an item brings none.
@@ -418,11 +426,12 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<ItemRow> {
         answer: row.get(10)?,
         answer_source: row.get(11)?,
         answered_at: row.get(12)?,
+        send_at: row.get(13)?,
     })
 }
 
 const ITEM_COLUMNS: &str =
-    "id, kind, title, body, options, refs, action, created_by, created_at, status, answer, answer_source, answered_at";
+    "id, kind, title, body, options, refs, action, created_by, created_at, status, answer, answer_source, answered_at, send_at";
 
 /// Group kinds: the user's own work, pull requests to review, and others' work a chain depends on.
 pub const GROUP_KINDS: &[&str] = &["mine", "review", "depends"];
@@ -942,9 +951,23 @@ impl Store {
     pub fn add_item(&self, item: &NewItem, now: &str) -> Result<i64> {
         anyhow::ensure!(ITEM_KINDS.contains(&item.kind.as_str()), "unknown item kind `{}`; use one of {ITEM_KINDS:?}", item.kind);
         anyhow::ensure!(!item.title.trim().is_empty(), "an item needs a title");
+        let send_at = if item.send_at.trim().is_empty() {
+            String::new()
+        } else {
+            anyhow::ensure!(item.kind == "approve_post", "`send_at` belongs to an approve_post item only");
+            chrono::DateTime::parse_from_rfc3339(item.send_at.trim())
+                .with_context(|| {
+                    format!(
+                        "`send_at` must be an exact date and time with its offset, such as 2030-01-07T09:30:00+09:00, not `{}`",
+                        item.send_at
+                    )
+                })?
+                .with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
         let options = if item.options.is_empty() { default_options(&item.kind) } else { item.options.clone() };
         self.conn.execute(
-            "INSERT INTO item (kind, title, body, options, refs, action, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO item (kind, title, body, options, refs, action, created_by, created_at, send_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 item.kind,
                 item.title,
@@ -953,7 +976,8 @@ impl Store {
                 serde_json::to_string(&item.refs)?,
                 item.action,
                 item.created_by,
-                now
+                now,
+                send_at
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -1040,6 +1064,37 @@ impl Store {
         )?;
         anyhow::ensure!(changed == 1, "item {id} is not answered");
         Ok(())
+    }
+
+    /// Posts whose exact send time has come (`approve_post` items not yet done or dropped), each handed out
+    /// once: they count as announced from now on, also across restarts.
+    pub fn take_due_posts(&mut self, now: &str) -> Result<Vec<ItemRow>> {
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let rows = {
+            let mut statement = tx.prepare(&format!(
+                "SELECT {ITEM_COLUMNS} FROM item WHERE kind = 'approve_post' AND send_at <> '' AND send_at <= ?1 \
+                 AND woken_at = '' AND status IN ('open', 'answered') ORDER BY send_at, id"
+            ))?;
+            let rows = statement.query_map(params![now], item_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for row in &rows {
+            tx.execute("UPDATE item SET woken_at = ?2 WHERE id = ?1", params![row.id, now])?;
+        }
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    /// Records that `key` happened on `day`; true only for the first caller of that day.
+    pub fn claim_day(&mut self, key: &str, day: &str) -> Result<bool> {
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let seen: Option<String> = tx.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |row| row.get(0)).optional()?;
+        if seen.as_deref() == Some(day) {
+            return Ok(false);
+        }
+        tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2", params![key, day])?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Answers the monitor has not received yet; they count as received from now on.

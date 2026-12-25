@@ -327,6 +327,7 @@ pub fn handle_answered(store: &Store, config: &Config, term: &dyn Terminal, now:
                     refs: item.refs.clone(),
                     action: format!("{FRESH_PREFIX}{rest}"),
                     created_by: DESK.into(),
+                    ..Default::default()
                 },
                 now,
             )?;
