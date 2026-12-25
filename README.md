@@ -14,9 +14,9 @@ required process.
 番頭 (bantou): the head clerk who runs the shop for the owner and brings them only what needs
 deciding.
 
-A terminal desk for following pull requests with Claude Code. One Claude Code session, the
-**monitor**, is the middleman between you and everything else: it shows you what needs you and
-carries your words to the sessions that own the work. It never writes code itself.
+A terminal desk for following pull requests with Claude Code or Codex CLI. One session, the
+**monitor**, shows you what needs your attention and carries your words to the sessions that
+own the work. It leaves code changes to those sessions.
 
 ```
 ┌ bantou ────────────────────────────┐┌ Needs you (1) ──────────────┐┌ claude ──────────────┐
@@ -37,7 +37,7 @@ rules and policies are configured outside it.
   groups, the pull requests you are asked to review, the stale ones and the activity feed.
 - **Inbox.** Everything that needs you is one list: decisions, posts to approve, merge questions,
   questions across pull requests. You answer with a key.
-- **Chat.** The monitor is the unmodified `claude` program beside the board, with tools that read
+- **Chat.** The monitor runs `claude` or `codex` beside the board, with tools that read
   and write the desk. Say "this" and it knows what you have selected.
 - **Sessions.** Hooks register every Claude Code session. The session that runs `gh pr create`
   owns the pull request; "fix it" goes to that session as a task, and a task is a thread, so
@@ -81,7 +81,7 @@ Needs:
 - Rust, to build it.
 - The GitHub CLI `gh`, logged in (`gh auth login`). The poller reads GitHub through it, and the
   monitor merges and comments through it, with your account's rights.
-- Claude Code, logged in. The monitor is an unmodified `claude`.
+- A signed-in Claude Code (default) or [Codex CLI](#codex-as-monitor) for the monitor.
 - For Slack: Claude's Slack connector, connected to your workspace (claude.ai, Settings,
   Connectors). bantou has no Slack token of its own: the monitor reads and posts through the
   connector. Without it, the desk works without Slack.
@@ -93,11 +93,11 @@ bantou install       # adds the hooks to Claude Code's user settings (bantou uni
 bantou desk --chat   # one window: the board, the inbox, the monitor's Claude Code, and the poller
 ```
 
-`F2` moves the keys between the board and Claude Code. Arguments after `--` go to `claude`, for
+`F2` moves the keys between the board and the monitor. Arguments after `--` go to the selected program, for
 example `bantou desk --chat -- --resume`. `bantou up` opens the same three parts as tmux panes
 instead, for those who prefer tmux. Run on a session that already exists, it repairs it instead of only attaching: the desk and the monitor side by side in the window `desk` (the monitor 45% wide), the poller alone in the window `poll`, mouse on, and the status line and F2 as for a new session. It moves panes and starts what is missing; it never kills a process or a Claude session.
 
-To try it without consequences, add `--dry-run`: `bantou --dry-run desk --chat`. The monitor then
+With Claude Code, try `bantou --dry-run desk --chat`. The monitor then
 changes nothing outside the desk: a merge, a comment, a push or a Slack post is stopped and
 recorded, and `bantou tried` lists what it would have done. Point `BANTOU_DB` and
 `BANTOU_CONFIG_DIR` at a scratch folder to keep the trial out of your real store.
@@ -122,13 +122,48 @@ bantou edge owner/name#12 merge_before owner/name#13
 | `Enter` | fold a group, or mark a pull request's events as seen |
 | `m` | change the merge mode of the selected pull request |
 | `i` | go to the inbox and back |
-| `F2` | go to Claude Code and back (`c` also goes there); there, Shift+PageUp / PageDown scroll |
+| `F2` | go to the monitor and back (`c` also goes there); there, Shift+PageUp / PageDown scroll |
 | `1`–`9`, `t`, `x` | in the inbox: choose an answer, type one, drop the item |
 | `q` | quit |
 
+## Codex as monitor
+
+With a signed-in Codex CLI supporting `--no-daemon` (tested with 0.168.0), run **one** of these
+after building bantou. The monitor needs no global hook install.
+
+```sh
+bantou desk --chat --agent codex       # embedded chat and poller
+bantou up --agent codex                # same desk in tmux
+bantou monitor --agent codex           # monitor alone for an existing desk
+```
+
+Select a PR, switch to the monitor with F2 and ask "What's blocking this PR?" or "Watch the desk for five minutes and draft replies
+only." The poller keeps running while Codex is idle. Codex reads changes on your next prompt or
+during an active watch. Each wait lasts up to 45 seconds and continuing a watch uses model turns.
+Use the same agent and dry-run mode when reattaching with `up`.
+
+bantou supplies its MCP server, a read-only shell sandbox and `developer_instructions` for this
+invocation. These overrides apply to this session and leave your Codex configuration files intact.
+Your other configured tools may still perform writes. The Claude write guards do not run in
+Codex, so `--dry-run` with Codex exits before launch. Use `bantou desk` for the board alone.
+
+Limits of a Codex monitor:
+
+- **No Slack.** Reading and posting on Slack goes through Claude's Slack connector, which Codex does not have.
+- **No `--dry-run`.** It needs Claude Code's write guards; with `--agent codex` it exits before launch.
+- **No headless reviewers.** `ask_reviewer` starts Claude Code; the Codex monitor asks before trying it.
+- **Nothing wakes it while idle.** Claude's monitor is woken by a background `bantou wait`; Codex works in
+  turns. During a watch, `wait_for_changes` returns ready for new changes, and also for a scheduled post that
+  is due (`send_at`) or the start of the watch hours; `get_changes` then carries it as `clock`.
+  Otherwise it catches up on your next prompt.
+- **It asks per tool.** Codex asks before each bantou tool call; choose "Allow for this session" once per tool.
+- It never posts without your go: the exception Claude's monitor has for fix replies on your own pull
+  requests is part of the Claude-only rules.
+
 ## Codex and other agents
 
-Codex reads the same hook format as Claude Code. `bantou install --codex` adds the desk's hooks to
+For **developer sessions**, Codex reads the same hook format as Claude Code.
+`bantou install --codex` adds the desk's hooks to
 `~/.codex/hooks.json` (`bantou uninstall --codex` removes them); Codex runs them only after you
 trust them in `/hooks`. A Codex session is then told its name on the desk when it starts, and its
 turn does not end while a task waits for it. It uses the commands of a developer session, with
@@ -174,7 +209,7 @@ them on every push and pull request. To run the first two before each commit:
 
 bantou and its monitor act with your own accounts and rights: they can merge pull requests and post
 on GitHub and Slack as you. Review what they do, keep the default of asking before every post and
-merge unless you have chosen otherwise, and try the desk first with `--dry-run`. The software is
+merge unless you have chosen otherwise, and try `--dry-run` first with Claude Code. The software is
 provided as is, without warranty; see the license.
 
 ## License

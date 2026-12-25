@@ -12,6 +12,7 @@ mod marks;
 mod mcp;
 mod merge;
 mod model;
+mod monitor;
 mod poller;
 mod rest;
 mod resume;
@@ -35,19 +36,19 @@ use clap::{Parser, Subcommand};
 
 use config::Config;
 use model::PrRef;
+use monitor::Agent;
 use status::Light;
 use store::Store;
 
 #[derive(Parser)]
-#[command(name = "bantou", version, about = "A terminal desk for monitoring pull requests with Claude Code")]
+#[command(name = "bantou", version, about = "A terminal desk for monitoring pull requests with Claude Code or Codex")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
     /// Who runs the command, when it is not run by a Claude Code session: a session name or `monitor`
     #[arg(long = "as", global = true)]
     as_session: Option<String>,
-    /// With `monitor` or `desk --chat`: the monitor changes nothing outside the desk (no merge, comment, push or
-    /// Slack post); what it tries is recorded and listed by `bantou tried`
+    /// Claude Code only. Stop and record outgoing actions for `bantou tried`
     #[arg(long, global = true)]
     dry_run: bool,
 }
@@ -70,17 +71,21 @@ enum Command {
         #[arg(long, default_value = "monitor")]
         session: String,
     },
-    /// Start Claude Code as the desk's monitor; further arguments go to `claude`
+    /// Start the monitor, passing arguments after `--` to the selected program
     Monitor {
+        #[arg(long, value_enum, default_value = "claude")]
+        agent: Agent,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Open the desk, the monitor's Claude Code and the poller side by side in tmux
+    /// Open the desk, the monitor and the poller side by side in tmux
     Up {
+        #[arg(long, value_enum, default_value = "claude")]
+        agent: Agent,
         /// Create the tmux session without attaching to it
         #[arg(long)]
         detached: bool,
-        /// Arguments for the monitor's `claude`
+        /// Arguments for the selected monitor program
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -139,14 +144,14 @@ enum Command {
     },
     /// Keep a short fact about a pull request (owner/name#number) or a group (group:<name>)
     Note { target: String, text: String },
-    /// List the Claude sessions the desk knows
+    /// List the sessions the desk knows
     Sessions,
     /// Join the desk as a named agent session without Claude Code hooks (Codex or any other agent); afterwards run
     /// commands with `--as <name>` or with BANTOU_SESSION=<name> in the environment
     Join { name: String },
     /// The agent answers in the conversation of a pull request (owner/name#number) or group (group:<name>) on the desk
     Say { about: String, text: String },
-    /// Handle a Claude Code hook event read from standard input
+    /// Handle a hook event read from standard input
     Hook {
         /// session-start, session-end, stop, pre-tool-use or post-tool-use
         event: String,
@@ -194,12 +199,14 @@ enum Command {
         #[arg(long, default_value = "")]
         detail: String,
     },
-    /// Open the desk (the default); with --chat, the monitor's Claude Code and the poller in the same window
+    /// Open the desk (the default); with --chat, the monitor and the poller in the same window
     Desk {
-        /// Run the monitor's Claude Code in a pane of the desk, and the poller beside it
+        #[arg(long, value_enum, default_value = "claude", requires = "chat")]
+        agent: Agent,
+        /// Run the monitor in a pane of the desk, and the poller beside it
         #[arg(long)]
         chat: bool,
-        /// Arguments for the monitor's `claude`
+        /// Arguments for the selected monitor program
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, requires = "chat")]
         args: Vec<String>,
     },
@@ -350,6 +357,13 @@ fn main() -> Result<()> {
         // The monitor's hooks run as its children and read this.
         std::env::set_var("BANTOU_DRY_RUN", "1");
     }
+    // Only Claude's per-launch hooks can intercept and record outgoing actions.
+    if let Some(Command::Monitor { agent, .. } | Command::Up { agent, .. } | Command::Desk { agent, .. }) = &cli.command {
+        anyhow::ensure!(
+            !matches!(agent, Agent::Codex) || std::env::var_os("BANTOU_DRY_RUN").is_none(),
+            "--dry-run requires Claude Code's write guards. The codex monitor was not started. Use `bantou desk` for the board alone."
+        );
+    }
     // Only `bantou up`, creating the desk for the first time, asks the setup questions (on a terminal).
     // A desk restarted in a running session, or started by itself, never does: it says it uses the defaults.
     if matches!(cli.command, None | Some(Command::Up { .. }) | Some(Command::Desk { .. })) {
@@ -362,7 +376,7 @@ fn main() -> Result<()> {
     // An agent without hooks says once who it is, in the environment, instead of on every command.
     let from_env = std::env::var("BANTOU_SESSION").ok().filter(|name| !name.is_empty());
     let named = cli.as_session.as_deref().or(from_env.as_deref());
-    match cli.command.unwrap_or(Command::Desk { chat: false, args: Vec::new() }) {
+    match cli.command.unwrap_or(Command::Desk { agent: Agent::Claude, chat: false, args: Vec::new() }) {
         Command::Poll { once: true } => {
             let report = poller::poll_once(&mut store, &config)?;
             println!("polled {}, {} new events", report.polled, report.new_events);
@@ -424,15 +438,15 @@ fn main() -> Result<()> {
             }
         }
         Command::Mcp { session } => mcp::serve(&mut store, &config, &session)?,
-        Command::Monitor { args } => {
+        Command::Monitor { agent, args } => {
             use std::os::unix::process::CommandExt;
-            let argv = monitor_command(&args)?;
+            let argv = agent.command(&args)?;
             let error = std::process::Command::new(&argv[0]).env("BANTOU_ROLE", sessions::MONITOR).args(&argv[1..]).exec();
-            return Err(error).context("could not start `claude`");
+            return Err(error).with_context(|| format!("could not start `{}`", argv[0]));
         }
-        Command::Up { detached, args } => {
+        Command::Up { agent, detached, args } => {
             drop(store);
-            up(detached, &args)?;
+            up(agent, detached, &args)?;
         }
         Command::Wait { timeout } => {
             let caller = cli::caller(&store, named)?;
@@ -577,7 +591,8 @@ fn main() -> Result<()> {
             println!("\nwritten to {}", path.display());
         }
         Command::Desk { chat: false, .. } => tui::run(&store, None)?,
-        Command::Desk { chat: true, args } => {
+        Command::Desk { agent, chat: true, args } => {
+            let argv = agent.command(&args)?;
             // One window holds everything: the poller runs beside the desk and stops with it.
             let mut poller = std::process::Command::new(std::env::current_exe()?)
                 .arg("poll")
@@ -586,7 +601,7 @@ fn main() -> Result<()> {
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .context("could not start the poller")?;
-            let result = tui::run(&store, Some(&monitor_command(&args)?));
+            let result = tui::run(&store, Some(&argv));
             let _ = poller.kill();
             let _ = poller.wait();
             result?;
@@ -621,12 +636,34 @@ fn tmux_session_exists() -> bool {
     std::process::Command::new("tmux").args(["has-session", "-t", TMUX_SESSION]).output().is_ok_and(|output| output.status.success())
 }
 
-/// Builds the tmux session, or repairs a running one: the desk on the left, the monitor's Claude Code on the right, the poller in the window `poll`.
-fn up(detached: bool, monitor_args: &[String]) -> Result<()> {
+/// Builds the tmux session, or repairs a running one: the desk on the left, the monitor on the right, the poller in the window `poll`.
+fn up(agent: Agent, detached: bool, monitor_args: &[String]) -> Result<()> {
     let exe = quoted(&std::env::current_exe()?.to_string_lossy());
-    let monitor = std::iter::once(format!("{exe} monitor")).chain(monitor_args.iter().map(|arg| quoted(arg))).collect::<Vec<_>>().join(" ");
-    if !tmux_session_exists() {
-        tmux(&["new-session", "-d", "-s", TMUX_SESSION, "-n", "desk", &exe])?;
+    let program = agent.program();
+    let dry_run = std::env::var_os("BANTOU_DRY_RUN").is_some();
+    let mode = format!("BANTOU_MONITOR={program}{}", if dry_run { "-dry-run" } else { "" });
+    let dry_flag = if dry_run { " --dry-run" } else { "" };
+    let monitor = std::iter::once(format!("{exe} monitor{dry_flag} --agent {program} --"))
+        .chain(monitor_args.iter().map(|arg| quoted(arg)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if tmux_session_exists() {
+        // Reattaching never replaces a monitor. In particular, a trial must not attach to a live agent.
+        // A session made before this was recorded has no mode: it is a Claude monitor, so a Claude run may repair it.
+        let running = std::process::Command::new("tmux").args(["show-environment", "-t", TMUX_SESSION, "BANTOU_MONITOR"]).output()?;
+        let actual = String::from_utf8_lossy(&running.stdout);
+        let legacy = !running.status.success() && mode == "BANTOU_MONITOR=claude";
+        anyhow::ensure!(
+            legacy || (running.status.success() && actual.trim() == mode),
+            "the running bantou session has a different or unknown monitor. Inspect it with `tmux attach -t bantou`."
+        );
+    } else {
+        // A long-lived tmux server may have inherited another desk's paths.
+        let db = format!("BANTOU_DB={}", std::path::absolute(config::store_path()?)?.display());
+        let config = format!("BANTOU_CONFIG_DIR={}", std::path::absolute(config::config_dir()?)?.display());
+        tmux(&["new-session", "-d", "-s", TMUX_SESSION, "-n", "desk", "-e", &mode, "-e", &db, "-e", &config, &exe])?;
+        // The command carries the dry-run flag. Ignore a stale value from the server.
+        tmux(&["set-environment", "-r", "-t", TMUX_SESSION, "BANTOU_DRY_RUN"])?;
     }
     // A fresh session has only the desk; a running one is repaired. Panes are moved, never killed.
     let listing = std::process::Command::new("tmux")
@@ -646,21 +683,6 @@ fn up(detached: bool, monitor_args: &[String]) -> Result<()> {
     // Inside tmux a client switches to the session; outside, it attaches.
     let verb = if std::env::var_os("TMUX").is_some() { "switch-client" } else { "attach-session" };
     tmux(&[verb, "-t", TMUX_SESSION])
-}
-
-/// The command of the monitor: the unmodified `claude` with the desk's tools and hooks, then `args`.
-fn monitor_command(args: &[String]) -> Result<Vec<String>> {
-    let exe = std::env::current_exe()?.to_string_lossy().to_string();
-    let servers = serde_json::json!({ "mcpServers": { "bantou": { "command": exe, "args": ["mcp"] } } });
-    let mut argv = vec![
-        "claude".to_string(),
-        "--mcp-config".to_string(),
-        servers.to_string(),
-        "--settings".to_string(),
-        setup::monitor_hook_settings(&exe, std::env::var_os("BANTOU_DRY_RUN").is_some()).to_string(),
-    ];
-    argv.extend(args.iter().cloned());
-    Ok(argv)
 }
 
 /// The symbol and ANSI colour of a light, for plain terminal output.

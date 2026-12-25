@@ -1066,6 +1066,21 @@ impl Store {
         Ok(())
     }
 
+    /// Posts whose send time has come and that were not announced yet, without announcing them.
+    pub fn due_posts(&self, now: &str) -> Result<Vec<ItemRow>> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT {ITEM_COLUMNS} FROM item WHERE kind = 'approve_post' AND send_at <> '' AND send_at <= ?1 \
+             AND woken_at = '' AND status IN ('open', 'answered') ORDER BY send_at, id"
+        ))?;
+        let rows = statement.query_map(params![now], item_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Whether `claim_day` was already made for `key` on `day`.
+    pub fn day_claimed(&self, key: &str, day: &str) -> Result<bool> {
+        Ok(self.meta(key)?.as_deref() == Some(day))
+    }
+
     /// Posts whose exact send time has come (`approve_post` items not yet done or dropped), each handed out
     /// once: they count as announced from now on, also across restarts.
     pub fn take_due_posts(&mut self, now: &str) -> Result<Vec<ItemRow>> {

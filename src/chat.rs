@@ -1,4 +1,4 @@
-//! The chat pane: the unmodified `claude` program running in a pseudo-terminal inside the desk.
+//! The monitor runs in a pseudo-terminal inside the desk's chat pane.
 //!
 //! The desk is only its terminal: it passes the keys on and draws the screen the program writes.
 
@@ -15,6 +15,7 @@ const SCROLLBACK: usize = 5000;
 
 /// A program running in a pseudo-terminal, and its screen.
 pub struct Chat {
+    program: String,
     parser: Arc<Mutex<vt100::Parser>>,
     /// Set by the reader when the screen changed since it was last drawn.
     changed: Arc<AtomicBool>,
@@ -51,7 +52,19 @@ impl Chat {
             }
             flag.store(true, Ordering::Release);
         });
-        Ok(Self { parser, changed, writer: pair.master.take_writer()?, master: pair.master, child, size: (rows, cols) })
+        Ok(Self {
+            program: argv[0].clone(),
+            parser,
+            changed,
+            writer: pair.master.take_writer()?,
+            master: pair.master,
+            child,
+            size: (rows, cols),
+        })
+    }
+
+    pub fn program(&self) -> &str {
+        &self.program
     }
 
     /// Gives the program a new screen size; nothing happens when it is the current one.
