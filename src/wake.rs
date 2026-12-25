@@ -34,6 +34,20 @@ pub fn is_watch_day(schedule: &Schedule, at: DateTime<Local>) -> bool {
     }
 }
 
+/// Whether the watch hours' start has come today and has not woken the monitor yet.
+fn day_start_due(store: &Store, schedule: &Schedule, now: DateTime<Local>) -> Result<bool> {
+    Ok(is_watch_day(schedule, now)
+        && now.hour() >= start_hour(schedule)
+        && schedule.is_open(now)
+        && !store.day_claimed(WATCH_WAKE_DAY, &now.format("%Y-%m-%d").to_string())?)
+}
+
+/// Whether anything is due, without claiming it: for a monitor that asks before it takes (`wait_for_changes`).
+pub fn pending(store: &Store, schedule: &Schedule, now: DateTime<Local>) -> Result<bool> {
+    let utc = now.with_timezone(&Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    Ok(!store.due_posts(&utc)?.is_empty() || day_start_due(store, schedule, now)?)
+}
+
 /// What wakes the monitor at `now`, as the text `bantou wait` prints, claiming it so it comes once; None if nothing does.
 pub fn due(store: &mut Store, schedule: &Schedule, now: DateTime<Local>) -> Result<Option<String>> {
     let mut notes = Vec::new();
@@ -47,7 +61,7 @@ pub fn due(store: &mut Store, schedule: &Schedule, now: DateTime<Local>) -> Resu
         && store.claim_day(WATCH_WAKE_DAY, &now.format("%Y-%m-%d").to_string())?
     {
         notes.push(format!(
-            "bantou: the watch hours started ({:02}:00): begin the day. Read the desk (get_overview), the open items and the Slack due.",
+            "bantou: the watch hours started ({:02}:00): begin the day. Read the desk (get_overview) and the open items.",
             start_hour(schedule)
         ));
     }
@@ -107,6 +121,18 @@ mod tests {
         let woken = due(&mut store, &schedule, at(7, 9, 30)).unwrap().unwrap();
         assert!(woken.contains(&format!("item #{id}")) && woken.contains("Reply in the widgets thread"), "{woken}");
         assert_eq!(due(&mut store, &schedule, at(7, 9, 31)).unwrap(), None, "once only");
+    }
+
+    #[test]
+    fn pending_looks_without_claiming() {
+        let mut store = Store::in_memory().unwrap();
+        let schedule = Schedule::default();
+        post(&store, &instant(at(7, 9, 30)));
+        assert!(!pending(&store, &schedule, at(7, 7, 0)).unwrap());
+        assert!(pending(&store, &schedule, at(7, 9, 30)).unwrap());
+        assert!(pending(&store, &schedule, at(7, 9, 30)).unwrap(), "looking claims nothing");
+        assert!(due(&mut store, &schedule, at(7, 9, 30)).unwrap().is_some());
+        assert!(!pending(&store, &schedule, at(7, 9, 31)).unwrap());
     }
 
     #[test]

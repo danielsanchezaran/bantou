@@ -62,7 +62,7 @@ const STEPS: &[Step] = &[
     },
     Step {
         title: "The desk and the agent's window",
-        text: "F2 moves the keys between the board and the agent's own window (Claude Code). Use the window for talk that is about no single row; use the conversation for talk about one.",
+        text: "F2 switches between the board and the monitor's window. Use that window for general questions and the conversation for questions about a single row.",
         on: On::Tour,
     },
     Step {
@@ -72,7 +72,7 @@ const STEPS: &[Step] = &[
     },
     Step {
         title: "Developer sessions and tasks",
-        text: "Your other Claude Code sessions do the code. The one that opened a pull request owns it; when something needs code, the agent sends it a task, and the board shows a spinner until it answers. Sessions never post for you: they hand text back and the agent posts after your go.",
+        text: "Your developer sessions do the coding. The monitor sends a task to the session that owns the pull request, and the board shows a spinner until it answers. Developer sessions send drafts back to the monitor for posting after your go.",
         on: On::Tour,
     },
     Step {

@@ -1,4 +1,4 @@
-//! The tools a Claude session uses to read and write the desk. Each takes JSON and returns JSON.
+//! The tools a monitor uses to read and write the desk. Each takes JSON and returns JSON.
 
 use std::collections::HashSet;
 
@@ -34,6 +34,11 @@ const PR_FORMAT: &str = "A pull request as owner/name#number";
 pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
+            name: "monitor_rules",
+            description: "How to run the desk, including the user's own monitor.md. Read at startup when the monitor has no session-start hook.",
+            schema: object(json!({}), &[]),
+        },
+        Tool {
             name: "get_overview",
             description: "The whole picture: every group with its pull requests (state, what blocks each, who wrote last, your marks, unseen events), the open inbox items and the time of the last poll.",
             schema: object(json!({}), &[]),
@@ -58,8 +63,13 @@ pub fn tools() -> Vec<Tool> {
             schema: object(json!({ "name": { "type": "string" } }), &["name"]),
         },
         Tool {
+            name: "wait_for_changes",
+            description: "Watch for up to 45 seconds (0 to check immediately). Returns ready without consuming changes; a scheduled post that is due, or the start of the watch hours, also makes it ready. When ready, call get_changes (it carries them as `clock`). Stop watching if resting.",
+            schema: object(json!({ "seconds": { "type": "integer", "minimum": 0, "maximum": 45 } }), &["seconds"]),
+        },
+        Tool {
             name: "get_changes",
-            description: "What happened since you last asked: events by other people on watched pull requests, the user's answers to inbox items, and what the user wrote on the desk about a pull request or group (`user_on_the_desk`, answer each with say). Each is returned once; `answered_items_not_closed` lists the items whose answer you still have to act on and close. Call it when `bantou wait` returns, and with `again` when you start or resume a session.",
+            description: "What happened since you last asked: events by other people on watched pull requests, the user's answers to inbox items, and what the user wrote on the desk about a pull request or group (`user_on_the_desk`, answer each with say). Each is returned once; `answered_items_not_closed` lists the items whose answer you still have to act on and close. Call it after wait_for_changes reports ready. Use `again` to replay the last batch.",
             schema: object(json!({ "again": { "type": "boolean", "description": "Return the last batch once more instead of new changes" } }), &[]),
         },
         Tool {
@@ -846,6 +856,7 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
                 .collect();
             Ok(json!({ "people": people }))
         }
+        "monitor_rules" => Ok(json!({ "rules": crate::monitor::Agent::from_env().rules()? })),
         "get_overview" => overview(store, config),
         "get_focus" => match store.meta("focus")? {
             Some(focus) if focus.starts_with("group:") => {
@@ -871,11 +882,40 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             pr_details(store, &PrRef::parse(text(args, "pr")?)?, events)
         }
         "get_group" => group_details(store, text(args, "name")?),
+        "wait_for_changes" => {
+            // Keep a synchronous call below the MCP client's timeout. A cancelled wait must
+            // never mark a message or an approval as delivered.
+            use std::time::{Duration, Instant};
+            let seconds = args.get("seconds").and_then(Value::as_u64).filter(|&n| n <= 45).context("seconds must be 0 to 45")?;
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            loop {
+                if let Some(rest) = crate::rest::status(store, &config.schedule, Utc::now())? {
+                    return Ok(json!({ "ready": false, "resting": rest }));
+                }
+                // The clock counts as news: a scheduled post, the start of the day. It is claimed by get_changes.
+                let ready = store.monitor_has_news()? || crate::wake::pending(store, &config.schedule, chrono::Local::now())?;
+                let left = deadline.saturating_duration_since(Instant::now());
+                if ready || left.is_zero() {
+                    return Ok(json!({ "ready": ready }));
+                }
+                std::thread::sleep(left.min(Duration::from_secs(2)));
+            }
+        }
         "get_changes" => {
             if args.get("again").and_then(Value::as_bool) == Some(true) {
                 let last = store.meta("last_changes")?.unwrap_or_default();
                 return Ok(serde_json::from_str(&last).unwrap_or(json!({ "note": "no earlier batch" })));
             }
+            // Rest can begin after a successful wait, before the monitor reads its batch.
+            if let Some(rest) = crate::rest::status(store, &config.schedule, Utc::now())? {
+                return Ok(json!({ "resting": rest }));
+            }
+            // A monitor without a background `bantou wait` is told what the clock brings here instead.
+            let clock = if crate::monitor::Agent::from_env() == crate::monitor::Agent::Codex {
+                crate::wake::due(store, &config.schedule, chrono::Local::now())?
+            } else {
+                None
+            };
             let events = store.take_events()?;
             let answers = store.take_answers()?;
             let messages = store.take_messages(MONITOR, &now())?;
@@ -886,9 +926,12 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             }
             let from_desk: Vec<Value> =
                 store.take_desk_msgs()?.into_iter().map(|(about, text)| json!({ "about": about, "text": text })).collect();
-            let batch = json!({ "events": events.iter().map(event_json).collect::<Vec<_>>(), "answers": answers, "task_messages": told,
+            let mut batch = json!({ "events": events.iter().map(event_json).collect::<Vec<_>>(), "answers": answers, "task_messages": told,
                                 "user_on_the_desk": from_desk });
-            if !events.is_empty() || !answers.is_empty() || !messages.is_empty() || !from_desk.is_empty() {
+            if let Some(clock) = &clock {
+                batch["clock"] = json!(clock);
+            }
+            if clock.is_some() || !events.is_empty() || !answers.is_empty() || !messages.is_empty() || !from_desk.is_empty() {
                 // Kept so that a session that stopped before acting can read the batch again.
                 store.set_meta("last_changes", &batch.to_string())?;
             }

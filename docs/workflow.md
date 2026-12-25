@@ -5,18 +5,18 @@ to handle on your pull requests and your reviews, and a channel for you to answe
 all the judging; the desk only shows and relays. Everything below is guidance on using it, not a
 required process.
 
-For someone who has never seen it. The monitor Claude on your desk can answer questions from this
+For someone who has never seen it. The monitor on your desk can answer questions from this
 page: ask it "how do I use this?". `bantou guide` prints the page.
 
 ## What it is
 
 - **One desk**: a terminal window with a board of your pull requests, an inbox of what needs you,
   and a chat.
-- **One monitor**: a Claude Code session beside the board. It reads what happens on your pull
+- **One monitor**: a Claude Code or Codex CLI session beside the board. It reads what happens on your pull
   requests, tells you what matters, drafts replies and posts them after your go. It never writes
   code.
-- **Developer sessions**: your other Claude Code sessions. The one that opened a pull request owns
-  it and does the code work when the monitor sends it a task.
+- **Developer sessions**: your other Claude Code or Codex sessions. The owner of a pull request
+  does the code work when the monitor sends it a task.
 
 You talk to the monitor; it talks to the sessions. You never copy session ids.
 
@@ -25,6 +25,19 @@ explains each in its own words, and goes on when you press `n` or say next. On a
 sample pull requests, which vanish at the end; nothing real is changed.
 
 ## First start
+
+### Codex CLI
+
+Install bantou with `cargo install --path .`, sign in to `gh` and `codex`, and run
+`bantou init`. Start `bantou desk --chat --agent codex` or `bantou up --agent codex`. Arguments after
+`--` go to Codex. Use `bantou monitor --agent codex` to start only the chat for a running desk.
+
+Ask Codex to check changes or to watch for a specific length of time. During a watch it can use
+`wait_for_changes` and then `get_changes`. When idle it catches up on your next prompt, including
+inbox answers and messages you typed on a row. The Claude-only `--dry-run` flag stops a Codex launch.
+Headless reviewers still use Claude Code. For Codex developer sessions see [below](#codex-and-other-agents).
+
+### Claude Code (default)
 
 1. Needs: Rust, the GitHub CLI `gh` (logged in), Claude Code (logged in).
 2. `cargo install --path .`, then `bantou install` (adds the hooks to Claude Code; `bantou uninstall`
@@ -68,7 +81,7 @@ decisions, posts to approve and merge questions.
 | `m` | change the merge mode of the pull request: `M` manual, `?` ask, `A` auto |
 | `Tab` `Shift+Tab` | go round the panes: board, details, conversation, typing box (in the inbox: list, item); the focused pane has a bright border and the footer names its keys |
 | `↑` `↓`, `PgUp` `PgDn` | in the details or the conversation: scroll a line, a page (upwards is older in the conversation); on the board the arrows still move the selection and `PgUp` `PgDn` scroll the details; `Esc` gives the keys back to the board; a new selection starts at the top |
-| `F2` | move the keys between the board and Claude Code (`c` also goes there) |
+| `F2` | move the keys between the board and the monitor (`c` also goes there) |
 | `Enter` | fold a group, or mark a pull request's events as seen |
 | `q` | quit |
 
@@ -85,7 +98,7 @@ in tmux the wheel needs `set -g mouse on`.
 
 1. Something happens on a pull request: a review, a comment, a failed check, a push to its base.
    The poller sees it without any model.
-2. The monitor is woken and judges it: whose move is it, does it matter. Code work goes to the
+2. The monitor decides whose move it is and whether it matters. Code work goes to the
    owning session as a task; a question for you goes to the inbox.
 3. The session fixes and pushes, then replies to the monitor with the commit.
 4. The monitor drafts the reply to the reviewer, shows it in the inbox, and posts it after your go.
@@ -244,7 +257,8 @@ Outside those hours, and from `bantou rest --until "Mon 08:57"` until that time 
 
 - the monitor's stop hook asks nothing: no `bantou wait`, no changes to read, no summaries to renew;
 - `bantou wait --as monitor` does not wake it, and it posts, pushes and merges nothing (such actions
-  are denied with the reason);
+  are denied by the Claude Code hooks). Codex receives instructions to respect rest, and the desk
+  defers delivery of new changes. External tools in Codex have their own permissions;
 - events still go into the store and show on the desk, and the poller reads GitHub every
   `rest_interval_seconds` instead of every `interval_seconds`.
 
@@ -280,7 +294,7 @@ hooks joins by hand: `bantou join <name>`, `BANTOU_SESSION=<name>` in its enviro
 - **A session does not receive tasks**: it needs the hooks (`bantou install`, then a new session)
   and a running `bantou wait`. `bantou task list` shows what waits for it; a task with no answer
   for 15 minutes is named to the monitor.
-- **The monitor role**: the monitor is the Claude Code that `bantou desk --chat` or `bantou up`
+- **The monitor role**: the monitor is the agent that `bantou desk --chat` or `bantou up`
   starts. In another shell, pass `--as monitor`, for example `bantou wait --as monitor`.
 - **No config**: only the first `bantou up` (when it creates the tmux session) asks the questions.
   Anything else, such as `bantou desk` or a desk restarted in the running session, runs on defaults

@@ -210,7 +210,7 @@ fn event_color(kind: &str) -> Color {
 pub enum Pane {
     Board,
     Inbox,
-    /// The monitor's Claude Code, when the desk runs it.
+    /// The monitor, when the desk runs it.
     Chat,
 }
 
@@ -285,7 +285,7 @@ pub struct App {
     focus_since: Instant,
     /// Lines the conversation is scrolled up from its newest line.
     pub conversation_scroll: usize,
-    /// The monitor's Claude Code, when the desk runs it in its own window.
+    /// The monitor, when the desk runs it in its own window.
     pub chat: Option<Chat>,
     chat_ended: bool,
 }
@@ -991,9 +991,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let (left, right, chat_area, footer) = areas(frame.area(), app.chat.is_some());
     let right = draw_input(frame, app, right);
     draw_board(frame, app, left);
+    let monitor = app.chat.as_ref().map_or("", Chat::program);
     if let (Some(chat), Some(area)) = (&app.chat, chat_area) {
         let focused = app.pane == Pane::Chat;
-        let title = if app.chat_ended { " claude (ended) " } else { " claude " };
+        let title = if app.chat_ended { format!(" {monitor} (ended) ") } else { format!(" {monitor} ") };
         let block =
             Block::new().borders(Borders::ALL).border_style(if focused { Style::new().fg(Color::Cyan) } else { Style::new() }).title(title);
         let mut cursor = Cursor::default();
@@ -1072,7 +1073,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
             Style::new().fg(Color::DarkGray),
         )),
         (None, Pane::Chat) => Line::from(Span::styled(
-            " F2 back to the board  shift+PgUp/PgDn scroll  every other key goes to claude",
+            format!(" F2 back to the board  shift+PgUp/PgDn scroll  every other key goes to {monitor}"),
             Style::new().fg(Color::DarkGray),
         )),
         (None, Pane::Board) if !app.error.is_empty() => {
@@ -1080,7 +1081,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         }
         (None, Pane::Board) => {
             let poll = if app.last_poll.is_empty() { "never".to_string() } else { local_time(&app.last_poll) };
-            let chat = if app.chat.is_some() { "F2 claude  " } else { "" };
+            let chat = if app.chat.is_some() && !app.chat_ended { format!("F2 {monitor}  ") } else { String::new() };
             let help = match app.section {
                 Section::Details => format!(" DETAILS  ↑↓ scroll  PgUp/PgDn page  tab next pane  shift+tab back  esc/↑ to the board  {chat}q quit    "),
                 Section::Conversation => {
@@ -1138,7 +1139,7 @@ fn draw_board(frame: &mut Frame, app: &App, area: Rect) {
 
 /// Runs the desk until the user quits.
 ///
-/// With `monitor`, the command of the monitor's Claude Code, that program runs in a pane of the desk.
+/// When supplied, the monitor command runs in a pane of the desk.
 pub fn run(store: &Store, monitor: Option<&[String]>) -> Result<()> {
     let mut terminal = ratatui::init();
     // The wheel and clicks go to the desk; Shift+drag still selects text in most terminals (kitty, tmux).
@@ -1262,6 +1263,20 @@ mod tests {
             .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn the_chat_title_and_keys_name_the_running_monitor() {
+        let mut app = App::new();
+        app.chat = Some(Chat::spawn(&["cat".into()], &[], 16, 40).unwrap());
+        let board = screen(&app);
+        assert!(board.lines().next().unwrap().contains(" cat ") && board.contains("F2 cat"), "{board}");
+        app.pane = Pane::Chat;
+        assert!(screen(&app).contains("every other key goes to cat"));
+        app.chat_ended = true;
+        app.pane = Pane::Board;
+        let ended = screen(&app);
+        assert!(ended.contains("cat (ended)") && !ended.contains("F2 cat"), "{ended}");
     }
 
     #[test]

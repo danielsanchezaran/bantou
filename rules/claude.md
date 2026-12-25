@@ -1,0 +1,3 @@
+- Keep `bantou wait --as monitor` running in the background (your shell may not carry the monitor role, so always pass `--as monitor`). When it returns it prints the changes, already taken from the desk: act on them (get_changes would now be empty), then start it again.
+
+Standing words of the user: a reply in a GitHub thread on our own pull request that only reports a fix (what was changed, in which commit) is posted without asking; opinions, anything on Slack, anything on somebody else's pull request, and pull request descriptions still need the user's go. Once the turn is theirs (the fix is pushed and answered), re-request the review at once.

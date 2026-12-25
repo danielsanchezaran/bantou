@@ -10,6 +10,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
 use crate::model::PrRef;
+use crate::monitor::Agent;
 use crate::sessions::{SessionRow, MONITOR};
 use crate::store::Store;
 
@@ -22,8 +23,8 @@ pub struct Env {
     pub socket: String,
     /// In a dry run the monitor changes nothing outside the desk: what it tries is recorded instead.
     pub dry_run: bool,
-    /// `codex` for an agent without Claude Code's session id; empty for Claude Code.
-    pub agent: String,
+    /// Which program installed this hook.
+    pub agent: Agent,
 }
 
 /// The note target under which a dry run records what the monitor tried to do.
@@ -35,7 +36,7 @@ impl Env {
             role: std::env::var("BANTOU_ROLE").unwrap_or_default(),
             socket: std::env::var("CLAUDE_CODE_MESSAGING_SOCKET").unwrap_or_default(),
             dry_run: std::env::var_os("BANTOU_DRY_RUN").is_some(),
-            agent: std::env::var("BANTOU_AGENT").unwrap_or_default(),
+            agent: Agent::from_env(),
         }
     }
 
@@ -45,25 +46,6 @@ impl Env {
         } else {
             "developer"
         }
-    }
-}
-
-/// How a monitor uses the desk, said once when its session starts. Text for Claude, not code, and
-/// the same for every user.
-pub const MONITOR_ROLE: &str = include_str!("../rules/monitor.md");
-
-/// The rules the monitor is given: how to use the desk, then the user's own rules from
-/// `monitor.md` in the config folder (when to merge, whom to ask, what to check), which win.
-fn monitor_rules() -> String {
-    // The shell of the monitor's tools may not have bantou on its PATH: name the program itself.
-    let exe = std::env::current_exe().map(|path| path.to_string_lossy().to_string()).unwrap_or_else(|_| "bantou".to_string());
-    let rules = MONITOR_ROLE.trim_end().replace("`bantou wait --as monitor`", &format!("`{exe} wait --as monitor`"));
-    let own = crate::config::config_dir().ok().and_then(|folder| std::fs::read_to_string(folder.join("monitor.md")).ok());
-    match own {
-        Some(own) if !own.trim().is_empty() => {
-            format!("{rules}\n\n**Your user's own rules** (they win over the ones above)\n\n{}", own.trim())
-        }
-        _ => rules,
     }
 }
 
@@ -392,7 +374,7 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             let waiting = waiting_line(store, &session)?;
             if session.role != MONITOR {
                 // An agent without Claude Code's session id names itself to the desk's commands.
-                let name = (!env.agent.is_empty()).then(|| {
+                let name = (env.agent == Agent::Codex).then(|| {
                     format!(
                         "bantou: on the desk you are `{0}`. Run every bantou command with BANTOU_SESSION={0} in its environment. \
                          Never post on GitHub or Slack yourself: replies go back with `bantou task reply <id> \"<text>\"` (long text: `--file <path>` or stdin, never `$(...)` in single quotes), and the monitor posts them.",
@@ -408,7 +390,7 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
             } else {
                 ""
             };
-            Ok(Some(format!("{}{compacted}\n{}", monitor_rules().trim_end(), waiting.unwrap_or_default()).trim_end().to_string()))
+            Ok(Some(format!("{}{compacted}\n{}", env.agent.rules()?, waiting.unwrap_or_default()).trim_end().to_string()))
         }
         // Each prompt tells the monitor when the desk has changed, so it never answers from memory.
         "user-prompt-submit" => {
@@ -438,10 +420,13 @@ pub fn handle(store: &Store, event: &str, input: &Value, env: &Env, now: &str) -
                 return Ok(None);
             }
             let mut reasons: Vec<String> = waiting_line(store, &session)?.into_iter().collect();
-            if let Some(line) = wait_reminder(store, &session, now)? {
-                // Said at most once an hour: it costs a turn each time and only matters until a wait runs.
-                if reminder_due(store, &format!("wait:{}", session.id), now, Some(WAIT_REMIND_MINUTES))? {
-                    reasons.push(line);
+            // A Codex monitor has no background wait to remind it of: it waits with wait_for_changes in its turn.
+            if session.role != MONITOR || env.agent != Agent::Codex {
+                if let Some(line) = wait_reminder(store, &session, now)? {
+                    // Said at most once an hour: it costs a turn each time and only matters until a wait runs.
+                    if reminder_due(store, &format!("wait:{}", session.id), now, Some(WAIT_REMIND_MINUTES))? {
+                        reasons.push(line);
+                    }
                 }
             }
             if session.role == MONITOR {
@@ -903,6 +888,19 @@ mod tests {
         assert!(told.contains("wait --as monitor"), "{told}");
         store.register_session("m1", "developer", "/work", "", "t").unwrap();
         assert_eq!(store.session("m1").unwrap().unwrap().role, MONITOR);
+    }
+
+    #[test]
+    fn codex_monitor_hooks_leave_waiting_to_the_active_turn_and_respect_post_approval() {
+        let store = sample_store();
+        let env = Env { agent: Agent::Codex, ..monitor() };
+        let input = json!({ "session_id": "codex-monitor", "cwd": "/work/desk" });
+        let rules = handle(&store, "session-start", &input, &env, "t").unwrap().unwrap();
+        assert!(rules.contains("approve_post"));
+        assert!(handle(&store, "stop", &input, &env, "t").unwrap().is_none());
+        store.add_desk_msg("acme/widgets#1", "user", "Ready?", "t").unwrap();
+        let notice = handle(&store, "stop", &input, &env, "t").unwrap().unwrap();
+        assert!(notice.contains("get_changes") && !notice.contains("run_in_background"));
     }
 
     #[test]

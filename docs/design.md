@@ -441,7 +441,9 @@ dropped, the wait prints the item, its title and the user's answer, or says it i
 08:00 when it has none) on each day of the schedule (Monday to Friday when it names none) the wait prints a
 "begin the day" note once; the day is kept in the store (`watch_wake_day`). Both survive a restart of the
 desk, the poller or the wait, and neither is announced while the monitor rests: what is due then comes when the
-rest ends. The clock lives in `src/wake.rs` and takes the time as an argument.
+rest ends. The clock lives in `src/wake.rs` and takes the time as an argument. A Codex monitor has no background wait:
+its `wait_for_changes` counts what is due as ready (`wake::pending`, which claims nothing) and `get_changes`
+claims it and returns it as `clock`.
 
 **Reading Slack.** The desk holds no Slack token: the monitor reads through its own connector.
 Because every read costs tokens, the desk makes each one as small as it can:

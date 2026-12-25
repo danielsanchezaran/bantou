@@ -1,4 +1,4 @@
-//! A Model Context Protocol server on standard input and output, giving a Claude session the desk's tools.
+//! A Model Context Protocol server on standard input and output, giving the monitor the desk's tools.
 //!
 //! The protocol's stdio transport is one JSON-RPC message per line. Only the four requests a
 //! tool server needs are handled, so no protocol library or async runtime is pulled in.
@@ -15,7 +15,7 @@ use crate::tools;
 /// The protocol revision answered when the client names none.
 const PROTOCOL: &str = "2025-06-18";
 
-/// Short on purpose: the role is stated once by the session-start hook.
+/// The launcher or session-start hook supplies the full role.
 const INSTRUCTIONS: &str = "bantou is the user's desk for pull requests; these tools read and write it. \
 You never write code and never fix a pull request yourself: work goes to the owning session with send_task. \
 When the user answers an open inbox item in the chat, record their own words with answer_item.";
@@ -133,6 +133,36 @@ mod tests {
         );
         assert_eq!(called["result"]["isError"], false);
         assert!(called["result"]["content"][0]["text"].as_str().unwrap().contains("chain"));
+    }
+
+    #[test]
+    fn a_monitor_can_wait_for_a_reply_and_an_approval_without_consuming_either() {
+        let mut store = sample_store();
+        let call = |store: &mut Store, name: &str, args: Value| -> Value {
+            let response = ask(store, json!({"id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}));
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let waiting = |store: &mut Store| call(store, "wait_for_changes", json!({"seconds": 0}));
+        // The start of the watch hours would count as news on a weekday morning: this test is about the rest.
+        store.claim_day(crate::wake::WATCH_WAKE_DAY, &chrono::Local::now().format("%Y-%m-%d").to_string()).unwrap();
+        store.join_session("dev", "/work/widgets", "t").unwrap();
+        let task = call(&mut store, "send_task", json!({"to": "dev", "kind": "question", "text": "Ready?"}));
+        store.reply_task(task["id"].as_i64().unwrap(), "dev", "Yes", "t").unwrap();
+        let item = call(&mut store, "add_item", json!({"kind": "approve_post", "title": "Post it?"}));
+        store.answer_item(item["id"].as_i64().unwrap(), "hold", "inbox", "t").unwrap();
+        store.add_desk_msg("acme/widgets#1", "user", "What changed?", "t").unwrap();
+        assert_eq!(waiting(&mut store)["ready"], true);
+        crate::rest::start(&store, chrono::Utc::now() + chrono::Duration::hours(1)).unwrap();
+        assert_eq!(waiting(&mut store)["ready"], false);
+        assert!(call(&mut store, "get_changes", json!({}))["resting"].is_string());
+        crate::rest::stop(&store).unwrap();
+        assert_eq!(waiting(&mut store)["ready"], true);
+        let changes = call(&mut store, "get_changes", json!({}));
+        assert_eq!(changes["task_messages"][0]["text"], "Yes");
+        assert_eq!(changes["answers"][0]["answer"], "hold");
+        assert_eq!(changes["user_on_the_desk"][0]["text"], "What changed?");
+        assert_eq!(waiting(&mut store)["ready"], false);
     }
 
     #[test]
