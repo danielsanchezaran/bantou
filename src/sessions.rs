@@ -228,6 +228,16 @@ impl Store {
             .optional()?)
     }
 
+    /// Makes `to` the owner of every pull request `from` owns; their open threads and unread tasks move
+    /// with them. Returns how many pull requests moved.
+    pub fn take_over(&self, from: &str, to: &str) -> Result<usize> {
+        let owned = self.owned_by(from)?;
+        for pr in &owned {
+            self.set_owner(&pr.parse()?, to)?;
+        }
+        Ok(owned.len())
+    }
+
     /// Pull requests a session owns, as `owner/name#number`.
     pub fn owned_by(&self, session: &str) -> Result<Vec<String>> {
         let mut statement = self.conn.prepare(
@@ -660,7 +670,7 @@ impl SessionRow {
 }
 
 /// The marker that ties a `blocked` item to one session and one set of unread tasks.
-const RESUME_PREFIX: &str = "resume:";
+pub const RESUME_PREFIX: &str = "resume:";
 
 impl Store {
     /// Ends the monitor rows whose process is gone, so old monitors stop showing as running. A
@@ -714,13 +724,13 @@ impl Store {
                 kind: "blocked".into(),
                 title: format!("Session {} is gone with unread tasks for {}", session.name, refs.join(", ")),
                 body: format!(
-                    "The session is not running and has not read tasks {}.\nTranscript id: {}\nFolder: {}\nResume it with `claude --resume {}` in that folder.",
+                    "The session is not running and has not read tasks {}.\nTranscript id: {}\nFolder: {}\nAnswer `resume it` and the desk starts `claude --resume {}` in a new tmux window, hands over the tasks and reports here; it never answers a trust or permission prompt for you.",
                     ids.join(", "),
                     session.id,
                     session.cwd,
                     session.id
                 ),
-                options: Vec::new(),
+                options: vec!["resume it".into(), "start a fresh session instead".into(), "leave it".into()],
                 refs,
                 action,
                 created_by: DESK.into(),

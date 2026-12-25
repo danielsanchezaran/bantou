@@ -14,6 +14,7 @@ mod merge;
 mod model;
 mod poller;
 mod rest;
+mod resume;
 mod review;
 mod reviewer;
 mod reviewer_exec;
@@ -118,6 +119,13 @@ enum Command {
         #[arg(long)]
         off: bool,
     },
+    /// Take over the pull requests and unread tasks of a session that is gone (what a fresh session does after "start a fresh session")
+    Takeover {
+        /// The session to take over from: its name or id (see `bantou sessions`)
+        session: String,
+    },
+    /// Act now on the answered "resume it" items (the poller does this by itself every few seconds)
+    Resume,
     /// Show what the calling session works on, also before there is a pull request
     Work {
         #[command(subcommand)]
@@ -431,6 +439,19 @@ fn main() -> Result<()> {
         }
         Command::ReviewerRun { id } => {
             reviewer::run(&store, &config, &id)?;
+        }
+        Command::Takeover { session } => {
+            let caller = cli::caller(&store, named)?;
+            let new = caller.session.clone().context("only a session can take over from another")?;
+            let old = store.session(&session)?.with_context(|| format!("there is no session `{session}`; see `bantou sessions`"))?;
+            anyhow::ensure!(old.id != new, "that is this session");
+            let moved = store.take_over(&old.id, &new)?;
+            println!("you own {moved} pull request(s) of {} now; their open tasks are yours: run `bantou task list`", old.name);
+        }
+        Command::Resume => {
+            let terminal = resume::Tmux { session: config.resume.tmux_session.clone() };
+            let handled = resume::handle_answered(&store, &config, &terminal, &poller::now(), resume::patience(&config))?;
+            println!("handled {handled} answered item(s)");
         }
         Command::Work { command } => {
             let caller = cli::caller(&store, named)?;

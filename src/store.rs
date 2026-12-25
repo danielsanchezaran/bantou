@@ -1024,6 +1024,13 @@ impl Store {
         Ok(())
     }
 
+    /// Closes an answered item as `done` with a new body (what the desk did about the answer); the
+    /// monitor is not told, the desk handled it.
+    pub fn finish_item(&self, id: i64, body: &str, now: &str) -> Result<()> {
+        self.conn.execute("UPDATE item SET body = ?2 WHERE id = ?1", params![id, body])?;
+        self.close_item(id, "done", now)
+    }
+
     /// Answers the monitor has not received yet; they count as received from now on.
     pub fn take_answers(&mut self) -> Result<Vec<ItemRow>> {
         let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

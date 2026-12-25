@@ -210,6 +210,27 @@ impl Default for Reply {
     }
 }
 
+/// How the desk brings back a session that is gone when the user answers "resume it".
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Resume {
+    /// The Claude Code program to start.
+    pub claude: String,
+    /// The tmux session whose new window holds the resumed session.
+    pub tmux_session: String,
+    /// A folder Claude Code already trusts, for the fresh session that takes over when a resume cannot
+    /// pass a prompt. Empty: no fallback can start, and the item says so.
+    pub fresh_folder: String,
+    /// Seconds to wait for the session to show life before the item reports what the screen shows.
+    pub wait_seconds: u64,
+}
+
+impl Default for Resume {
+    fn default() -> Self {
+        Self { claude: "claude".to_string(), tmux_session: "bantou".to_string(), fresh_folder: String::new(), wait_seconds: 90 }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
@@ -222,6 +243,7 @@ pub struct Config {
     pub review: Review,
     pub reviewer: Reviewer,
     pub reply: Reply,
+    pub resume: Resume,
 }
 
 impl Default for Config {
@@ -237,6 +259,7 @@ impl Default for Config {
             review: Review::default(),
             reviewer: Reviewer::default(),
             reply: Reply::default(),
+            resume: Resume::default(),
         }
     }
 }

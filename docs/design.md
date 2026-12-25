@@ -287,6 +287,24 @@ pull request, puts one `blocked` item in the inbox per session and task set. Its
 transcript id (the session id) so the monitor can offer to resume it. The item is dropped when the
 session runs again or its tasks are read or change.
 
+**Resume it.** The item offers `resume it`, `start a fresh session instead` and `leave it`. The poller
+acts on the answer within seconds, once, and writes what happened on the item (it closes as done):
+
+- *Resume*: it starts `claude --resume <id>` in a new window of the tmux session (`[resume]
+  tmux_session`, default `bantou`) in the session's folder, with a first message that tells the
+  session to read its tasks with `bantou task list`. It waits (`[resume] wait_seconds`, default 90)
+  until the session shows life and has read its tasks, and reports the window.
+- *A prompt*: if the screen shows a trust or permission question, the desk stops, copies what the
+  screen shows to the item and never types an answer; the user answers it in the window. It then
+  offers a second item, `start a fresh session`: a new session in `[resume] fresh_folder` (a folder
+  Claude Code already trusts; unset means the item says what to set) whose first message tells it to
+  run `bantou takeover <old session>`, which makes it the owner of the old session's pull requests
+  and moves their open tasks.
+- *Failed*: a process that ends at once, or shows no life in time, is reported with the last lines of
+  its window, and the same fresh-session offer follows.
+
+`bantou resume` does the same once from a shell.
+
 **Two ways in, by role.** The monitor uses the tool server. A developer session uses hooks and a
 few shell commands (`bantou task list`, `bantou task reply`, `bantou note`, `bantou wait`), which
 print short plain text. Claude Code puts the session id in the environment of a session's shell, so

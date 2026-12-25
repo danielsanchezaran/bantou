@@ -154,7 +154,20 @@ pub fn run(store: &mut Store, config: &Config) -> Result<()> {
         // A rest asked for in the working hours slows the poller down; events still go into the store.
         let resting = crate::rest::asked_until(store, chrono::Utc::now()).ok().flatten().is_some();
         let seconds = if resting { config.schedule.rest_interval_seconds } else { config.schedule.interval_seconds };
-        std::thread::sleep(Duration::from_secs(seconds));
+        // The rest of the round is slept in short steps: an answer to "resume it" is acted on within seconds.
+        let terminal = crate::resume::Tmux { session: config.resume.tmux_session.clone() };
+        let until = std::time::Instant::now() + Duration::from_secs(seconds);
+        loop {
+            match crate::resume::handle_answered(store, config, &terminal, &now(), crate::resume::patience(config)) {
+                Ok(_) => {}
+                Err(error) => eprintln!("{} resume failed: {error:#}", now()),
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_secs(3)));
+        }
     }
 }
 
