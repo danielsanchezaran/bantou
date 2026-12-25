@@ -95,7 +95,7 @@ bantou desk --chat   # one window: the board, the inbox, the monitor's Claude Co
 
 `F2` moves the keys between the board and Claude Code. Arguments after `--` go to `claude`, for
 example `bantou desk --chat -- --resume`. `bantou up` opens the same three parts as tmux panes
-instead, for those who prefer tmux.
+instead, for those who prefer tmux. Run on a session that already exists, it repairs it instead of only attaching: the desk and the monitor side by side in the window `desk` (the monitor 45% wide), the poller alone in the window `poll`, mouse on, and the status line and F2 as for a new session. It moves panes and starts what is missing; it never kills a process or a Claude session.
 
 To try it without consequences, add `--dry-run`: `bantou --dry-run desk --chat`. The monitor then
 changes nothing outside the desk: a merge, a comment, a push or a Slack post is stopped and

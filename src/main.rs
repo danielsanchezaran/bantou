@@ -7,6 +7,7 @@ mod config;
 mod diff;
 mod github;
 mod hook;
+mod layout;
 mod marks;
 mod mcp;
 mod merge;
@@ -593,25 +594,28 @@ fn quoted(argument: &str) -> String {
     format!("'{}'", argument.replace('\'', "'\\''"))
 }
 
-/// Builds the tmux session: the desk on the left, the monitor's Claude Code on the right, the poller in a second window.
 /// Whether the desk's tmux session is already running.
 fn tmux_session_exists() -> bool {
     std::process::Command::new("tmux").args(["has-session", "-t", TMUX_SESSION]).output().is_ok_and(|output| output.status.success())
 }
 
+/// Builds the tmux session, or repairs a running one: the desk on the left, the monitor's Claude Code on the right, the poller in the window `poll`.
 fn up(detached: bool, monitor_args: &[String]) -> Result<()> {
     let exe = quoted(&std::env::current_exe()?.to_string_lossy());
+    let monitor = std::iter::once(format!("{exe} monitor")).chain(monitor_args.iter().map(|arg| quoted(arg))).collect::<Vec<_>>().join(" ");
     if !tmux_session_exists() {
-        let monitor =
-            std::iter::once(format!("{exe} monitor")).chain(monitor_args.iter().map(|arg| quoted(arg))).collect::<Vec<_>>().join(" ");
         tmux(&["new-session", "-d", "-s", TMUX_SESSION, "-n", "desk", &exe])?;
-        tmux(&["split-window", "-h", "-l", "45%", "-t", &format!("{TMUX_SESSION}:desk"), &monitor])?;
-        tmux(&["new-window", "-d", "-t", TMUX_SESSION, "-n", "poller", &format!("{exe} poll")])?;
-        // Moving between the desk and the chat: a click, or F2 as in `desk --chat`, no tmux prefix to learn.
-        // F2 and not Alt+arrows, which terminals (kitty) often keep for their own windows.
-        tmux(&["set-option", "-t", TMUX_SESSION, "mouse", "on"])?;
-        tmux(&["set-option", "-t", TMUX_SESSION, "status-right", " F2 or click: desk / chat "])?;
-        tmux(&["bind-key", "-n", "F2", "select-pane", "-t", ":.+"])?;
+    }
+    // A fresh session has only the desk; a running one is repaired. Panes are moved, never killed.
+    let listing = std::process::Command::new("tmux")
+        .args(["list-panes", "-s", "-t", TMUX_SESSION, "-F", layout::LIST_FORMAT])
+        .output()
+        .context("could not run `tmux`; is it installed?")?;
+    anyhow::ensure!(listing.status.success(), "`tmux list-panes` failed");
+    let panes = layout::parse_panes(&String::from_utf8_lossy(&listing.stdout));
+    for command in layout::plan(TMUX_SESSION, &panes, &exe, &monitor) {
+        let args: Vec<&str> = command.iter().map(String::as_str).collect();
+        tmux(&args)?;
     }
     if detached {
         println!("tmux attach -t {TMUX_SESSION}");

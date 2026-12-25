@@ -29,7 +29,7 @@ sample pull requests, which vanish at the end; nothing real is changed.
 1. Needs: Rust, the GitHub CLI `gh` (logged in), Claude Code (logged in).
 2. `cargo install --path .`, then `bantou install` (adds the hooks to Claude Code; `bantou uninstall`
    removes them).
-3. `bantou up` (or `bantou desk --chat` for one window). With no config yet, the first `bantou up` asks the setup
+3. `bantou up` (or `bantou desk --chat` for one window). On a running tmux session, `bantou up` puts the panes back in the layout (desk | monitor in the window `desk`, the poller in `poll`) without killing anything. With no config yet, the first `bantou up` asks the setup
    questions: watch days and hours, merge rules, which posts need your approval, Slack.
    `bantou init` asks them again later.
 4. Add pull requests by asking the monitor ("watch owner/repo#12 and #13, merge 12 first"), or by
