@@ -462,7 +462,9 @@ const EVENT_TEXT: usize = 240;
 fn owner_json(store: &Store, pr: &PrRef) -> Result<Value> {
     let Some(id) = store.owner(pr)? else { return Ok(Value::Null) };
     Ok(match store.session(&id)? {
-        Some(session) => json!({ "name": session.name, "running": session.ended_at.is_empty(), "last_seen": session.last_seen }),
+        Some(session) => {
+            json!({ "name": session.name, "running": session.running(&crate::sessions::process_alive), "last_seen": session.last_seen })
+        }
         None => json!({ "name": id }),
     })
 }
@@ -1000,7 +1002,7 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             let mut listed = Vec::new();
             for session in store.sessions()? {
                 listed.push(json!({
-                    "name": session.name, "role": session.role, "folder": session.cwd, "running": session.ended_at.is_empty(),
+                    "name": session.name, "role": session.role, "folder": session.cwd, "running": session.running(&crate::sessions::process_alive),
                     "last_seen": session.last_seen, "owns": store.owned_by(&session.id)?,
                     "unread": store.unread_count(session.address())?,
                 }));

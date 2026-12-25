@@ -279,6 +279,14 @@ resumed session keeps its id, so it is the same session to the desk. Each sessio
 name, the folder name and the first characters of the id (`widgets-14f2`); that name, or its start,
 is all the monitor or the user ever types.
 
+**Liveness.** A session is running only if it has not ended and its process is alive, checked when
+read: its messaging socket accepts a connection, or, with no socket, it was seen in the last half
+hour. After each poll the desk ends all but one monitor row (the live one seen last, else the one
+seen last; tasks stay) and, for a developer session that is not running and has unread tasks for a
+pull request, puts one `blocked` item in the inbox per session and task set. Its body carries the
+transcript id (the session id) so the monitor can offer to resume it. The item is dropped when the
+session runs again or its tasks are read or change.
+
 **Two ways in, by role.** The monitor uses the tool server. A developer session uses hooks and a
 few shell commands (`bantou task list`, `bantou task reply`, `bantou note`, `bantou wait`), which
 print short plain text. Claude Code puts the session id in the environment of a session's shell, so

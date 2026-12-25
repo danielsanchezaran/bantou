@@ -215,7 +215,7 @@ pub fn task_new(store: &Store, caller: &Caller, pr: Option<&PrRef>, kind: &str, 
 pub fn sessions(store: &Store) -> Result<String> {
     let mut out = String::new();
     for session in store.sessions()? {
-        let state = if session.ended_at.is_empty() { "running" } else { "ended" };
+        let state = if session.running(&crate::sessions::process_alive) { "running" } else { "ended" };
         let owns = store.owned_by(&session.id)?.join(" ");
         let unread = store.unread_count(session.address())?;
         out.push_str(&format!("{:<28} {:<9} {:<7} unread {unread}  {owns}\n", session.name, session.role, state));

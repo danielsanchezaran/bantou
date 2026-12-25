@@ -628,6 +628,107 @@ fn msg_from_row(row: &Row<'_>) -> rusqlite::Result<MsgRow> {
     Ok(MsgRow { task_id: row.get(0)?, from: row.get(1)?, to: row.get(2)?, text: row.get(3)?, at: row.get(4)?, read: row.get(5)? })
 }
 
+/// Minutes without a sign of life after which a session that has no messaging socket counts as gone.
+const SILENT_MINUTES: i64 = 30;
+
+/// Says whether a session's process is alive. Injected so tests need no real process.
+pub type Liveness<'a> = &'a dyn Fn(&SessionRow) -> bool;
+
+/// The real check: a session with a messaging socket is alive while the socket accepts a
+/// connection; one without a socket is alive while it was seen in the last half hour.
+pub fn process_alive(session: &SessionRow) -> bool {
+    if !session.socket.is_empty() {
+        return std::os::unix::net::UnixStream::connect(&session.socket).is_ok();
+    }
+    chrono::DateTime::parse_from_rfc3339(&session.last_seen)
+        .is_ok_and(|seen| chrono::Utc::now().signed_duration_since(seen).num_minutes() < SILENT_MINUTES)
+}
+
+impl SessionRow {
+    /// Whether the session runs now: it has not ended and its process is alive.
+    pub fn running(&self, alive: Liveness) -> bool {
+        self.ended_at.is_empty() && alive(self)
+    }
+}
+
+/// The marker that ties a `blocked` item to one session and one set of unread tasks.
+const RESUME_PREFIX: &str = "resume:";
+
+impl Store {
+    /// Ends the monitor rows whose process is gone, so old monitors stop showing as running. A
+    /// monitor that is alive is never ended (a hook would only reopen it), and the one seen last
+    /// stays even when none is alive. Tasks are left alone. Returns how many rows it ended.
+    pub fn prune_monitors(&self, alive: Liveness, now: &str) -> Result<usize> {
+        let mut monitors: Vec<SessionRow> = self.sessions()?.into_iter().filter(|s| s.role == MONITOR && s.ended_at.is_empty()).collect();
+        monitors.sort_by(|a, b| (alive(b), &b.last_seen).cmp(&(alive(a), &a.last_seen)));
+        let mut ended = 0;
+        for stale in monitors.iter().skip(1).filter(|s| !alive(s)) {
+            self.end_session(&stale.id, now)?;
+            ended += 1;
+        }
+        Ok(ended)
+    }
+
+    /// Open tasks about a pull request that a session has not read: their ids, and the pull requests.
+    fn unread_pr_tasks(&self, session: &str) -> Result<Vec<(i64, String)>> {
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT t.id, t.pr FROM task t JOIN task_msg m ON m.task_id = t.id \
+             WHERE t.status = 'open' AND t.pr != '' AND m.to_session = ?1 AND m.read_at = '' ORDER BY t.id",
+        )?;
+        let rows = statement.query_map(params![session], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// For each developer session that does not run and has unread tasks for a pull request, one
+    /// `blocked` item (once per session and task set) that carries the transcript id so the monitor
+    /// can offer to resume it. An item resolves, as dropped, when its session runs again or its
+    /// tasks are read or change. Returns how many items it made.
+    pub fn flag_dead_sessions(&self, alive: Liveness, now: &str) -> Result<usize> {
+        let mut wanted = Vec::new();
+        let mut made = 0;
+        for session in self.sessions()?.into_iter().filter(|s| s.role != MONITOR) {
+            if session.running(alive) {
+                continue;
+            }
+            let tasks = self.unread_pr_tasks(&session.id)?;
+            if tasks.is_empty() {
+                continue;
+            }
+            let ids: Vec<String> = tasks.iter().map(|(id, _)| id.to_string()).collect();
+            let action = format!("{RESUME_PREFIX}{}:{}", session.id, ids.join(","));
+            wanted.push(action.clone());
+            if self.has_item_with_action(&action)? {
+                continue;
+            }
+            let mut refs: Vec<String> = tasks.into_iter().map(|(_, pr)| pr).collect();
+            refs.dedup();
+            let item = crate::store::NewItem {
+                kind: "blocked".into(),
+                title: format!("Session {} is gone with unread tasks for {}", session.name, refs.join(", ")),
+                body: format!(
+                    "The session is not running and has not read tasks {}.\nTranscript id: {}\nFolder: {}\nResume it with `claude --resume {}` in that folder.",
+                    ids.join(", "),
+                    session.id,
+                    session.cwd,
+                    session.id
+                ),
+                options: Vec::new(),
+                refs,
+                action,
+                created_by: DESK.into(),
+            };
+            self.add_item(&item, now)?;
+            made += 1;
+        }
+        for item in self.items(Some("open"))? {
+            if item.created_by == DESK && item.action.starts_with(RESUME_PREFIX) && !wanted.contains(&item.action) {
+                self.close_item(item.id, "dropped", now)?;
+            }
+        }
+        Ok(made)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -838,5 +939,73 @@ mod tests {
         assert_eq!(store.unread_count("first").unwrap(), 0);
         // A notice is not work the monitor waits on, so it leaves no mark on the board.
         assert!(store.task_marks().unwrap().is_empty());
+    }
+
+    fn dead(_: &SessionRow) -> bool {
+        false
+    }
+    fn live(_: &SessionRow) -> bool {
+        true
+    }
+
+    #[test]
+    fn a_dead_session_with_an_unread_task_gets_one_blocked_item_that_names_its_transcript() {
+        let store = with_dev();
+        let task = store.add_task("fix", "acme/widgets#1", MONITOR, "dev", "Fix it.", "t1").unwrap();
+        assert_eq!(store.flag_dead_sessions(&live, "t2").unwrap(), 0);
+        assert!(store.items(Some("open")).unwrap().is_empty());
+        assert_eq!(store.flag_dead_sessions(&dead, "t2").unwrap(), 1);
+        // Polling again changes nothing.
+        assert_eq!(store.flag_dead_sessions(&dead, "t3").unwrap(), 0);
+        let items = store.items(Some("open")).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, "blocked");
+        assert_eq!(items[0].refs, ["acme/widgets#1"]);
+        assert!(items[0].body.contains("Transcript id: dev"), "{}", items[0].body);
+        // A new task changes the set: the old item goes and a new one stands.
+        store.add_task("reply", "acme/widgets#2", MONITOR, "dev", "Reply.", "t4").unwrap();
+        assert_eq!(store.flag_dead_sessions(&dead, "t5").unwrap(), 1);
+        assert_eq!(store.items(Some("open")).unwrap().len(), 1);
+        // The session runs again: the item resolves.
+        store.flag_dead_sessions(&live, "t6").unwrap();
+        assert!(store.items(Some("open")).unwrap().is_empty());
+        let _ = task;
+    }
+
+    #[test]
+    fn the_item_resolves_when_the_tasks_are_read_and_notices_or_tasks_without_a_pull_request_raise_none() {
+        let mut store = with_dev();
+        store.add_task("question", "", MONITOR, "dev", "Why?", "t1").unwrap();
+        assert_eq!(store.flag_dead_sessions(&dead, "t2").unwrap(), 0);
+        store.add_task("fix", "acme/widgets#1", MONITOR, "dev", "Fix it.", "t1").unwrap();
+        assert_eq!(store.flag_dead_sessions(&dead, "t2").unwrap(), 1);
+        store.take_messages("dev", "t3").unwrap();
+        store.flag_dead_sessions(&dead, "t4").unwrap();
+        assert!(store.items(Some("open")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn running_needs_a_live_process_and_pruning_keeps_exactly_one_monitor() {
+        let store = with_dev();
+        store.register_session("m1", "monitor", "/work/a", "", "t1").unwrap();
+        store.register_session("m2", "monitor", "/work/b", "", "t2").unwrap();
+        store.register_session("m3", "monitor", "/work/c", "", "t3").unwrap();
+        let dev = store.session("dev").unwrap().unwrap();
+        assert!(dev.running(&live) && !dev.running(&dead));
+        // m1 is the only live one, though m3 was seen last: m2 and m3 are gone.
+        let only_m1 = |s: &SessionRow| s.id == "m1";
+        assert_eq!(store.prune_monitors(&only_m1, "t4").unwrap(), 2);
+        let running: Vec<_> = store.sessions().unwrap().into_iter().filter(|s| s.role == MONITOR && s.ended_at.is_empty()).collect();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].id, "m1");
+        assert_eq!(store.prune_monitors(&only_m1, "t5").unwrap(), 0);
+        // With none alive, the one seen last stays.
+        store.register_session("m4", "monitor", "/work/d", "", "t6").unwrap();
+        store.prune_monitors(&dead, "t7").unwrap();
+        let running: Vec<_> = store.sessions().unwrap().into_iter().filter(|s| s.role == MONITOR && s.ended_at.is_empty()).collect();
+        assert_eq!(running.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["m4"]);
+        // Two live monitors both stay: ending a live one would only be undone by its next hook.
+        store.register_session("m5", "monitor", "/work/e", "", "t8").unwrap();
+        assert_eq!(store.prune_monitors(&live, "t9").unwrap(), 0);
     }
 }
