@@ -152,6 +152,7 @@ A session with the hooks needs nothing else. When a task arrives it is told, and
 ```sh
 bantou task list                      # read what waits
 bantou task reply 12 "which rule?"    # answer or ask back; --done closes the task
+                                      # on a closed task the text is only recorded in its thread
 bantou task new --pr owner/name#12 "why is the cache keyed by path?"   # ask the owner
 bantou note owner/name#12 "blocked on the pin"                          # tell the monitor a fact
 bantou pr own owner/name#12           # take over a pull request opened elsewhere

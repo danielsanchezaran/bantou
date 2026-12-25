@@ -177,8 +177,9 @@ pub fn reply_text(text: &str, file: Option<&std::path::Path>, done: bool, stdin:
 pub fn task_reply(store: &Store, caller: &Caller, id: i64, text: &str, done: bool) -> Result<()> {
     let task = store.task(id)?.with_context(|| format!("there is no task {id}"))?;
     // A notice comes from the desk itself: there is nobody to answer, it can only be closed.
-    if task.from != crate::sessions::DESK && !text.trim().is_empty() {
-        store.reply_task(id, &caller.address, text, &now())?;
+    let wanted = task.from != crate::sessions::DESK && !text.trim().is_empty();
+    if wanted && !store.reply_task(id, &caller.address, text, &now())? {
+        println!("task {id} is closed: your text was recorded in its thread, nothing was sent and it stays closed");
     }
     // The rule of the task's kind may have closed it with this reply already.
     if done && store.task(id)?.is_some_and(|task| task.status == "open") {

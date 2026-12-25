@@ -266,14 +266,22 @@ impl Store {
         Ok(self.conn.query_row(&format!("SELECT {TASK_COLUMNS} FROM task WHERE id = ?1"), params![id], task_from_row).optional()?)
     }
 
-    /// Adds a message to an open thread; it goes to the other side.
-    pub fn reply_task(&self, id: i64, from: &str, text: &str, now: &str) -> Result<()> {
+    /// Adds a message to a thread; it goes to the other side. On a task that is closed for good the text is
+    /// only recorded in the thread (already read, nothing is delivered, the task stays closed); the answer
+    /// is false then, true when the task took the message as a live thread.
+    pub fn reply_task(&self, id: i64, from: &str, text: &str, now: &str) -> Result<bool> {
         let task = self.task(id)?.with_context(|| format!("there is no task {id}"))?;
         // A task the desk closed because it was answered is opened again by a further word of either side.
         let reopen = task.status == "done" && task.closed_reason == "answered";
-        anyhow::ensure!(task.status == "open" || reopen, "task {id} is closed; start a new one");
         anyhow::ensure!(from == task.from || from == task.to, "task {id} is between other sessions");
         let to = if from == task.from { &task.to } else { &task.from };
+        if task.status != "open" && !reopen {
+            self.conn.execute(
+                "INSERT INTO task_msg (task_id, from_session, to_session, text, at, read_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![id, from, to, text, now],
+            )?;
+            return Ok(false);
+        }
         self.conn.execute(
             "INSERT INTO task_msg (task_id, from_session, to_session, text, at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, from, to, text, now],
@@ -284,7 +292,7 @@ impl Store {
         if from == task.to {
             self.close_by_rule_after_reply(&task, text, now)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The rule that closes a task by its kind when the receiving side has answered: a question (or any
@@ -763,7 +771,8 @@ mod tests {
         // Closed for another reason, a task stays closed.
         let other = store.add_task("other", "", MONITOR, "dev", "FYI the decision.", "t5").unwrap();
         store.close_task(other, "done", "t6").unwrap();
-        assert!(store.reply_task(other, "dev", "late", "t7").is_err());
+        assert!(!store.reply_task(other, "dev", "late", "t7").unwrap());
+        assert_eq!(state(&store, other).0, "done");
     }
 
     #[test]
@@ -906,7 +915,13 @@ mod tests {
         assert_eq!(store.messages(id).unwrap().len(), 3);
         assert!(store.reply_task(id, "stranger", "hello", "t6").is_err());
         store.close_task(id, "done", "t7").unwrap();
-        assert!(store.reply_task(id, "dev", "one more", "t8").is_err());
+        // A word on a closed task is kept in the thread; nothing is delivered and the task stays closed.
+        assert!(!store.reply_task(id, "dev", "one more", "t8").unwrap());
+        assert_eq!(store.messages(id).unwrap().len(), 4);
+        assert_eq!(store.task(id).unwrap().unwrap().status, "done");
+        assert_eq!(store.unread_count(MONITOR).unwrap(), 0);
+        assert!(!store.monitor_has_news().unwrap());
+        assert!(store.reply_task(id, "stranger", "hello", "t9").is_err());
         assert!(store.task_marks().unwrap().is_empty());
     }
 

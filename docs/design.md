@@ -591,7 +591,10 @@ short title and owner; details open on selection.
 - **Sessions:** registered sessions, role, PRs owned, open tasks, last seen.
 - **Activity:** all events in time order, for the cases where the user wants the feed.
 - **Selection is shared with the chat:** the MCP tool `get_focus` returns what is selected, so
-  "review this" or "what is blocking this group" needs no numbers.
+  "review this" or "what is blocking this group" needs no numbers. A selected desk mark or group
+  comes back with its marks (text, who set it) rather than as a pull request.
+- **Replies on a closed task:** the text is kept in the task's thread, already read; nothing is
+  delivered, the task is not reopened, and the reply says so.
 
 Build stages for the window:
 

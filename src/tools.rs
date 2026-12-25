@@ -137,7 +137,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "reply_task",
-            description: "Add a message to a task thread, close it, or both. Close as `done` when the result is confirmed, `dropped` when it is no longer needed.",
+            description: "Add a message to a task thread, close it, or both. On a task that is already closed the text is only recorded in its thread (the task stays closed, nothing is sent). Close as `done` when the result is confirmed, `dropped` when it is no longer needed.",
             schema: object(
                 json!({ "id": { "type": "integer" }, "text": { "type": "string" }, "close": { "type": "string", "enum": ["done", "dropped"] },
                         "wait_for": { "type": "string", "description": "Park the task until this pull request (owner/name#number) merges or closes; `none` unparks. A parked task is left out of the stop-hook reminders, shows a pause on the board, and its session is told when the wait is over." },
@@ -848,7 +848,17 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
         "get_overview" => overview(store, config),
         "get_focus" => match store.meta("focus")? {
             Some(focus) if focus.starts_with("group:") => {
-                Ok(json!({ "focus": focus, "group": group_details(store, focus.trim_start_matches("group:"))? }))
+                let name = focus.trim_start_matches("group:");
+                let marks = store.marks()?.remove(&focus).unwrap_or_default();
+                Ok(json!({ "focus": focus, "group": group_details(store, name)?, "marks": marks }))
+            }
+            Some(focus) if focus.starts_with("desk:") => {
+                let name = focus.trim_start_matches("desk:");
+                let mark = store.marks()?.remove(crate::marks::DESK).and_then(|marks| marks.into_iter().find(|mark| mark.name == name));
+                Ok(match mark {
+                    Some(mark) => json!({ "focus": focus, "target": crate::marks::DESK, "mark": mark }),
+                    None => json!({ "focus": focus, "note": "that desk mark is gone" }),
+                })
             }
             Some(focus) if !focus.is_empty() => {
                 Ok(json!({ "focus": focus, "pr": pr_details(store, &PrRef::parse(&focus)?, DEFAULT_EVENTS)? }))
@@ -971,8 +981,9 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
             if !wait_for.is_empty() || !wait_until.is_empty() {
                 store.park_task(id, wait_for, wait_until, &now())?;
             }
+            let mut recorded_only = false;
             if !reply.is_empty() {
-                store.reply_task(id, MONITOR, reply, &now())?;
+                recorded_only = !store.reply_task(id, MONITOR, reply, &now())?;
             }
             let close = optional_text(args, "close");
             if !close.is_empty() {
@@ -982,6 +993,11 @@ fn dispatch(store: &mut Store, config: &Config, session: &str, name: &str, args:
                 !reply.is_empty() || !close.is_empty() || !wait_for.is_empty() || !wait_until.is_empty(),
                 "give `text`, `close`, `wait_for`, `wait_until` or more than one"
             );
+            if recorded_only {
+                return Ok(
+                    json!({ "id": id, "note": format!("task {id} is closed: the text was recorded in its thread, nothing was sent and the task stays closed") }),
+                );
+            }
             Ok(json!({ "id": id }))
         }
         "list_tasks" => {
@@ -1395,5 +1411,34 @@ Permalink: [link](https://slack.example/archives/C1/p4070908900000100)\nText: \n
         assert_eq!(run(&mut store, "get_focus", json!({}))["focus"], "nothing selected");
         store.set_meta("focus", "acme/widgets#3").unwrap();
         assert_eq!(run(&mut store, "get_focus", json!({}))["pr"]["state"], "failing or blocked");
+        // A desk mark and a group's marks are returned, not refused as a malformed pull request name.
+        let mark = |target: &str, name: &str, text: &str| json!({ "target": target, "name": name, "text": text });
+        run(&mut store, "set_mark", mark("desk", "posting", "waiting for the go-ahead"));
+        store.set_meta("focus", "desk:posting").unwrap();
+        let desk = run(&mut store, "get_focus", json!({}));
+        assert_eq!((desk["mark"]["text"].as_str(), desk["mark"]["by"].as_str()), (Some("waiting for the go-ahead"), Some("monitor")));
+        store.set_meta("focus", "desk:gone").unwrap();
+        assert!(run(&mut store, "get_focus", json!({}))["note"].as_str().unwrap().contains("gone"));
+        run(&mut store, "set_mark", mark("group:chain", "risk", "lands late"));
+        store.set_meta("focus", "group:chain").unwrap();
+        let group = run(&mut store, "get_focus", json!({}));
+        assert_eq!((group["group"]["group"].as_str(), group["marks"][0]["text"].as_str()), (Some("chain"), Some("lands late")));
+    }
+
+    #[test]
+    fn a_reply_on_a_closed_task_is_recorded_and_says_so() {
+        let mut store = sample_store();
+        store.register_session("dev-id", "developer", "/work/widgets", "", "t").unwrap();
+        run(&mut store, "assign_pr", json!({ "pr": "acme/widgets#3", "session": "widgets-dev" }));
+        let id = run(&mut store, "send_task", json!({ "pr": "acme/widgets#3", "kind": "fix", "text": "Fix the lint check." }))["id"]
+            .as_i64()
+            .unwrap();
+        let open = run(&mut store, "reply_task", json!({ "id": id, "text": "Also the format check." }));
+        assert!(open["note"].is_null());
+        run(&mut store, "reply_task", json!({ "id": id, "close": "dropped" }));
+        let closed = run(&mut store, "reply_task", json!({ "id": id, "text": "Never mind, a note for the record." }));
+        assert!(closed["note"].as_str().unwrap().contains("is closed"));
+        let thread = run(&mut store, "list_tasks", json!({ "id": id }))["thread"].as_array().unwrap().len();
+        assert_eq!(thread, 3);
     }
 }
